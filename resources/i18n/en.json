@@ -3655,5 +3655,7 @@
   "Role: Agent": "Role: Agent",
   "No rooms in common": "No rooms in common",
   "Rooms in common": "Rooms in common",
-  "Some rooms' member lists are not loaded yet, so this list may be incomplete.": "Some rooms' member lists are not loaded yet, so this list may be incomplete."
+  "Some rooms' member lists are not loaded yet, so this list may be incomplete.": "Some rooms' member lists are not loaded yet, so this list may be incomplete.",
+  "View profile": "View profile",
+  "Click the avatar to open this profile": "Click the avatar to open this profile"
 }
