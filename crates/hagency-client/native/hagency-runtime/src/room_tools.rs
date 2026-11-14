@@ -277,13 +277,14 @@ pub struct RoomTools {
     files: bool,
     timers: bool,
     roles: bool,
+    memory: bool,
 }
 impl RoomTools {
     pub fn history() -> Self {
-        Self { files: false, timers: false, roles: false }
+        Self { files: false, timers: false, roles: false, memory: false }
     }
     pub fn history_and_files() -> Self {
-        Self { files: true, timers: false, roles: false }
+        Self { files: true, timers: false, roles: false, memory: false }
     }
     /// Also the conversation's timers. Only a host that keeps and fires them
     /// offers these: an owner's own computer, for the owner's local Agents.
@@ -296,6 +297,10 @@ impl RoomTools {
     pub fn with_roles(self) -> Self {
         Self { roles: true, ..self }
     }
+    /// Add room memory's read and propose tools; hosts opt in per runtime.
+    pub fn with_memory(self) -> Self {
+        Self { memory: true, ..self }
+    }
     pub fn definitions(self) -> Vec<Value> {
         let mut definitions = vec![history_definition()];
         if self.files {
@@ -306,6 +311,9 @@ impl RoomTools {
         }
         if self.roles {
             definitions.extend(role_definitions());
+        }
+        if self.memory {
+            definitions.extend(crate::room_memory::definitions());
         }
         definitions
     }
@@ -328,6 +336,8 @@ impl RoomTools {
             && self.roles
         {
             Ok(RoomOperation::Role(RoomRoleOperation::read(tool, arguments)))
+        } else if self.memory && crate::room_memory::is_memory_tool(name) {
+            crate::room_memory::parse(name, arguments).map(RoomOperation::Memory)
         } else {
             Err(Error::Unsupported)
         }
@@ -339,6 +349,7 @@ pub enum RoomOperation {
     File(RoomFileOperation),
     Timer(RoomTimerOperation),
     Role(RoomRoleOperation),
+    Memory(crate::room_memory::MemoryOperation),
 }
 impl RoomOperation {
     pub fn name(&self) -> &'static str {
@@ -347,6 +358,7 @@ impl RoomOperation {
             Self::File(operation) => operation.name(),
             Self::Timer(operation) => operation.name(),
             Self::Role(operation) => operation.name(),
+            Self::Memory(operation) => operation.name(),
         }
     }
 }
