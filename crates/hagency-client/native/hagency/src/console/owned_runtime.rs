@@ -3,6 +3,7 @@ mod drain;
 mod idle_turns;
 pub(in crate::console) mod messages;
 pub(in crate::console) mod e2ee;
+mod encrypted_context;
 mod provider_custody;
 pub(in crate::console) mod questions;
 mod roles;

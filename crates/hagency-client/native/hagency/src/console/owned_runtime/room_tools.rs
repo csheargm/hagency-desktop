@@ -12,6 +12,8 @@ use hagency_agent_local::room_tools::{PendingRoomCall, RoomReply};
 use hagency_runtime::room_tools::RoomOperation;
 use serde_json::{Value, json};
 mod memory;
+/// Leave the provider's 64 KiB turn bound room for the bounded context block.
+const ENCRYPTED_CONTEXT_INPUT_LIMIT: usize = 40 * 1024;
 fn failure(status: u16, code: &str) -> NativeError {
     NativeError {
         status,
@@ -251,7 +253,13 @@ impl Host {
             // Leave earlier room pages for explicit reads instead of appending
             // the same recent transcript to every new user turn.
             let oversized = request.len() >= 48 * 1024;
-            let prompt = state.history.followup_prompt(request);
+            let mut prompt = state.history.followup_prompt(request);
+            if state.source.encrypted && prompt.len() <= ENCRYPTED_CONTEXT_INPUT_LIMIT {
+                // Encrypted rooms: the server cannot attach history, so the Agent
+                // device reads what the requester is likely referring to.
+                let context = encrypted_context::read(state.source.device.as_ref(), dispatch).await;
+                prompt = format!("{}\n\n{prompt}", encrypted_context::preamble(&context));
+            }
             Ok::<_, &'static str>(match memory_block {
                 Some(block) if !oversized => format!("{block}\n\n{prompt}"),
                 _ => prompt,
