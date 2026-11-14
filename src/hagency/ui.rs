@@ -3040,6 +3040,7 @@ impl HagencyPanel {
                     &self.execution_devices,
                     self.devices_loaded,
                 );
+                crate::hagency::agent_presence::set_has_agent(!self.agents.is_empty());
                 if !self.agent_filter_user_selected {
                     let here_active = self.agents.iter().any(|a| {
                         !agent_is_retired(a)
