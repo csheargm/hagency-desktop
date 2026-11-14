@@ -56,6 +56,7 @@ pub mod owner_roots;
 pub mod pool_containers;
 pub mod server_admission;
 pub mod service;
+pub mod simple_agent;
 use salvo::prelude::*;
 
 fn refusal_message(code: &str) -> &'static str {
