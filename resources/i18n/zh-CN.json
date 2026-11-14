@@ -3648,5 +3648,9 @@
   "The saved Agent model settings changed. Reload its model and resources before starting again.": "已保存的 Agent 模型设置发生了变化。请重新加载模型和资源后再启动。",
   "The installed coding tool changed. Check the local installation and start the Agent again.": "已安装的编程工具发生了变化。请检查本地安装后再启动 Agent。",
   "Another operation is updating this Agent's service settings. Wait briefly and retry.": "另一项操作正在更新此 Agent 的服务设置。请稍候重试。",
-  "Automatic startup stopped ({code}).": "自动启动已停止（{code}）。"
+  "Automatic startup stopped ({code}).": "自动启动已停止（{code}）。",
+  "Profile": "个人资料",
+  "Server: {0}": "服务器：{0}",
+  "Agent on {0}": "{0} 上的 Agent",
+  "Role: Agent": "角色：Agent"
 }

@@ -3648,5 +3648,9 @@
   "The saved Agent model settings changed. Reload its model and resources before starting again.": "The saved Agent model settings changed. Reload its model and resources before starting again.",
   "The installed coding tool changed. Check the local installation and start the Agent again.": "The installed coding tool changed. Check the local installation and start the Agent again.",
   "Another operation is updating this Agent's service settings. Wait briefly and retry.": "Another operation is updating this Agent's service settings. Wait briefly and retry.",
-  "Automatic startup stopped ({code}).": "Automatic startup stopped ({code})."
+  "Automatic startup stopped ({code}).": "Automatic startup stopped ({code}).",
+  "Profile": "Profile",
+  "Server: {0}": "Server: {0}",
+  "Agent on {0}": "Agent on {0}",
+  "Role: Agent": "Role: Agent"
 }
