@@ -9432,6 +9432,17 @@ A.native_open_agent=fn(id){A.request("hagency.navigation.open",{destination:"loc
 // A failed read is read again on its own, silently, after each of these waits (seconds);
 // only these reads repeat, never a write. A newer list load (epoch) ends older retries.
 A.local_retry_delays=[2,4,8,16,30]
+// While My Agents is open the list re-reads every few seconds (one chain at a
+// time), so an Agent created in the native dialog appears with its status.
+A.local_poll_secs=5
+A.local_poll_arm=fn(){
+    if H.local_poll_armed==true {return}
+    H.local_poll_armed=true
+    start_timeout(A.local_poll_secs,||{
+        H.local_poll_armed=false
+        if H.page=="pool_agents" && !H.busy {A.load_local_list()}
+    })
+}
 A.load_local_list=fn(){H.local_list_epoch+=1 A.local_list_read(nil,[],0,H.local_list_epoch,0)}
 A.local_list_read=fn(after,rows,pages,epoch,tries){
     host.request("hagency.personal_agents.list",{after:after limit:16},fn(r){
@@ -9446,8 +9457,13 @@ A.local_list_read=fn(after,rows,pages,epoch,tries){
             start_timeout(A.local_retry_delays[tries],||{if epoch==H.local_list_epoch {A.local_list_read(nil,[],0,epoch,tries+1)}})
             A.redraw() return
         }
+        // A re-read keeps each row's last status until its new one lands.
+        let shown=if H.local_list==nil {[]} else {H.local_list}
         H.local_list=rows
-        for row in H.local_list {row.local=nil A.local_status_read(row,epoch,0)}
+        for row in H.local_list {row.local=nil
+            for old in shown {if old.id==row.id {row.local=old.local}}
+            A.local_status_read(row,epoch,0)}
+        A.local_poll_arm()
         A.redraw()
     })
 }
