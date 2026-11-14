@@ -3,6 +3,8 @@ pub mod backend;
 pub mod model;
 pub mod ui;
 pub mod hosting;
+pub mod issue_watch;
+pub mod room_send;
 pub mod owner_dashboard;
 pub mod pending_admissions;
 pub mod pending_approvals;

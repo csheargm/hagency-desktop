@@ -18,7 +18,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
-time = { workspace = true, features = ["std"] }
+time = { workspace = true, features = ["std", "parsing"] }
 tracing.workspace = true
 tokio = { workspace = true, features = ["process", "io-util"] }
 
