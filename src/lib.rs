@@ -40,6 +40,7 @@ pub fn view_from_live_ptr(
 pub mod app;
 #[cfg(target_os = "macos")]
 pub mod macos_dev_output;
+mod window_title;
 pub mod dock_serde;
 pub mod jit_compat;
 pub(crate) mod system_notifications;
