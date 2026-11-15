@@ -3808,5 +3808,13 @@
   "Sign in again, then retry.": "Sign in again, then retry.",
   "Try again; the Agent may already exist in your list.": "Try again; the Agent may already exist in your list.",
   "You already have an Agent with this name. Choose another name, or open that Agent from the Agents list.": "You already have an Agent with this name. Choose another name, or open that Agent from the Agents list.",
-  "This Agent runs on another of your devices. To move it here, use the Agents page.": "This Agent runs on another of your devices. To move it here, use the Agents page."
+  "This Agent runs on another of your devices. To move it here, use the Agents page.": "This Agent runs on another of your devices. To move it here, use the Agents page.",
+  "Start with your agent": "Start with your agent",
+  "One button creates an agent on this Mac's Claude Code or Codex login and opens its private chat. Rooms and invitations come after.": "One button creates an agent on this Mac's Claude Code or Codex login and opens its private chat. Rooms and invitations come after.",
+  "Create your agent": "Create your agent",
+  "New room": "New room",
+  "New space": "New space",
+  "Add agent to this room": "Add agent to this room",
+  "Off by default: hosted agents only answer in unencrypted rooms.": "Off by default: hosted agents only answer in unencrypted rooms.",
+  "Could not create the room": "Could not create the room"
 }
