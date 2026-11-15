@@ -475,6 +475,10 @@ async fn drive<H: Host, C: Capture>(
                             ));
                         }
                     }
+                    // Read-only web search needs no card (see AGENT_AUTO_ALLOWED_TOOLS).
+                    if hagency_runtime::claude::AGENT_AUTO_ALLOWED_TOOLS.contains(&tool_name.as_str()) {
+                        return Decision::Tool(ToolAnswer::allowed(true));
+                    }
                     if let Some(questions) = questions {
                         return Decision::Question(match &queue.questions {
                             Some(channel) => {
@@ -679,6 +683,7 @@ async fn drive<H: Host, C: Capture>(
 fn owner_decides_on_peer_word(operation: Option<&hagency_runtime::room_tools::RoomOperation>) -> bool {
     use hagency_runtime::{
         room_memory::MemoryOperation,
+        room_skills::SkillOperation,
         room_tools::{RoomOperation, RoomRoleOperation, RoomTimerOperation},
     };
     match operation {
@@ -687,6 +692,7 @@ fn owner_decides_on_peer_word(operation: Option<&hagency_runtime::room_tools::Ro
         }
         Some(RoomOperation::Role(role)) => matches!(role, RoomRoleOperation::Set { .. }),
         Some(RoomOperation::Memory(op)) => matches!(op, MemoryOperation::Propose { .. }),
+        Some(RoomOperation::Skill(op)) => matches!(op, SkillOperation::Propose { .. }),
         _ => false,
     }
 }

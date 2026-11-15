@@ -12,6 +12,7 @@ use hagency_agent_local::room_tools::{PendingRoomCall, RoomReply};
 use hagency_runtime::room_tools::RoomOperation;
 use serde_json::{Value, json};
 mod memory;
+mod skills;
 /// Leave the provider's 64 KiB turn bound room for the bounded context block.
 const ENCRYPTED_CONTEXT_INPUT_LIMIT: usize = 40 * 1024;
 
@@ -279,7 +280,12 @@ impl Host {
         let memory_block = if oversized {
             None
         } else {
-            tokio::time::timeout_at(deadline, memory::block(source)).await.ok().flatten()
+            let memory_block = tokio::time::timeout_at(deadline, memory::block(source)).await.ok().flatten();
+            let skill_index = tokio::time::timeout_at(deadline, skills::index(source)).await.ok().flatten();
+            match (memory_block, skill_index) {
+                (Some(memory), Some(index)) => Some(format!("{memory}\n\n{index}")),
+                (memory, index) => memory.or(index),
+            }
         };
         // Native warm and cold sessions own their conversation history, so a
         // plaintext room leaves earlier pages to explicit read_room_history
@@ -358,6 +364,7 @@ impl Host {
             }
             RoomOperation::File(operation) => state.files.handle(operation, &state.history).await,
             RoomOperation::Memory(operation) => memory::handle(&*state.source, operation).await,
+            RoomOperation::Skill(operation) => skills::handle(&*state.source, operation).await,
         };
         let is_error = serde_json::from_str::<Value>(&text)
             .ok()

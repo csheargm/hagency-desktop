@@ -575,8 +575,11 @@ async fn serve_room(
                 let text=match &operation{
                     RoomOperation::History{cursor}=>match history.read(cursor.as_deref()).await{Ok(v)=>v,Err(_)=>return RoomReply::unavailable()},
                     RoomOperation::File(operation)=>match files.as_mut(){Some(files)=>files.handle(operation,history).await,None=>return RoomReply::unavailable()},
-                    // Timers, roles and room memory are kept by an owner's own host for local Agents; a shared run is offered none.
-                    RoomOperation::Timer(_) | RoomOperation::Role(_) | RoomOperation::Memory(_) => {
+                    // Timers, roles, room memory and team skills are kept by an owner's own host for local Agents; a shared run is offered none.
+                    RoomOperation::Timer(_)
+                    | RoomOperation::Role(_)
+                    | RoomOperation::Memory(_)
+                    | RoomOperation::Skill(_) => {
                         return RoomReply::unavailable();
                     }
                 };
