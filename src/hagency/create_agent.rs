@@ -122,6 +122,9 @@ pub(crate) struct DialogState {
     pub name: String,
     /// Names of the owner's Agents, once listed; the default name avoids them.
     pub taken: Vec<String>,
+    /// "Add to rooms": the checklist rows and the room the app showed on opening.
+    pub rooms: Vec<crate::hagency::bring_agent::RoomChoice>,
+    pub current_room: Option<String>,
 }
 impl DialogState {
     pub fn new(name_for: impl Fn(&Runtime) -> String) -> Self {

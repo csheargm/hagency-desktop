@@ -440,6 +440,8 @@ impl MatchEvent for App {
             match review {WorkReviewAction::Open(context) if context.session.is_current()=>{view.open(cx,context.clone());modal.open(cx);},WorkReviewAction::Close=>{view.clear(cx);modal.close(cx);},_=>{}}
         }}
         crate::memory_budget::process_completed_decodes(cx, actions);
+        // TODO(R4): app.rs is over budget; Hagency action observers (bring_agent, plus_menu) belong in one hagency::observe hook.
+        crate::hagency::bring_agent::observe(actions);
         for action in actions {
             if let Some(crate::sliding_sync::TimelineCacheEvicted(kind, channel)) = action.downcast_ref() {
                 crate::home::room_screen::release_cached_timeline_history(kind, *channel);

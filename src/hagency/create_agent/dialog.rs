@@ -46,6 +46,11 @@ script_mod! {
             Field {width: 150 Text {text: #(crate::i18n::tr("Thinking")) i18n_text: "Thinking"} thinking := Select {labels: [#(crate::i18n::tr("Low")) #(crate::i18n::tr("Medium")) #(crate::i18n::tr("High"))]}}
         }
         runs_on := Hint {}
+        Field {
+            rooms_heading := Text {text: #(crate::i18n::tr("Add to rooms")) i18n_text: "Add to rooms"}
+            room_0 := Tick {} room_1 := Tick {} room_2 := Tick {} room_3 := Tick {} room_4 := Tick {} room_5 := Tick {} room_6 := Tick {} room_7 := Tick {}
+            rooms_hint := Hint {}
+        }
         }
         status := Text {}
         ModalButtonsRow {
@@ -84,6 +89,9 @@ pub(super) fn close_allowed(busy: bool) -> bool { !busy }
 /// when the dialog is already on screen (a second route opening it, such as
 /// the first-run check, must not wipe what the owner typed).
 pub(super) fn open_resets(busy: bool, shown: bool) -> bool { !busy && !shown }
+
+#[path = "rooms.rs"]
+mod rooms;
 
 #[derive(Script, ScriptHook, Widget)]
 pub struct CreateAgentDialog {
@@ -132,6 +140,7 @@ impl CreateAgentDialog {
                 self.render_create(cx);
             }
         }
+        self.handle_room_actions(cx, actions);
         if self.view.button(cx, ids!(cancel)).clicked(actions) { cx.action(CreateAgentAction::Close); }
         if self.view.button(cx, ids!(create)).clicked(actions) { self.create(cx); }
         if let Some(name) = self.view.text_input(cx, ids!(name)).changed(actions) { self.state.name = name; self.render_create(cx); }
@@ -158,6 +167,7 @@ impl CreateAgentDialog {
             }
             Err(code) => self.state.probes = [Some(Err(code.clone())), Some(Err(code))],
         }
+        self.load_rooms(cx);
         self.render(cx);
     }
     /// Read-only: the owner's Agent names, so the default name is a free one.
@@ -255,6 +265,7 @@ impl CreateAgentDialog {
         match result {
             Ok(value) => {
                 crate::hagency::agent_presence::set_has_agent(true);
+                self.bind_ticked(value);
                 cx.action(crate::home::project_tree::ProjectTreeChanged { identity: identity.to_owned() });
                 if let Some(room_id) = value["quickSetup"]["ownerDirectRoomId"].as_str().and_then(|id| matrix_sdk::ruma::OwnedRoomId::try_from(id).ok()) {
                     cx.action(crate::hagency::ui::OpenAgentChat { room_id });
