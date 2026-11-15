@@ -8433,10 +8433,7 @@ mod proposal_body_tests {
 /// The one line that replaces a proposal's body above its card.
 fn proposal_card_intro(event: &EventTimelineItem, room: &matrix_sdk::ruma::RoomId) -> Option<String> {
     super::room_memory::proposal_intro_of(event, room).or_else(|| {
-        super::room_skills::proposal_of(event, room).map(|_| {
-            let sender = get_profile_display_name(event).unwrap_or_else(|| event.sender().localpart().to_owned());
-            super::room_skills::proposal_intro(&sender)
-        })
+        super::room_skills::proposal_of(event, room).map(|_| super::room_skills::proposal_intro(&super::room_memory::sender_name(event)))
     })
 }
 
