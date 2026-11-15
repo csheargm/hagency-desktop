@@ -434,7 +434,6 @@ impl MatchEvent for App {
 
     fn handle_actions(&mut self, cx: &mut Cx, actions: &Actions) {
         // TODO(R4): app.rs is over budget; session-chrome hooks (title, login visibility) belong in their own module.
-        crate::window_title::refresh(cx, &self.ui.window(cx, ids!(main_window)), self.app_state.logged_in, &mut self.window_title.borrow_mut());
         crate::shared::attachment_download::handle_share_actions(actions);
         for action in actions {if let Some(review)=action.downcast_ref::<WorkReviewAction>() {
             let modal=self.ui.modal(cx,ids!(work_review_modal));let view=self.ui.work_review(cx,ids!(work_review_modal.content));
@@ -1814,6 +1813,11 @@ impl AppMain for App {
         // Outside-click dismissal happens inside Modal, without a Hide action.
         self.sync_native_browser_overlays(cx);
         owner_dashboard::accessibility::after_event(&self.ui, cx, event);
+        // After the children: a profile change updates the cache there, and the
+        // cache's later Signal carries the new name.
+        if matches!(event, Event::Actions(_) | Event::Signal) {
+            crate::window_title::refresh(cx, &self.ui.window(cx, ids!(main_window)), self.app_state.logged_in, &mut self.window_title.borrow_mut());
+        }
         crate::theme::packages::after_event(cx, event);
         if matches!(event, Event::LiveEdit) {
             crate::i18n::refresh_ui(cx, &self.ui);
