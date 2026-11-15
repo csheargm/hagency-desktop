@@ -44,6 +44,7 @@ pub mod encrypted_approvals;
 /// Which encrypted room messages are requests to an Agent: one rule for the
 /// Agent's computer and the Desktop.
 pub mod encrypted_requests;
+pub mod github_access;
 pub mod issue_watch;
 pub mod native_owner;
 mod operator_graphs;
