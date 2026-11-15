@@ -26,6 +26,9 @@ use crate::{
     },
     utils::{self, RoomNameId},
 };
+// TODO(R4): over budget; the Add agent picker (request_agents, finish_agent_request,
+// the agent_picker_modal) belongs in add_agent_picker, split along that seam.
+pub(super) mod add_agent_picker;
 
 script_mod! {
     use mod.prelude.widgets.*
@@ -427,6 +430,8 @@ pub(crate) async fn fetch_member_owners(room: &str, owner: &OwnedUserId) -> Resu
     if roster["ownerMxid"].as_str() != Some(owner.as_str()) {return Err("matrix_account_changed".into());}
     let rows=roster["agents"].as_array().ok_or("room_discovery_unavailable")?;
     if rows.len()>128 {return Err("room_discovery_incomplete".into());}
+    // TODO(R4): split member ownership loading (add_member_owners, group_members,
+    // fetch_member_owners) out into home/chat_info_members.rs; this file is over budget.
     let mut owners = HashMap::new();let mut conflicts = HashSet::new();
     add_member_owners(&mut owners, &mut conflicts, &roster["agents"], Some(owner));
     // That roster holds the personal Agents only. The pool Agents this owner may place in
@@ -438,14 +443,15 @@ pub(crate) async fn fetch_member_owners(room: &str, owner: &OwnedUserId) -> Resu
             let project = context["projectId"].as_str().filter(|id|!id.is_empty()).ok_or("room_discovery_unavailable")?;
             match service.execute(Command::RoomRoster {project_id:project.into(),room_id:room.into()}).await {
                 Ok(roster) if roster["agents"].as_array().is_some_and(|rows|rows.len()<=128) => {add_member_owners(&mut owners,&mut conflicts,&roster["agents"],None);false},
-                Ok(_) => true,
-                Err(_) => true,
+                Ok(_) => {makepad_widgets::warning!("Room roster too large to match Agent owners");true},
+                Err(error) => {makepad_widgets::warning!("Room roster unavailable: {error}");true},
             }
         },
         // Private/non-project Rooms can still group this owner's known Agents.
         Err(error) if error == "room_project_registration_required" => false,
-        Err(_) => true,
+        Err(error) => {makepad_widgets::warning!("Room Agents unavailable: {error}");true},
     };
+    if !conflicts.is_empty() {makepad_widgets::warning!("Agents claimed by two owners: {}", conflicts.len());}
     Ok((owners,incomplete || !conflicts.is_empty()))
 }
 
@@ -473,7 +479,8 @@ impl RoomAgentsSlow {
 
 pub(super) fn agent_binding_error(code: &str) -> &'static str {
     match code {
-        "room_project_registration_required" => "To chat with Agents, use an Agent space. Open + → Create a space or room, choose Agent space, then create a room inside it.",
+        "room_project_registration_required" => "This room could not be registered for your Agents: create an Agent first (Agent → Create agent), then add it here again.",
+        "room_space_link_failed" => "This room could not be linked under your Agent space. Make sure you are joined and retry Add agent.",
         "room_join_required" | "room_membership_required" => "Join this room and its Agent space before adding an Agent.",
         "service_invitation_denied" | "agent_service_invite_permission_required" => "The Hagency service needs permission to invite Agents. Ask a room administrator to allow it to invite members, then retry.",
         "agent_service_banned" => "The Hagency service is banned from this room. Ask a room administrator to unban it, then retry.",
@@ -620,6 +627,14 @@ pub struct MobileChatInfo {
 
 pub(crate) fn is_hagency_service(user: &matrix_sdk::ruma::UserId, owner: &matrix_sdk::ruma::UserId) -> bool {
     user.localpart() == "_hagency_service" && user.server_name() == owner.server_name()
+}
+
+/// Names a Hagency service account: plain on the viewer's own server, with its server
+/// otherwise, so a remote account named `_hagency_service` cannot pass for the local one.
+fn service_label(user: &matrix_sdk::ruma::UserId, owner: Option<&matrix_sdk::ruma::OwnedUserId>) -> Option<String> {
+    if user.localpart() != "_hagency_service" {return None;}
+    let label = crate::i18n::tr("Hagency service");
+    Some(if owner.is_some_and(|owner| owner.server_name() == user.server_name()) {label.to_string()} else {format!("{label} ({})", user.server_name())})
 }
 
 fn modes() -> [(Option<RoomNotificationMode>, &'static str); 4] {
@@ -1089,6 +1104,7 @@ impl MobileChatInfo {
         self.view.button(cx,ids!(resume_agent_requests)).set_visible(cx,false);
         let result = if self.agent_response_matches(loaded) {loaded.result.clone()}
             else {Err("invalid_server_response".into())};
+        self.log_bind_outcome(cx, loaded);
         let mut error = None;
         let message = match &result {
             Ok(value) if loaded.binding => match value["commandState"].as_str() {
@@ -1105,12 +1121,12 @@ impl MobileChatInfo {
             },
             Ok(value) => {
                 self.agent_project=value["projectId"].as_str().unwrap_or("").into();
-                // An Agent whose account is already in this Room has nothing left to add.
-                let present: HashSet<String> = self.data.as_ref()
-                    .map(|d| d.members.iter().map(|p| p.user_id.to_string()).collect()).unwrap_or_default();
+                // An Agent already in this Room (a joined member, or this is its own
+                // private chat with its owner) has nothing left to add.
                 let active: Vec<serde_json::Value> = value["agents"].as_array().map(|rows|rows.iter().filter(|a|a["state"] == "active").cloned().collect()).unwrap_or_default();
-                let already_here = active.iter().filter(|a| a["puppetMxid"].as_str().is_some_and(|m| present.contains(m))).count();
-                self.agents=active.into_iter().filter(|a| !a["puppetMxid"].as_str().is_some_and(|m| present.contains(m))).collect();
+                let (here, rest): (Vec<_>, Vec<_>) = active.into_iter().partition(|a| self.agent_here(a));
+                let already_here = here.len();
+                self.agents=rest;
                 let labels=std::iter::once(crate::i18n::tr("Choose my Agent").to_owned()).chain(self.agents.iter().map(|a|a["displayName"].as_str().filter(|name|!name.is_empty()).unwrap_or("Agent").to_owned())).collect();
                 self.view.drop_down(cx,ids!(my_agents)).set_labels(cx,labels);
                 self.view.drop_down(cx,ids!(my_agents)).set_selected_item(cx,0);
@@ -1120,8 +1136,9 @@ impl MobileChatInfo {
             },
             Err(code) => {error=Some(code.as_str());agent_binding_error(code)},
         };
+        let text=self.bind_error_text(cx,error).unwrap_or_else(||crate::i18n::tr(message).to_owned());
         let mut label=self.view.label(cx,ids!(agent_status));
-        label.set_text(cx,crate::i18n::tr(message));
+        label.set_text(cx,&text);
         if error.is_some() {script_apply_eval!(cx,label,{draw_text +: {color: mod.widgets.RINX_DANGER_FG}});}
         else if self.agent_added {script_apply_eval!(cx,label,{draw_text +: {color: mod.widgets.RINX_SUCCESS_FG}});}
         else {script_apply_eval!(cx,label,{draw_text +: {color: mod.widgets.RINX_MUTED}});}
@@ -1139,6 +1156,7 @@ impl MobileChatInfo {
         if service.is_none() && !offline_review {return;}
         let command = if binding {
             let Some(index) = self.view.drop_down(cx,ids!(my_agents)).selected_item().checked_sub(1) else {return;};
+            if self.selected_agent_in_room(cx) {return;}
             let Some(agent) = self.agents.get(index).and_then(|a| a["id"].as_str()) else {return;};
             if self.agent_project.is_empty() {return;}
             let fingerprint = serde_json::to_string(&(agent,&self.agent_project,room.room_id())).unwrap_or_default();
@@ -1383,7 +1401,8 @@ impl Widget for MobileChatInfo {
             }
             if self.view.drop_down(cx,ids!(my_agents)).changed(actions).is_some() && !self.agent_busy {
                 self.agent_added=false;self.agent_pending=false;
-                self.view.label(cx,ids!(agent_status)).set_text(cx,crate::i18n::tr("Choose an Agent you own to bind to this Room."));
+                let status=self.selected_agent_status(cx);
+                self.view.label(cx,ids!(agent_status)).set_text(cx,&status);
                 cx.redraw_all();
             }
             if self.view.button(cx,ids!(invite_selected_agent)).clicked(actions) {self.request_agents(cx,true);return;}
@@ -1488,7 +1507,7 @@ impl Widget for MobileChatInfo {
         let summary_count = self.view.label(cx, ids!(summary_count));
         summary_count.set_text(cx, &count);
         summary_count.set_visible(cx, self.data.is_some() || (self.request != 0 && !self.failed));
-        let selected=self.view.drop_down(cx,ids!(my_agents)).selected_item().checked_sub(1).is_some_and(|i|i<self.agents.len());
+        let selected=self.view.drop_down(cx,ids!(my_agents)).selected_item().checked_sub(1).is_some_and(|i|i<self.agents.len()) && !self.selected_agent_in_room(cx);
         self.view.button(cx,ids!(invite_selected_agent)).set_enabled(cx,selected && !self.agent_project.is_empty() && !self.agent_busy && !self.agent_added);
         self.view.drop_down(cx,ids!(my_agents)).set_disabled(cx,self.agent_busy);
         self.view.button(cx,ids!(invite_selected_agent)).set_text(cx,crate::i18n::tr(if self.agent_added {"Added"} else if self.agent_pending {"Check status"} else {"Add agent"}));
@@ -1537,8 +1556,7 @@ impl Widget for MobileChatInfo {
                                 cell.view(cx, ids!(upright)).set_visible(cx, kind == Some(InfoCell::Add));
                                 let (name, note, marked, target) = match (kind, member) {
                                     (Some(InfoCell::Member(_)), Some(profile)) => {
-                                        let service = self.owner.as_ref().is_some_and(|owner| is_hagency_service(&profile.user_id, owner));
-                                        let name = if service {crate::i18n::tr("Hagency service")} else {profile.displayable_name()}.to_owned();
+                                        let name = service_label(&profile.user_id, self.owner.as_ref()).unwrap_or_else(|| profile.displayable_name().to_owned());
                                         let note = if data.banned_members.contains(&profile.user_id) {crate::i18n::tr("Banned")}
                                             else if data.invited.contains(&profile.user_id) {crate::i18n::tr("Invited, not joined yet")}
                                             else {crate::agent_access::framework_label(&profile.user_id).unwrap_or("")};
@@ -1921,6 +1939,13 @@ mod information_target_tests {
         assert!(is_hagency_service(matrix_sdk::ruma::user_id!("@_hagency_service:server"),owner));
         assert!(!is_hagency_service(matrix_sdk::ruma::user_id!("@_hagency_service:other"),owner));
         assert!(!is_hagency_service(matrix_sdk::ruma::user_id!("@agent:server"),owner));
+    }
+    #[test]
+    fn service_label_names_local_plainly_and_remote_with_its_server() {
+        let owner=matrix_sdk::ruma::user_id!("@alice:server").to_owned();
+        assert_eq!(service_label(matrix_sdk::ruma::user_id!("@_hagency_service:server"),Some(&owner)).as_deref(),Some("Hagency service"));
+        assert_eq!(service_label(matrix_sdk::ruma::user_id!("@_hagency_service:other:8452"),Some(&owner)).as_deref(),Some("Hagency service (other:8452)"));
+        assert_eq!(service_label(matrix_sdk::ruma::user_id!("@agent:server"),Some(&owner)),None);
     }
     fn draw_information(info: &mut MobileChatInfo, cx: &mut Cx) {
         use makepad_widgets::makepad_draw::cx_draw::CxDraw;
