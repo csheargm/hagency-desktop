@@ -41,7 +41,28 @@ CASES={
  'source_change_settles_only_original':'''H.command={service:"hagency.resources.create" args:{commandId:"original"}} A.retry_command() callback({is_ok:false error:"management_resource_source_changed"}) assert(H.command==nil && sent.len()==2 && sent[1].service=="hagency.intent.acknowledge" && sent[1].args.commandId=="original")''',
  'success_opens_new_resource':'''let opened="" A.open_resource=fn(id){opened=id} A.acknowledge=fn(id){} H.resource_create_draft={tokens:"450"} H.resource_edit_draft={tokens:"333"} H.command={service:"hagency.resources.create" args:{commandId:"original" sourceResourceId:"resource_original"}} A.retry_command() callback({is_ok:true data:{resourceId:"resource_new" revision:"new_revision"}}) assert(opened=="resource_new" && H.command==nil && H.resource_create_draft==nil && H.resource_edit_draft.tokens=="333")''',
  'recovery_opens_original_new_result':'''let opened="" A.open_resource=fn(id){opened=id} A.acknowledge=fn(id){} H.resource_create_draft={tokens:"450"} A.recover_native({commandId:"original" operation:"create_resource_configuration"}) assert(sent[0].service=="hagency.intent.retry") callback({is_ok:true data:{operation:"create_resource_configuration" data:{resourceId:"resource_new" revision:"original_revision"}}}) assert(opened=="resource_new" && H.resource_create_draft==nil)''',
- 'render_source_and_shared_limit':'''A.create_resource_configuration() H.resource_create_models_open=true let page=View{@@FORM@@} let texts=[] let collect=fn(v){if !v.is_object(){return} let {text=""}=v if text!=""{texts.push(text)} for i key child in v {collect(child)}} collect(page) let has=fn(text){for v in texts {if v==text{return true}}return false} assert(has(A.t("Uses the same account and login as ","使用与「")+A.resource_title(H.resource_detail.resource)+A.t(". That pool stays as it is.","」相同的账号和登录，原资源池保持不变。")) && has(A.t("Account limit ","账号上限 ")+A.tokens(700)) && has("other-model")) assert(A.page_bar_visible() && A.page_bar_mode()=="resource_create" && A.page_bar_title()==A.t("Another Pool","再建一个资源池"))''',
+ 'render_source_and_shared_limit':'''A.create_resource_configuration() H.resource_create_models_open=true
+let page=View{@@FORM@@}
+let texts=[] let presets=[] let editor=nil let collect=fn(v){
+    if !v.is_object(){return}
+    let {text=""}=v if text!=""{texts.push(text)}
+    for i key child in v {
+        if key.to_string()=="resource_create_preset" {presets.push(child)}
+        if key.to_string()=="resource_create_tokens" {editor=child}
+        collect(child)
+    }
+}
+collect(page)
+let has=fn(text){for v in texts {if v==text{return true}}return false}
+assert(has(A.t("Uses the same account and login as ","使用与「")+A.resource_title(H.resource_detail.resource)+A.t(". That pool stays as it is.","」相同的账号和登录，原资源池保持不变。")) && has(A.t("Account limit ","账号上限 ")+A.tokens(700)) && has("other-model"))
+assert(A.page_bar_visible() && A.page_bar_mode()=="resource_create" && A.page_bar_title()==A.t("Another Pool","再建一个资源池"))
+// The presets spread across the account limit, as the slider does.
+assert(editor.maximum==700 && presets.len()==4)
+assert(presets[0].text==A.tokens(175) && presets[1].text==A.tokens(350))
+assert(presets[2].text==A.tokens(525) && presets[3].text==A.tokens(700))
+presets[0].on_click()
+assert(H.resource_create_draft.tokens=="175")
+''',
 }
 
 def main():
