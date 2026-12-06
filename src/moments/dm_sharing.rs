@@ -54,6 +54,13 @@ static PUBLISHED: Mutex<Option<OwnedUserId>> = Mutex::new(None);
 #[derive(Clone, Debug)]
 pub struct SharingSettingChanged;
 
+/// Clears account-scoped Moments DM sharing caches on account switch or logout.
+pub(crate) fn clear_cache() {
+    SHARES.lock().unwrap_or_else(|e| e.into_inner()).take();
+    SETTING.lock().unwrap_or_else(|e| e.into_inner()).take();
+    PUBLISHED.lock().unwrap_or_else(|e| e.into_inner()).take();
+}
+
 fn store_setting(owner: &UserId, share: bool) {
     *SETTING.lock().unwrap() = Some((owner.to_owned(), share));
     Cx::post_action(SharingSettingChanged);

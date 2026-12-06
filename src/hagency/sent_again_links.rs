@@ -139,6 +139,13 @@ fn links() -> std::sync::MutexGuard<'static, Links> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Clears account-scoped sent-again link state on account switch or logout.
+pub(crate) fn clear() {
+    let mut state = links();
+    state.told.clear();
+    state.unknown_in = None;
+}
+
 /// The user's message `original` of `room` was sent again to `agents` as
 /// `copy`, which the server returned: from the send queue as its send
 /// returns, or from a timeline that reads it, also after a restart. Tells

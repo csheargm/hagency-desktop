@@ -3908,6 +3908,11 @@ pub fn note_sent_again(room_id: &RoomId, event_id: &EventId, agents: &[OwnedUser
     }
 }
 
+/// Clears account-scoped sent-again tracking on account switch or logout.
+pub(crate) fn clear_sent_again() {
+    *SENT_AGAIN.lock().unwrap_or_else(|e| e.into_inner()) = SentAgainRecord::new();
+}
+
 /// Whether the room list's sync has taken in a response in `state`: every
 /// state but the first is stored after a successful response, except an
 /// error, or an end, of the very first request (`from: SettingUp`).
