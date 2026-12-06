@@ -116,7 +116,16 @@ impl AgentRuntimeNotice {
 }
 impl Widget for AgentRuntimeNotice {
     fn handle_event(&mut self,cx:&mut Cx,event:&Event,scope:&mut Scope) {
-        if !Service::for_current().is_ok_and(|s|s.identity()==self.identity) {self.view.set_visible(cx,false);self.view.widget(cx,ids!(loading_status)).set_visible(cx,false);self.target=None;return;}
+        let may_change_service = matches!(
+            event,
+            Event::Signal
+                | Event::Timer(_)
+                | Event::Actions(_)
+                | Event::Startup
+                | Event::WindowGotFocus(_)
+                | Event::Foreground
+        );
+        if may_change_service && !Service::for_current().is_ok_and(|s|s.identity()==self.identity) {self.view.set_visible(cx,false);self.view.widget(cx,ids!(loading_status)).set_visible(cx,false);self.target=None;return;}
         if self.timer.is_event(event).is_some() {self.timer=Timer::default();if self.active {self.refresh(cx);}}
         if let Event::Actions(actions)=event {
             for action in actions {
@@ -127,7 +136,10 @@ impl Widget for AgentRuntimeNotice {
                     self.view.set_visible(cx,self.target.is_some() && done.attention);self.view.button(cx,ids!(open)).set_enabled(cx,self.target.is_some() && !done.failed);
                     // Open Service leads to a start button; it is offered only where the Agent can start.
                     self.view.button(cx,ids!(open)).set_visible(cx,!done.no_host);
-                    self.timer=cx.start_timeout(10.0);self.view.redraw(cx);
+                    if self.target.is_some() || done.failed {
+                        self.timer=cx.start_timeout(10.0);
+                    }
+                    self.view.redraw(cx);
                 }
             }
             if self.view.button(cx,ids!(open)).clicked(actions) && let Some((agent,binding))=&self.target {
