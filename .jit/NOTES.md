@@ -506,9 +506,6 @@ Marked `JIT PORT` in the source.
   parked the tokio worker that reached the body ("panic parked on thread tokio-rt-worker ...
   for 600 s"), and the process did not exit on quit. Other runs of the same build did not log
   the panic. A cargo build is not affected.
-- Mobile packaging: `.github/actions/setup-cargo-makepad` reads a makepad git revision from
-  `Cargo.lock`, and on this line makepad is a path checkout, so the iOS and Android jobs need
-  their own port.
 
 ## Not verified
 
