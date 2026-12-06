@@ -373,6 +373,8 @@ impl Ledger {
         // never reuses a revision (see `clear_policy`).
         db.execute_batch("CREATE TABLE IF NOT EXISTS cleared_policies (scope TEXT PRIMARY KEY, revision INTEGER NOT NULL) STRICT")?;
         db.execute_batch("COMMIT")?;
+        db.pragma_update(None, "journal_mode", "WAL")?;
+        db.pragma_update(None, "synchronous", "NORMAL")?;
         db.pragma_update(None, "foreign_keys", true)?;
         Ok(Self {
             db,
