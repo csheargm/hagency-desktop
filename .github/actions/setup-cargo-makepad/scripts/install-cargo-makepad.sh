@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Build cargo-makepad in its own workspace while keeping its SDKs beside the
-# source checkout used by the mobile build and tools/package-octos.py.
+# Build cargo-makepad as an isolated workspace from the pinned .sources/makepad
+# checkout, then restore the checkout so no temporary manifest or lockfile stays behind.
 set -euo pipefail
 
 root=$(cd "$(dirname "${1:-Cargo.lock}")" && pwd)

@@ -112,20 +112,34 @@ def android_env(sdk):
     }
 
 
-def default_android_sdk():
-    """Find cargo-makepad's default SDK in the pinned Makepad checkout."""
-    metadata = json.loads(subprocess.check_output(
-        ["cargo", "metadata", "--locked", "--format-version=1"], cwd=ROOT, text=True))
-    platform = next(p for p in metadata["packages"] if p["name"] == "makepad-platform")
-    makepad = Path(platform["manifest_path"]).parent.parent
-    host = host_target()
+def default_android_sdk(env=None, makepad=None, host=None):
+    """Find cargo-makepad's default SDK directory (~/.makepad or legacy checkout)."""
+    env = os.environ if env is None else env
+    if host is None:
+        host = host_target()
     if "apple" in host:
         name = "macos_aarch64" if host.startswith("aarch64") else "macos_x64"
     elif "windows" in host:
         name = "windows_x64"
     else:
         name = "linux_x64"
-    return makepad / "tools/cargo_makepad" / ("android_33_" + name)
+    dir_name = "android_33_" + name
+    if makepad is None:
+        pinned = ROOT / ".sources/makepad"
+        if pinned.exists():
+            makepad = pinned
+        else:
+            metadata = json.loads(subprocess.check_output(
+                ["cargo", "metadata", "--locked", "--format-version=1"], cwd=ROOT, text=True))
+            platform = next(p for p in metadata["packages"] if p["name"] == "makepad-platform")
+            makepad = Path(platform["manifest_path"]).parent.parent
+    legacy_dir = makepad / "tools/cargo_makepad" / dir_name
+    home = env.get("USERPROFILE") or env.get("HOME")
+    if home:
+        stable_dir = Path(home) / ".makepad" / dir_name
+        if stable_dir.exists() or not legacy_dir.exists():
+            return stable_dir
+    return legacy_dir
 
 
 def build_args(lock, target):
