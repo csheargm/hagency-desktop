@@ -3530,5 +3530,7 @@
   "Imported apps": "Imported apps",
   "Local import": "Local import",
   "Configure": "Configure",
-  "Review the bundle to update its permissions or room access.": "Review the bundle to update its permissions or room access."
+  "Review the bundle to update its permissions or room access.": "Review the bundle to update its permissions or room access.",
+  "Your Agent list could not be loaded. Retrying automatically…": "Your Agent list could not be loaded. Retrying automatically…",
+  "Model resources could not be verified. Retrying automatically…": "Model resources could not be verified. Retrying automatically…"
 }
