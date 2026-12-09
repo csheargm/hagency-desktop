@@ -1695,6 +1695,11 @@ impl HagencyPanel {
     fn select_policy_room(&mut self, cx: &mut Cx, index: usize) {
         self.view.drop_down(cx, ids!(bindings)).set_selected_item(cx, index);
         self.view.drop_down(cx, ids!(policy_binding)).set_selected_item(cx, index);
+        // A confirmation belongs to the Room it was given for, including when the
+        // selection moves by itself (to the private chat after leaving a Room).
+        for id in [ids!(leave_confirm), ids!(takeover), ids!(host_files)] {
+            self.view.check_box(cx, id).set_active(cx, false, Animate::No);
+        }
         self.policy = Value::Null;
         self.runtime_room_active=false;self.agent_service_state=Value::Null;self.service_row_targets.clear();self.runtime_pending_action=None;self.runtime_action_error.clear();
         self.clear_approval_state(cx);
@@ -2134,7 +2139,9 @@ impl HagencyPanel {
         self.view.button(cx, ids!(reply_policy_toggle)).set_visible(cx, false);
         self.view.button(cx, ids!(room_roster_check)).set_visible(cx, project_binding);
         self.view.button(cx, ids!(room_roster_check)).set_enabled(cx, project_binding && !self.busy);
-        if selected_binding.as_ref().is_some_and(|b| string(b,"scopeKind") == "owner_direct") {
+        // The private chat with its owner is not a Room the Agent leaves from here.
+        let owner_direct_selected = selected_binding.as_ref().is_some_and(|b| string(b,"scopeKind") == "owner_direct");
+        if owner_direct_selected {
             self.view.label(cx, ids!(room_roster)).set_text(cx, crate::i18n::tr("This is your private chat with the Agent. Open its chat information to view members."));
         }
         for (id, enabled) in [
@@ -2143,6 +2150,7 @@ impl HagencyPanel {
             (
                 ids!(leave_binding),
                 state.is_some_and(|s| s != "left" && s != "leaving")
+                    && !owner_direct_selected
                     && self.view.check_box(cx, ids!(leave_confirm)).active(cx),
             ),
         ] {
@@ -4682,15 +4690,6 @@ impl Widget for HagencyPanel {
         {
             let index = self.view.drop_down(cx, if budget_room_changed { ids!(policy_binding) } else { ids!(bindings) }).selected_item();
             self.select_policy_room(cx, index);
-            for id in [
-                ids!(leave_confirm),
-                ids!(takeover),
-                ids!(host_files),
-            ] {
-                self.view
-                    .check_box(cx, id)
-                    .set_active(cx, false, Animate::No);
-            }
             self.view
                 .label(cx, ids!(runtime_status))
                 .set_text(cx, crate::i18n::tr("Refresh this Room's runtime status."));
@@ -4784,6 +4783,12 @@ impl Widget for HagencyPanel {
                     && !self.view.check_box(cx, ids!(leave_confirm)).active(cx)
                 {
                     self.status(cx, "Confirm leaving the selected Room first. Other Room bindings remain separate.");
+                    return;
+                }
+                if matches!(action, BindingAction::Leave)
+                    && self.selected(cx, ids!(bindings), &self.bindings).is_some_and(|b| string(&b, "scopeKind") == "owner_direct")
+                {
+                    self.status(cx, "The private chat with this Agent stays. Choose a Room to leave.");
                     return;
                 }
                 if let (Some(agent_id), Some(binding_id)) = (self.agent(cx), self.binding(cx)) {
@@ -6222,6 +6227,28 @@ mod tests {
         assert!(panel.view.button(&mut cx,ids!(leave_binding)).borrow().unwrap().enabled());
         assert!(panel.view.button(&mut cx,ids!(open_binding_chat)).borrow().unwrap().enabled());
 
+    }
+    #[test]
+    fn changing_the_selected_room_clears_the_leave_confirmation() {
+        let mut cx=Cx::new(Box::new(|_,_|{}));
+        let mut panel=cx.with_vm(|vm|{makepad_widgets::script_mod(vm);crate::app::register_widgets(vm);let value=script_eval!(vm,{mod.widgets.HagencyPanel {}});HagencyPanel::script_from_value(vm,value)});
+        panel.bindings = vec![
+            json!({"id":"direct","roomId":"!private:server","scopeKind":"owner_direct","projectId":null,"state":"active"}),
+            json!({"id":"srb_room","roomId":"!project:server","scopeKind":"project","projectId":"project-a","state":"active"})];
+        panel.labels(&mut cx,ids!(bindings),"Select",&panel.bindings,"roomId");
+        panel.select_policy_room(&mut cx,2);
+        for id in [ids!(leave_confirm),ids!(takeover),ids!(host_files)] {panel.view.check_box(&mut cx,id).set_active(&mut cx,true,Animate::No);}
+        panel.sync_navigation(&mut cx);
+        assert!(panel.view.button(&mut cx,ids!(leave_binding)).borrow().unwrap().enabled());
+        // After leaving, the selection moves to the private chat by itself.
+        panel.select_policy_room(&mut cx,1);
+        for id in [ids!(leave_confirm),ids!(takeover),ids!(host_files)] {assert!(!panel.view.check_box(&mut cx,id).active(&mut cx));}
+        panel.sync_navigation(&mut cx);
+        assert!(!panel.view.button(&mut cx,ids!(leave_binding)).borrow().unwrap().enabled());
+        // Even confirmed, the private chat is not left from here.
+        panel.view.check_box(&mut cx,ids!(leave_confirm)).set_active(&mut cx,true,Animate::No);
+        panel.sync_navigation(&mut cx);
+        assert!(!panel.view.button(&mut cx,ids!(leave_binding)).borrow().unwrap().enabled());
     }
     #[test]
     fn room_reply_policy_defaults_to_mentions_and_tracks_only_selected_binding() {

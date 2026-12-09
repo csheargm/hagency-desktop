@@ -3522,5 +3522,6 @@
   "Custom room ID": "自定义房间 ID",
   "Room ID to allow (leave empty for no room access)": "允许访问的房间 ID（留空则拒绝所有房间）",
   "Choose a joined room or space, or enter a Matrix room ID. Leaving this blank denies all Matrix room and space access.": "选择已加入的房间或空间，或手动输入 Matrix 房间 ID；留空将拒绝所有 Matrix 房间与空间访问。",
-  "Warning: This bundle requests Matrix room/space services, but no room is allowed. Choose a room or enter a room ID above, then click Review bundle again.": "警告：该小应用请求了 Matrix 房间/空间权限，但尚未授权任何房间。请在上方选择已加入的房间或输入房间 ID，然后重新点击 Review bundle。"
+  "Warning: This bundle requests Matrix room/space services, but no room is allowed. Choose a room or enter a room ID above, then click Review bundle again.": "警告：该小应用请求了 Matrix 房间/空间权限，但尚未授权任何房间。请在上方选择已加入的房间或输入房间 ID，然后重新点击 Review bundle。",
+  "The private chat with this Agent stays. Choose a Room to leave.": "与此 Agent 的私聊会保留。请选择要离开的房间。"
 }
