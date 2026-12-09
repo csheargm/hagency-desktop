@@ -32,6 +32,7 @@ use std::{
 const MAX_EVENTS: usize = 64;
 const ADMISSION_BARRIER: Duration = Duration::from_secs(15);
 const MONITOR_PERIOD: Duration = Duration::from_secs(15);
+const SERVICE_RECOVERY_PERIOD: Duration = Duration::from_secs(5);
 const READ_PERIOD: Duration = Duration::from_secs(60);
 const MAX_PAGES: usize = 8;
 const PROVIDER_PERIOD: Duration = Duration::from_secs(300);
@@ -654,8 +655,9 @@ impl Inner {
         // the normal start controller with fresh gates.
         match owner.restore_runtime_intents().await {
             Ok(value) => {
-                let total = value["recoveries"].as_array().map_or(0, Vec::len);
-                tracing::info!(total, "Agent startup recovery evaluated");
+                let rows = value["recoveries"].as_array().map(Vec::as_slice).unwrap_or_default();
+                let restored = rows.iter().filter(|row| row["restored"] == true).count();
+                tracing::info!(total = rows.len(), restored, "Agent startup recovery evaluated");
             }
             Err(error) => tracing::warn!(code = %error.code, "Agent startup recovery unavailable"),
         }
@@ -699,7 +701,18 @@ impl Inner {
         }
         #[cfg(not(feature = "resource-adoption"))]
         let _ = (selection, &gate);
-        let monitor = tokio::spawn(monitor(Arc::downgrade(self), custody.clone(), owner.clone(), retired.clone(), epoch));
+        let monitor_host = Arc::downgrade(self);
+        let (monitor_custody, monitor_owner, monitor_retired) = (custody.clone(), owner.clone(), retired.clone());
+        let recovery_gate: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new({
+            let monitor_host = monitor_host.clone();
+            move || gate() && monitor_host.upgrade().is_some_and(|inner| inner.generation.load(Ordering::Acquire) == epoch)
+        });
+        let monitor = tokio::spawn(async move {
+            tokio::select! {
+                _ = monitor(monitor_host, monitor_custody, monitor_owner.clone(), monitor_retired, epoch) => {},
+                _ = watch_agent_services(&monitor_owner, &recovery_gate) => {},
+            }
+        });
         *hosted = Some(Hosted {
             custody,
             owner,
@@ -990,6 +1003,26 @@ async fn monitor(
                     });
                 if retired.load(Ordering::Acquire) || inner.generation.load(Ordering::Acquire) != epoch { return; }
                 lock(&inner.reads).refresh(reads);
+            }
+        }
+    }
+}
+
+async fn watch_agent_services(owner: &NativeOwner, admitted: &Arc<dyn Fn() -> bool + Send + Sync>) {
+    let mut delay = SERVICE_RECOVERY_PERIOD;
+    loop {
+        tokio::time::sleep(delay).await;
+        if !admitted() {
+            // The authorization monitor owns retirement. A temporary SDK
+            // outage may make the gate false without ending the owner.
+            continue;
+        }
+        match owner.reconcile_agent_service(admitted).await {
+            Ok(()) => delay = SERVICE_RECOVERY_PERIOD,
+            Err(error) => {
+                delay = (delay * 2).min(Duration::from_secs(60));
+                tracing::warn!(stage = "agent_service_recovery", code = %error.code, retry_in_s = delay.as_secs(),
+                    "Agent service reconciliation unavailable");
             }
         }
     }

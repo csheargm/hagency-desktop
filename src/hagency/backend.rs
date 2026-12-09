@@ -127,6 +127,7 @@ fn recovery_error_code(code: &str) -> &'static str {
         "local_state_unavailable" => "local_state_unavailable",
         "device_transport_unavailable" => "device_transport_unavailable",
         "storage_unavailable" => "storage_unavailable",
+        "agent_local_io_unavailable" => "agent_local_io_unavailable",
         "matrix_account_changed" => "matrix_account_changed",
         "matrix_authorization_unavailable" => "matrix_authorization_unavailable",
         "authorization_time_window_unavailable" => "authorization_time_window_unavailable",

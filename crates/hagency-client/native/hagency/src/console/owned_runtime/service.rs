@@ -1,14 +1,18 @@
 //! One explicit service intent per Agent. Room workers retain their own context,
 //! authorization and ledger. Discovery never carries credentials or tool grants.
 use super::*;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(super) const ALL_ROOMS: &str = "*";
 pub(super) struct ServiceEntry {
     pin: DevicePin,
+    intent: RuntimeIntent,
     gate: Arc<Mutex<()>>,
     cancel: watch::Sender<bool>,
     task: RetainedTask,
     health: watch::Receiver<ServiceHealth>,
+    fenced: Arc<AtomicBool>,
+    restart: ServiceRestart,
 }
 #[derive(Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -21,6 +25,24 @@ struct RetryState {
     failures: u8,
     next: Instant,
     error: &'static str,
+}
+#[derive(Clone, Copy, Default)]
+struct ServiceRestart {
+    failures: u8,
+    next: Option<Instant>,
+}
+impl ServiceRestart {
+    fn due(&mut self, now: Instant) -> bool {
+        if self.next.is_some_and(|next| now.saturating_duration_since(next) > Duration::from_secs(60)) {
+            *self = Self::default();
+        }
+        if now < *self.next.get_or_insert(now + Duration::from_secs(2)) {
+            return false;
+        }
+        self.failures = self.failures.saturating_add(1).min(6);
+        self.next = Some(now + Duration::from_secs((2u64 << self.failures).min(60)));
+        true
+    }
 }
 fn schedule_retry(
     retries: &mut BTreeMap<String, RetryState>,
@@ -129,8 +151,24 @@ fn serving_delay(busy: bool, quiet: &mut u8) -> Duration {
 fn agent_retired(value: &serde_json::Value) -> bool {
     value["agent"]["state"].as_str() == Some("retired")
 }
+fn service_exit_is_fenced(reason: &str) -> bool {
+    matches!(reason, "cancelled" | "service_turned_off" | "runtime_closing" | "agent_retired" | "device_identity_changed" | "agent_execution_device_required")
+}
 
 impl ServiceEntry {
+    fn awaiting_recovery(&self) -> bool {
+        self.task.is_finished() && !*self.cancel.borrow() && !self.fenced.load(Ordering::Acquire)
+    }
+    fn recovery_matches(&self, pin: &DevicePin, intent: &RuntimeIntent) -> bool {
+        &self.pin == pin && self.intent == *intent
+            && !*self.cancel.borrow() && !self.fenced.load(Ordering::Acquire)
+    }
+    fn recoverable(&self, pin: &DevicePin, intent: &RuntimeIntent) -> bool {
+        self.task.is_finished() && self.recovery_matches(pin, intent)
+    }
+    fn claim_restart(&mut self, pin: &DevicePin, intent: &RuntimeIntent, now: Instant) -> bool {
+        self.recoverable(pin, intent) && self.restart.due(now)
+    }
     pub(super) fn profile_matches(&self, pin: &DevicePin) -> bool {
         self.pin.origin == pin.origin
             && self.pin.issuer == pin.issuer
@@ -164,19 +202,19 @@ fn read_options(path: &std::path::Path, identity: &str) -> Result<SavedOptions, 
     use std::io::Read;
     let file = match hagency_store::private::open(path, false) {
         Ok(file) => file,
-        Err(_) if !path.exists() => {
+        Err(hagency_store::Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(SavedOptions {
                 version: RUNTIME_STATE_VERSION,
                 profile_identity: identity.into(),
                 options: Vec::new(),
             });
         }
-        Err(_) => return Err(RuntimeError::Profile),
+        Err(error) => return Err(runtime_store_error("open_agent_service_options", error)),
     };
     let mut bytes = Vec::new();
     file.take(262145)
         .read_to_end(&mut bytes)
-        .map_err(|_| RuntimeError::Profile)?;
+        .map_err(|error| runtime_io_error("read_agent_service_options", &error))?;
     if bytes.len() > 262144 {
         return Err(RuntimeError::Profile);
     }
@@ -214,10 +252,8 @@ fn save_options(
     option: ServiceOptions,
 ) -> Result<(), RuntimeError> {
     let lock_path = path.with_file_name("agent-service-options.lock");
-    let lock = hagency_store::private::open(&lock_path, true)
-        .or_else(|_| hagency_store::private::open(&lock_path, false))
-        .map_err(|_| RuntimeError::Profile)?;
-    lock.try_lock().map_err(|_| RuntimeError::Profile)?;
+    let lock = open_runtime_lock(&lock_path, "open_agent_service_options_lock")?;
+    lock.try_lock().map_err(|error| runtime_io_error("lock_agent_service_options", &error.into()))?;
     let mut values = read_options(path, identity)?;
     values
         .options
@@ -227,7 +263,8 @@ fn save_options(
     if bytes.len() > 262144 || values.options.len() > 1024 {
         return Err(RuntimeError::Profile);
     }
-    hagency_store::private::replace(path, &bytes).map_err(|_| RuntimeError::Profile)
+    hagency_store::private::replace(path, &bytes)
+        .map_err(|error| runtime_store_error("write_agent_service_options", error))
 }
 
 /// An owner request's failure, read by `said()` as every failure of this host
@@ -269,17 +306,15 @@ fn remove_agent_intents(
     agent: &str,
 ) -> Result<(), RuntimeError> {
     let lock_path = path.with_file_name("runtime-intents.lock");
-    let lock = hagency_store::private::open(&lock_path, true)
-        .or_else(|_| hagency_store::private::open(&lock_path, false))
-        .map_err(|_| RuntimeError::Profile)?;
-    lock.try_lock().map_err(|_| RuntimeError::Profile)?;
+    let lock = open_runtime_lock(&lock_path, "open_runtime_intent_lock")?;
+    lock.try_lock().map_err(|error| runtime_io_error("lock_runtime_intents", &error.into()))?;
     let mut values = read_intents(path, identity)?;
     values.intents.retain(|intent| intent.agent_id != agent);
     hagency_store::private::replace(
         path,
         &serde_json::to_vec(&values).map_err(|_| RuntimeError::Profile)?,
     )
-    .map_err(|_| RuntimeError::Profile)
+    .map_err(|error| runtime_store_error("remove_agent_intents", error))
 }
 fn service_enabled(
     path: &std::path::Path,
@@ -350,6 +385,34 @@ async fn owner_connection(
 }
 
 impl OwnedRuntime {
+    pub(in crate::console) async fn claim_service_recovery(
+        &self,
+        console: &Console,
+    ) -> Result<Option<RuntimeIntent>, RuntimeError> {
+        let _activity = self.tasks.enter().map_err(|_| RuntimeError::Stopped)?;
+        if !self.services.lock().await.values().any(ServiceEntry::awaiting_recovery) {
+            return Ok(None);
+        }
+        let device = console.authorized_device().await.map_err(device_error)?;
+        let pin = DevicePin::from(&device);
+        let mut services = self.services.lock().await;
+        device.bearer().map_err(|_| RuntimeError::Authorization)?;
+        for entry in services.values().filter(|entry| entry.pin != pin) {
+            entry.fenced.store(true, Ordering::Release);
+        }
+        if !services.values().any(|entry| entry.recoverable(&pin, &entry.intent)) {
+            return Ok(None);
+        }
+        let (path, profile_id) = intent_location(console, &device)?;
+        for intent in intents_for_device(read_intents(&path, &profile_id)?, device.device_id()) {
+            let Some(entry) = services.get_mut(&identity(&device, &intent.agent_id)) else { continue };
+            if entry.claim_restart(&pin, &intent, Instant::now()) {
+                return Ok(Some(intent));
+            }
+        }
+        Ok(None)
+    }
+
     pub(in crate::console) async fn saved_service_options(
         &self,
         console: &Console,
@@ -376,6 +439,7 @@ impl OwnedRuntime {
         let device = console.authorized_device().await.map_err(device_error)?;
         device.bearer().map_err(|_| RuntimeError::Authorization)?;
         let pin = DevicePin::from(&device);
+        let key = identity(&device, &config.agent_id);
         let assigned = console
             .owner_api_pinned(
                 &pin,
@@ -383,20 +447,27 @@ impl OwnedRuntime {
                     agent: config.agent_id.clone(),
                 },
             )
-            .await
-            .map_err(owner_error)?;
+            .await.map_err(assignment_error);
+        if matches!(assigned, Err(RuntimeError::ExecutionDevice)) {
+            self.fence_service_recovery(&key, &pin).await;
+        }
+        let assigned = assigned?;
+        if assigned.owner != device.owner_mxid()
+            || assigned.value["agent"]["ownerUserId"] != device.user_id()
+        {
+            return Err(RuntimeError::Authorization);
+        }
         if agent_retired(&assigned.value) {
+            self.fence_service_recovery(&key, &pin).await;
             // Recovery of an intent saved before the Agent was retired: drop
             // it so the next restart does not ask again.
             let (path, profile_id) = intent_location(&console, &device)?;
             let _ = remove_agent_intents(&path, &profile_id, &config.agent_id);
             return Err(RuntimeError::Execution("agent_retired"));
         }
-        verify_execution_device(&assigned.value, &config.agent_id, device.device_id())?;
-        if assigned.owner != device.owner_mxid()
-            || assigned.value["agent"]["ownerUserId"] != device.user_id()
-        {
-            return Err(RuntimeError::Authorization);
+        if let Err(error) = verify_execution_device(&assigned.value, &config.agent_id, device.device_id()) {
+            self.fence_service_recovery(&key, &pin).await;
+            return Err(error);
         }
         config.binding_id = ALL_ROOMS.into();
         // Agent-wide starts do not inherit private Room file access. Shared
@@ -421,7 +492,6 @@ impl OwnedRuntime {
         config.shared_workspace_pin = if config.shared_workspace { Some(shared_workspace_pin(&config.profile.cwd)?) } else { None };
         let (path, profile_id) = intent_location(&console, &device)?;
 
-        let key = identity(&device, &config.agent_id);
         let mut services = self.services.lock().await;
         self.tasks.check_open().map_err(|_| RuntimeError::Stopped)?;
         device.bearer().map_err(|_| RuntimeError::Authorization)?;
@@ -446,16 +516,26 @@ impl OwnedRuntime {
             shared_workspace: config.shared_workspace,
             shared_workspace_pin: config.shared_workspace_pin.clone(),
         };
-        save_options(
-            &path.with_file_name("agent-service-options.json"),
-            &profile_id,
-            ServiceOptions {
-                agent_id: config.agent_id.clone(),
-                device_id: device.device_id().into(),
+        let restart = if let (Some(_), Some(entry)) = (&config.recovery_consent_id, services.get(&key)) {
+            if !entry.recovery_matches(&pin, &intent) {
+                return Err(RuntimeError::Stopped);
+            }
+            entry.restart
+        } else {
+            ServiceRestart::default()
+        };
+        if config.recovery_consent_id.is_none() {
+            save_options(
+                &path.with_file_name("agent-service-options.json"),
+                &profile_id,
+                ServiceOptions {
+                    agent_id: config.agent_id.clone(),
+                    device_id: device.device_id().into(),
 
-                effort: config.profile.effort.clone(),
-            },
-        )?;
+                    effort: config.profile.effort.clone(),
+                },
+            )?;
+        }
         change_intent_checked(
             &path,
             &profile_id,
@@ -477,6 +557,9 @@ impl OwnedRuntime {
         let host = console.clone();
         let task_pin = pin.clone();
         let agent_id = config.agent_id.clone();
+        let saved_intent = intent.clone();
+        let fenced = Arc::new(AtomicBool::new(false));
+        let task_fence = fenced.clone();
         let task = tokio::spawn(async move {
             let mut attempted = BTreeSet::new();
             let mut retries: BTreeMap<String, RetryState> = BTreeMap::new();
@@ -503,6 +586,7 @@ impl OwnedRuntime {
                         let assigned = host.owner_api_pinned(&task_pin, OwnerOperation::Agent { agent: intent.agent_id.clone() })
                             .await.map_err(assignment_error)?;
                         if agent_retired(&assigned.value) {
+                            task_fence.store(true, Ordering::Release);
                             if remove_agent_intents(&path, &profile_id, &intent.agent_id).is_err() {
                                 tracing::warn!(stage = "agent_service", agent = %intent.agent_id, "The intent of a retired Agent could not be removed; a restart refuses it");
                             }
@@ -641,6 +725,9 @@ impl OwnedRuntime {
             };
             // The owner's own stop or a closing runtime is routine; any other
             // end means this device no longer serves the Agent.
+            if service_exit_is_fenced(reason) {
+                task_fence.store(true, Ordering::Release);
+            }
             if matches!(reason, "cancelled" | "service_turned_off" | "runtime_closing" | "agent_retired") {
                 tracing::info!(stage = "agent_service", agent = %intent.agent_id, reason, "Agent service ended");
             } else {
@@ -660,14 +747,22 @@ impl OwnedRuntime {
             key,
             ServiceEntry {
                 pin,
+                intent: saved_intent,
                 gate,
                 cancel,
                 task,
                 health: health_receiver,
+                fenced,
+                restart,
             },
         );
         drop(services);
         self.agent_service_status(&console, &agent_id).await
+    }
+    async fn fence_service_recovery(&self, key: &str, pin: &DevicePin) {
+        if let Some(entry) = self.services.lock().await.get(key).filter(|entry| &entry.pin == pin) {
+            entry.fenced.store(true, Ordering::Release);
+        }
     }
     pub(in crate::console) async fn agent_service_status(
         &self,
@@ -699,16 +794,29 @@ impl OwnedRuntime {
                     agent: agent.into(),
                 },
             )
-            .await
-            .map_err(owner_error)?;
+            .await;
         let runtime = self.status(console, agent).await?;
         let services = self.services.lock().await;
         let entry = services.get(&identity(&device, agent));
         let watcher_running =
-            entry.is_some_and(|entry| !entry.task.is_finished() && !*entry.cancel.borrow());
-        let health = entry
+            entry.is_some_and(|entry| entry.pin == pin && !entry.task.is_finished() && !*entry.cancel.borrow());
+        let mut health = entry
             .map(|entry| entry.health.borrow().clone())
             .unwrap_or_default();
+        if intent.is_some() && !watcher_running {
+            health.phase = "enabled_not_running";
+            health.last_error.get_or_insert("agent_service_not_running");
+        }
+        let rooms = match reply {
+            Ok(reply) => reply.value["bindings"].clone(),
+            Err(error) => {
+                let error = owner_error(error);
+                if health.phase != "enabled_not_running" || !error.unanswered() {
+                    return Err(error);
+                }
+                serde_json::Value::Null
+            }
+        };
         let running = runtime.as_ref().is_some_and(|status| {
             status.phase != "stopped"
                 && status.bindings.iter().any(|child| {
@@ -719,7 +827,7 @@ impl OwnedRuntime {
         Ok(serde_json::json!({"runtime":runtime,"service":{
             "enabled":intent.is_some(),"running":running,"watcherRunning":watcher_running,"warning":options_warning,"phase":health.phase,"lastError":health.last_error,"problems":health.problems,"deviceId":device.device_id(),
             "effort":options.as_ref().map(|value| &value.effort).or_else(||intent.as_ref().map(|value| &value.effort)),
-            "rooms":reply.value["bindings"]},"nativeTools":native_tools,"strictTokenCap":false}))
+            "rooms":rooms},"nativeTools":native_tools,"strictTokenCap":false}))
     }
     pub(in crate::console) async fn stop_agent_service(
         &self,
@@ -811,7 +919,12 @@ impl OwnedRuntime {
         let stop_result = self.cancel_agent_entry(console, &pin, agent).await;
         drop(_gate);
         if let Some(entry) = entry {
-            let _ = entry.task.await;
+            let _ = entry.task.join().await;
+            // A failed journal write must not turn an explicit Stop into
+            // permission for this daemon to recover the old consent.
+            if consent_result.is_err() {
+                services.insert(key, entry);
+            }
         }
         drop(services);
         consent_result?;
@@ -873,7 +986,7 @@ impl OwnedRuntime {
         for (key, task) in pending {
             let _ = task.join().await;
             let mut services = self.services.lock().await;
-            if services
+            if pin.is_none() && services
                 .get(&key)
                 .is_some_and(|entry| entry.task.same(&task))
             {
@@ -1214,6 +1327,85 @@ mod tests {
             assert_eq!(backoff.next_pass(&Ok(())), NextPass::After(Duration::from_secs(2)));
         }
         assert!(backoff.recovered());
+    }
+    async fn exited_service() -> ServiceEntry {
+        let pin = DevicePin {
+            origin: "https://server.example/".into(), issuer: "issuer".into(),
+            subject: "subject".into(), owner: "@owner:example".into(),
+            user: "owner".into(), id: "device".into(), generation: 1,
+        };
+        let intent = RuntimeIntent {
+            agent_id: "agent".into(), binding_id: ALL_ROOMS.into(), device_id: pin.id.clone(),
+            consent_id: "f".repeat(64), effort: "low".into(), host_files: false,
+            shared_workspace: false, shared_workspace_pin: None,
+        };
+        let (cancel, _) = watch::channel(false);
+        let (_, health) = watch::channel(ServiceHealth::default());
+        let task = TaskCustody::default().track(tokio::spawn(async {}));
+        task.join().await.unwrap();
+        ServiceEntry {
+            pin, intent, gate: Arc::new(Mutex::new(())), cancel, task, health,
+            fenced: Arc::default(), restart: ServiceRestart::default(),
+        }
+    }
+    #[test]
+    fn service_reconciliation_retries_an_unexpected_exit_with_a_bounded_delay() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut entry = runtime.block_on(exited_service());
+        let (pin, intent) = (entry.pin.clone(), entry.intent.clone());
+        let mut now = Instant::now();
+        assert!(!entry.claim_restart(&pin, &intent, now));
+        for seconds in [2, 4, 8, 16, 32, 60, 60, 60] {
+            now += Duration::from_secs(seconds);
+            assert!(!entry.claim_restart(&pin, &intent, now - Duration::from_millis(1)));
+            assert!(entry.claim_restart(&pin, &intent, now));
+            assert!(!entry.claim_restart(&pin, &intent, now));
+        }
+    }
+    #[test]
+    fn service_reconciliation_refuses_stopped_retired_and_replaced_watches() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut entry = runtime.block_on(exited_service());
+        let (pin, intent) = (entry.pin.clone(), entry.intent.clone());
+        let now = Instant::now();
+        entry.restart.next = Some(now);
+        let mut replaced = intent.clone();
+        replaced.consent_id = "0".repeat(64);
+        assert!(!entry.claim_restart(&pin, &replaced, now));
+        let mut next_device = pin.clone();
+        next_device.generation += 1;
+        assert!(!entry.claim_restart(&next_device, &intent, now));
+        entry.cancel_now();
+        // The persisted intent can still be present when Stop hits ENOSPC.
+        assert!(!entry.claim_restart(&pin, &intent, now));
+        let mut retired = runtime.block_on(exited_service());
+        retired.restart.next = Some(now);
+        retired.fenced.store(service_exit_is_fenced("agent_retired"), Ordering::Release);
+        assert!(!retired.claim_restart(&pin, &intent, now));
+    }
+    #[test]
+    fn service_reconciliation_backs_off_on_disk_full_without_losing_its_code() {
+        let io = std::io::Error::from(std::io::ErrorKind::StorageFull);
+        let error = runtime_store_error("write_runtime_intents", hagency_store::Error::Io(io));
+        assert_eq!(failure_code(&Err(error)), Some("agent_local_io_unavailable"));
+        let sqlite = rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(13), None);
+        let failure = Err(runtime_ledger_error("agent_ledger", hagency_agent_local::Error::Sql(sqlite)));
+        assert_eq!(failure_code(&failure), Some("agent_local_io_unavailable"));
+        let now = Instant::now();
+        let mut restart = ServiceRestart::default();
+        assert!(!restart.due(now));
+        assert!(restart.due(now + Duration::from_secs(2)));
+        assert!(restart.due(now + Duration::from_secs(6)));
+    }
+    #[test]
+    fn service_reconciliation_exposes_a_room_worker_that_exited_without_status() {
+        let (status, observed) = watch::channel(RuntimeStatus::new("agent", "online_chat_only", None));
+        drop(BindingExit(status.clone()));
+        assert_eq!(observed.borrow().phase, "stopped");
+        assert_eq!(observed.borrow().last_error, Some("agent_worker_exited"));
+        status.send_replace(RuntimeStatus::new("agent", "stopped", Some("agent_local_io_unavailable")));
+        drop(BindingExit(status));
+        assert_eq!(observed.borrow().last_error, Some("agent_local_io_unavailable"));
     }
     #[test]
     fn discovery_excludes_paused_and_foreign_rooms_and_discovers_new_rooms() {

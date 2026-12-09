@@ -190,6 +190,7 @@ pub(crate) fn runtime_list_label(runtime:Option<&Result<Value,String>>,agent:&st
     let Some(runtime)=runtime else {return "Checking local processing…";};
     let Ok(value)=runtime else {return "Local processing could not be verified. Refresh to retry.";};
     if value["service"]["enabled"] == false && value["runtime"].is_null() {return "Not running on this device. Open Service to configure and start.";}
+    if value["service"]["phase"] == "enabled_not_running" {return "Agent service is enabled. Its watcher has stopped.";}
     if value["service"]["enabled"] == true && (value["service"]["watcherRunning"] == false || !string(&value["service"],"lastError").is_empty()) {return "Service needs attention. Refresh status or stop and start again.";}
     if !array(&value["service"],"problems").is_empty() {return "Some Rooms could not start. The service will retry automatically.";}
     if value["service"]["enabled"] == true && value["runtime"].is_null() {return if value["service"]["phase"] == "starting" {"Starting service. Discovering connected Rooms…"} else {"Service enabled. Waiting for an available Room."};}
@@ -217,6 +218,8 @@ fn runtime_diagnostic(code: &str) -> String {
         "authorization_or_lease_lost" => "Runtime authorization or its lease was lost. Stop the service, check your account and device assignment, then start again.",
         "device_transport_unavailable" => "The runtime could not reach the server. Check the connection; the service will retry automatically.",
         "storage_unavailable" => SERVER_STORAGE_UNAVAILABLE,
+        "agent_local_io_unavailable" => "Local Agent storage could not be accessed. Check available disk space and access. The service will retry automatically.",
+        "agent_worker_exited" => "A Room worker exited unexpectedly. The service will retry automatically.",
         // The wall clock ended the lease ahead of its count: the computer slept, or its clock was set.
         "execution_lease_elapsed" => "The Agent's lease ran out while this computer was asleep or its clock was changed. The service will retry automatically.",
         "agent_process_closing" => "The previous runtime is still stopping. The service will retry automatically.",
@@ -241,7 +244,8 @@ pub(crate) fn runtime_service_description(runtime: Option<&Result<Value,String>>
     let value=match runtime {Ok(value)=>value,Err(code)=>{text.push_str(&format!("\n{}",runtime_diagnostic(code)));return text;}};
     let mut diagnostics=Vec::new();
     let mut add=|code:&str| {if !code.is_empty() {let message=runtime_diagnostic(code);if !diagnostics.contains(&message) {diagnostics.push(message);}}};
-    add(string(&value["service"],"lastError"));
+    let service_error=string(&value["service"],"lastError");
+    if service_error != "agent_service_not_running" {add(service_error);}
     // A mismatched runtime must never supply another Agent's diagnostics.
     if string(&value["runtime"],"agentId")==agent {
         add(string(&value["runtime"],"lastError"));
@@ -523,6 +527,9 @@ fn user_error(error: &str) -> &str {
     match error {
         "shared_workspace_changed" => "The workspace changed. Refresh its settings and confirm the directory again.",
         "storage_unavailable" => SERVER_STORAGE_UNAVAILABLE,
+        "agent_service_not_running" => "Agent service is enabled. Its watcher has stopped.",
+        "agent_local_io_unavailable" => "Local Agent storage could not be accessed. Check available disk space and access. The service will retry automatically.",
+        "agent_worker_exited" => "A Room worker exited unexpectedly. The service will retry automatically.",
         "configuration_unsupported" | "unsupported_hagency_capabilities" => "This server does not support execution device configuration. Upgrade the server and execution device client, then refresh.",
         "server_unavailable" | "configuration_local_state_unavailable" => "Could not reach execution device configuration. Check your connection and refresh.",
         "configuration_authority_changed" | "configuration_authority_invalidated" => "Account or device authorization changed. Sign in again and reopen this Agent.",
@@ -5882,6 +5889,12 @@ mod tests {
         assert!(room.contains(message), "{room}");
         let recovered = json!({"agentId":"a","phase":"online_chat_only","lastError":null});
         assert!(!runtime_summary(&recovered, "a", None).contains(message));
+    }
+    #[test]
+    fn enabled_service_with_an_exited_watcher_has_its_own_status() {
+        let state = json!({"service":{"enabled":true,"watcherRunning":false,"phase":"enabled_not_running","lastError":"agent_service_not_running"},"runtime":null});
+        let description = runtime_service_description(Some(&Ok(state)), "a");
+        assert_eq!(description, crate::i18n::tr("Agent service is enabled. Its watcher has stopped."));
     }
     #[test]
     fn service_detail_does_not_claim_readiness_and_preserves_action_failure() {

@@ -1846,36 +1846,47 @@ impl NativeOwner {
         };
         let mut results = Vec::new();
         for intent in intents {
-            let input = intent.start_input();
-            let result = self
-                .execute(Command::Local {
-                    agent_id: intent.agent_id.clone(),
-                    action: if intent.binding_id == "*" {
-                        LocalAction::StartAgentService
-                    } else {
-                        LocalAction::RuntimeStart
-                    },
-                    input: Some(if intent.binding_id == "*" {
-                        let mut input = input;
-                        input.as_object_mut().unwrap().remove("bindingId");
-                        input
-                    } else {
-                        input
-                    }),
-                    binding_id: if intent.binding_id == "*" {
-                        None
-                    } else {
-                        Some(intent.binding_id.clone())
-                    },
-                    requester: None,
-                })
-                .await;
+            let result = self.execute(Self::runtime_intent_command(&intent)).await;
             results.push(match result {
                 Ok(value) => json!({"agentId":intent.agent_id,"bindingId":intent.binding_id,"restored":true,"runtime":value["runtime"]}),
                 Err(error) => json!({"agentId":intent.agent_id,"bindingId":intent.binding_id,"restored":false,"error":error.code}),
             });
         }
         Ok(json!({"recoveries":results}))
+    }
+    fn runtime_intent_command(intent: &super::owned_runtime::RuntimeIntent) -> Command {
+        let mut input = intent.start_input();
+        let service = intent.binding_id == "*";
+        if service {
+            input.as_object_mut().unwrap().remove("bindingId");
+        }
+        Command::Local {
+            agent_id: intent.agent_id.clone(),
+            action: if service { LocalAction::StartAgentService } else { LocalAction::RuntimeStart },
+            input: Some(input),
+            binding_id: (!service).then(|| intent.binding_id.clone()),
+            requester: None,
+        }
+    }
+    /// Reconcile one exited watcher. The command lock orders the snapshot and
+    /// checked restart against explicit Stop and provider changes.
+    pub(crate) async fn reconcile_agent_service(&self, admitted: &Arc<dyn Fn() -> bool + Send + Sync>) -> Result<(), NativeError> {
+        let Ok(_guard) = self.0.calls.try_lock() else { return Ok(()) };
+        if !admitted() || self.is_retired() {
+            return Ok(());
+        }
+        let console = &self.0.host.console;
+        let intent = console.0.owned_runtime.claim_service_recovery(console).await.map_err(|error| {
+            let code = super::owned_runtime::failure_code(&Err(error)).unwrap_or("runtime_stopped");
+            failure(503, code)
+        })?;
+        let Some(intent) = intent else { return Ok(()) };
+        let result = self.execute_admitted_locked(Self::runtime_intent_command(&intent), Some(admitted)).await;
+        match result {
+            Ok(_) => tracing::info!(stage = "agent_service_recovery", agent = %intent.agent_id, "Agent service watcher restarted"),
+            Err(ref error) => tracing::warn!(stage = "agent_service_recovery", agent = %intent.agent_id, code = %error.code, "Agent service watcher restart failed"),
+        }
+        result.map(|_| ())
     }
     pub async fn execute(&self, command: Command) -> Result<Value, NativeError> {
         self.admit_owner_command(&command).await?;

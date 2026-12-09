@@ -122,6 +122,7 @@ fn runtime_error(e: super::owned_runtime::RuntimeError) -> OwnerError {
         ExecutionDevice => error(409, "agent_execution_device_required"),
         LedgerRecovery => error(409, "ledger_recovery_required"),
         Profile => error(409, "runtime_profile_unavailable"),
+        LocalIo => error(503, "agent_local_io_unavailable"),
         Provider => error(401, "provider_authorization_lost"),
         Execution(code) => error(503, code),
         Transport => error(503, "device_transport_unavailable"),
@@ -1026,10 +1027,11 @@ async fn call(req: &mut Request, depot: &Depot) -> Result<Value, OwnerError> {
                     profile_identity(&reply.origin, &reply.issuer, &reply.subject, &reply.owner)
                         .map_err(|_| error(403, "owner_scope_required"))?;
                 let ledger =
-                    Ledger::open_scoped(&path, &reply.owner, &profile_id).map_err(local_error)?;
+                    Ledger::open_scoped(&path, &reply.owner, &profile_id)
+                        .map_err(|error| runtime_error(super::owned_runtime::runtime_ledger_error("agent_service_profile_open", error)))?;
                 let profile = ledger
                     .agent_model_profile(&reply.owner, &agent)
-                    .map_err(local_error)?
+                    .map_err(|error| runtime_error(super::owned_runtime::runtime_ledger_error("agent_service_profile_read", error)))?
                     .ok_or_else(|| error(409, "runtime_profile_unavailable"))?;
                 if !input.accepts_shared_workspace(&profile.workspace_root) {
                     return Err(error(409, "shared_workspace_changed"));
@@ -1046,17 +1048,12 @@ async fn call(req: &mut Request, depot: &Depot) -> Result<Value, OwnerError> {
                 if profile.credential_ref != provider.credential_ref {
                     return Err(error(409, "provider_profile_mismatch"));
                 }
-                let saved_options = host
-                    .0
-                    .owned_runtime
-                    .saved_service_options(host, &agent)
-                    .await
-                    .map_err(runtime_error)?;
-                let effort = input
-                    .effort
-                    .clone()
-                    .or_else(|| saved_options.as_ref().map(|value| value.effort.clone()))
-                    .unwrap_or_else(default_effort);
+                let effort = if let Some(effort) = &input.effort {
+                    effort.clone()
+                } else {
+                    host.0.owned_runtime.saved_service_options(host, &agent).await.map_err(runtime_error)?
+                        .map(|value| value.effort).unwrap_or_else(default_effort)
+                };
                 let config = super::owned_runtime::StartConfig {
                     agent_id: agent,
                     binding_id: "*".into(),

@@ -130,19 +130,19 @@ fn read_intents(path: &std::path::Path, identity: &str) -> Result<RuntimeIntents
     use std::io::Read;
     let file = match hagency_store::private::open(path, false) {
         Ok(file) => file,
-        Err(_) if !path.exists() => {
+        Err(hagency_store::Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(RuntimeIntents {
                 version: RUNTIME_STATE_VERSION,
                 profile_identity: identity.into(),
                 intents: Vec::new(),
             });
         }
-        Err(_) => return Err(RuntimeError::Profile),
+        Err(error) => return Err(runtime_store_error("open_runtime_intents", error)),
     };
     let mut bytes = Vec::new();
     file.take(262145)
         .read_to_end(&mut bytes)
-        .map_err(|_| RuntimeError::Profile)?;
+        .map_err(|error| runtime_io_error("read_runtime_intents", &error))?;
     if bytes.len() > 262144 {
         return Err(RuntimeError::Profile);
     }
@@ -210,10 +210,8 @@ fn change_intent_checked(
     expected_consent: Option<&str>,
 ) -> Result<(), RuntimeError> {
     let lock_path = path.with_file_name("runtime-intents.lock");
-    let lock = hagency_store::private::open(&lock_path, true)
-        .or_else(|_| hagency_store::private::open(&lock_path, false))
-        .map_err(|_| RuntimeError::Profile)?;
-    lock.try_lock().map_err(|_| RuntimeError::Profile)?;
+    let lock = open_runtime_lock(&lock_path, "open_runtime_intent_lock")?;
+    lock.try_lock().map_err(|error| runtime_io_error("lock_runtime_intents", &error.into()))?;
     let mut values = read_intents(path, identity)?;
     // This comparison and publication share the journal lock with Stop, even
     // when a different manager read its recovery snapshot before the deletion.
@@ -222,6 +220,7 @@ fn change_intent_checked(
         if replacement.consent_id != consent || !values.intents.iter().any(|v| v == replacement) {
             return Err(RuntimeError::Stopped);
         }
+        return Ok(());
     }
     values
         .intents
@@ -233,7 +232,8 @@ fn change_intent_checked(
     if bytes.len() > 262144 || values.intents.len() > 1024 {
         return Err(RuntimeError::Profile);
     }
-    hagency_store::private::replace(path, &bytes).map_err(|_| RuntimeError::Profile)
+    hagency_store::private::replace(path, &bytes)
+        .map_err(|error| runtime_store_error("write_runtime_intents", error))
 }
 fn verify_recovery_intent(
     console: &Console,
@@ -323,6 +323,8 @@ pub(super) enum RuntimeError {
     ExecutionDevice,
     #[error("provider profile or local state unavailable")]
     Profile,
+    #[error("local Agent state I/O unavailable")]
+    LocalIo,
     #[error("shared provider account or environment unavailable")]
     Provider,
     #[error("provider execution unavailable: {0}")]
@@ -454,6 +456,19 @@ struct BindingWork {
     receiver: watch::Receiver<bool>,
     status: watch::Sender<RuntimeStatus>,
 }
+struct BindingExit(watch::Sender<RuntimeStatus>);
+impl Drop for BindingExit {
+    fn drop(&mut self) {
+        self.0.send_if_modified(|status| {
+            if status.phase == "stopped" {
+                return false;
+            }
+            status.phase = "stopped";
+            status.last_error = Some("agent_worker_exited");
+            true
+        });
+    }
+}
 fn binding_work(config: StartConfig) -> (BindingWork, BindingHandle, RuntimeStatus) {
     let (cancel, receiver) = watch::channel(false);
     let mut status =
@@ -556,11 +571,24 @@ fn lock_agent(path: &std::path::Path, agent: &str) -> Result<AgentLock, RuntimeE
     use sha2::{Digest, Sha256};
     let name = format!("runtime_{:x}.lock", Sha256::digest(agent.as_bytes()));
     let path = path.parent().ok_or(RuntimeError::Profile)?.join(name);
-    let file = hagency_store::private::open(&path, true)
-        .or_else(|_| hagency_store::private::open(&path, false))
-        .map_err(|_| RuntimeError::Profile)?;
-    file.try_lock().map_err(|_| RuntimeError::AlreadyActive)?;
+    let file = open_runtime_lock(&path, "open_agent_process_lock")?;
+    file.try_lock().map_err(|error| match error {
+        std::fs::TryLockError::WouldBlock => RuntimeError::AlreadyActive,
+        std::fs::TryLockError::Error(error) => runtime_io_error("lock_agent_process", &error),
+    })?;
     Ok(AgentLock { _file: file })
+}
+fn open_runtime_lock(path: &std::path::Path, stage: &'static str) -> Result<std::fs::File, RuntimeError> {
+    use hagency_store::private::open;
+    use std::io::ErrorKind::{AlreadyExists, NotFound};
+    let result = match open(path, false) {
+        Err(hagency_store::Error::Io(error)) if error.kind() == NotFound => match open(path, true) {
+            Err(hagency_store::Error::Io(error)) if error.kind() == AlreadyExists => open(path, false),
+            result => result,
+        },
+        result => result,
+    };
+    result.map_err(|error| runtime_store_error(stage, error))
 }
 #[derive(Default, Clone)]
 pub(super) struct OwnedRuntime {
@@ -582,7 +610,34 @@ fn identity(device: &AuthorizedDevice, agent: &str) -> String {
     .expect("string tuple")
 }
 fn local<T>(r: hagency_agent_local::Result<T>) -> Result<T, RuntimeError> {
-    r.map_err(|_| RuntimeError::Profile)
+    r.map_err(|error| runtime_ledger_error("agent_ledger", error))
+}
+fn runtime_io_error(stage: &'static str, error: &std::io::Error) -> RuntimeError {
+    tracing::warn!(stage, category = ?error.kind(), os_error = error.raw_os_error(), "Local Agent state I/O failed");
+    RuntimeError::LocalIo
+}
+fn runtime_store_error(stage: &'static str, error: hagency_store::Error) -> RuntimeError {
+    match error {
+        hagency_store::Error::Io(error) => runtime_io_error(stage, &error),
+        _ => RuntimeError::Profile,
+    }
+}
+pub(super) fn runtime_ledger_error(stage: &'static str, error: hagency_agent_local::Error) -> RuntimeError {
+    match error {
+        hagency_agent_local::Error::Installation(hagency_platform::legacy_writer::Error::Io(error)) => runtime_io_error(stage, &error),
+        hagency_agent_local::Error::Sql(error) => {
+            let Some(sqlite) = error.sqlite_error() else { return RuntimeError::Profile };
+            // The lowest byte of an extended SQLite code is its primary code.
+            // BUSY, LOCKED, READONLY, IOERR, FULL and CANTOPEN are local state failures.
+            if matches!(sqlite.extended_code & 0xff, 5 | 6 | 8 | 10 | 13 | 14) {
+                tracing::warn!(stage, category = ?sqlite.code, sqlite_code = sqlite.extended_code, "Local Agent ledger I/O failed");
+                RuntimeError::LocalIo
+            } else {
+                RuntimeError::Profile
+            }
+        }
+        _ => RuntimeError::Profile,
+    }
 }
 fn wall_ms() -> i64 {
     std::time::SystemTime::now()
@@ -1029,6 +1084,10 @@ impl OwnedRuntime {
         }
         Ok(entries.get(&identity(&device, agent)).map(|e| {
             let mut status = e.status.borrow().clone();
+            if e.task.is_finished() && status.phase != "stopped" {
+                status.phase = "stopped";
+                status.last_error = Some("agent_worker_exited");
+            }
             status.bindings = e
                 .bindings
                 .values()
@@ -1680,12 +1739,13 @@ async fn current_program(
         .map_err(|error| RuntimeError::Execution(error.code))?;
     Ok((program != profile.executable).then(|| std::mem::replace(&mut profile.executable, program)))
 }
-fn failure_code(result: &Result<(), RuntimeError>) -> Option<&'static str> {
+pub(super) fn failure_code(result: &Result<(), RuntimeError>) -> Option<&'static str> {
     match result {
         Ok(()) | Err(RuntimeError::Stopped) => None,
         Err(RuntimeError::Authorization) => Some("authorization_or_lease_lost"),
         Err(RuntimeError::LeaseBusy) => Some("agent_lease_busy"),
         Err(RuntimeError::Profile) => Some("profile_or_local_state_unavailable"),
+        Err(RuntimeError::LocalIo) => Some("agent_local_io_unavailable"),
         Err(RuntimeError::Provider) => Some("provider_authorization_lost"),
         Err(RuntimeError::StorageUnavailable) => Some(STORAGE_UNAVAILABLE),
         Err(RuntimeError::Execution(code)) => Some(code),
@@ -2029,6 +2089,7 @@ async fn run_host(
             let provider_tasks=provider_tasks.clone();
             let completion=provider_tasks.checked();
             tokio::spawn(async move {
+                let _exit = BindingExit(work.status.clone());
                 let Ok(completion)=completion else {return;};
                 let mut work=work;
                 let result=async {
@@ -2525,6 +2586,7 @@ async fn execution_loop_with_gate<T: Transport>(
                 RuntimeError::Provider => "provider_authorization_lost",
                 RuntimeError::Authorization => "authorization_or_lease_lost",
                 RuntimeError::Profile => "profile_or_local_state_unavailable",
+                RuntimeError::LocalIo => "agent_local_io_unavailable",
                 RuntimeError::StorageUnavailable => STORAGE_UNAVAILABLE,
                 RuntimeError::Execution(code) => code,
                 _ => "device_transport_unavailable",
