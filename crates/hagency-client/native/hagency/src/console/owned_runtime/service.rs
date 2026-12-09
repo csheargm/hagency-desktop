@@ -1603,10 +1603,22 @@ mod configuration_busy_tests {
             identity(&device, "agent_y"),
             ServiceEntry {
                 pin: DevicePin::from(&device),
+                intent: RuntimeIntent {
+                    agent_id: "agent_y".into(),
+                    binding_id: ALL_ROOMS.into(),
+                    device_id: device.device_id().into(),
+                    consent_id: "a".repeat(64),
+                    effort: "low".into(),
+                    host_files: false,
+                    shared_workspace: false,
+                    shared_workspace_pin: None,
+                },
                 gate: Arc::new(Mutex::new(())),
                 cancel,
                 task: manager.tasks.track(task),
                 health,
+                fenced: Arc::default(),
+                restart: ServiceRestart::default(),
             },
         );
         assert!(
