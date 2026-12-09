@@ -211,7 +211,7 @@ fn change_intent_checked(
 ) -> Result<(), RuntimeError> {
     let lock_path = path.with_file_name("runtime-intents.lock");
     let lock = open_runtime_lock(&lock_path, "open_runtime_intent_lock")?;
-    lock.try_lock().map_err(|error| runtime_io_error("lock_runtime_intents", &error.into()))?;
+    lock_runtime_state(&lock, "lock_runtime_intents")?;
     let mut values = read_intents(path, identity)?;
     // This comparison and publication share the journal lock with Stop, even
     // when a different manager read its recovery snapshot before the deletion.
@@ -323,6 +323,14 @@ pub(super) enum RuntimeError {
     ExecutionDevice,
     #[error("provider profile or local state unavailable")]
     Profile,
+    #[error("Agent ledger could not be opened or read")]
+    Ledger,
+    #[error("saved Agent model configuration does not match the runtime")]
+    ModelProfile,
+    #[error("Agent runtime executable does not match the installed provider")]
+    Executable,
+    #[error("Agent runtime intent is locked by another operation")]
+    IntentBusy,
     #[error("local Agent state I/O unavailable")]
     LocalIo,
     #[error("shared provider account or environment unavailable")]
@@ -590,6 +598,12 @@ fn open_runtime_lock(path: &std::path::Path, stage: &'static str) -> Result<std:
     };
     result.map_err(|error| runtime_store_error(stage, error))
 }
+fn lock_runtime_state(file: &std::fs::File, stage: &'static str) -> Result<(),RuntimeError> {
+    file.try_lock().map_err(|error| match error {
+        std::fs::TryLockError::WouldBlock => RuntimeError::IntentBusy,
+        std::fs::TryLockError::Error(error) => runtime_io_error(stage,&error),
+    })
+}
 #[derive(Default, Clone)]
 pub(super) struct OwnedRuntime {
     tasks: TaskCustody,
@@ -626,16 +640,17 @@ pub(super) fn runtime_ledger_error(stage: &'static str, error: hagency_agent_loc
     match error {
         hagency_agent_local::Error::Installation(hagency_platform::legacy_writer::Error::Io(error)) => runtime_io_error(stage, &error),
         hagency_agent_local::Error::Sql(error) => {
-            let Some(sqlite) = error.sqlite_error() else { return RuntimeError::Profile };
+            let Some(sqlite) = error.sqlite_error() else { return RuntimeError::Ledger };
             // The lowest byte of an extended SQLite code is its primary code.
             // BUSY, LOCKED, READONLY, IOERR, FULL and CANTOPEN are local state failures.
             if matches!(sqlite.extended_code & 0xff, 5 | 6 | 8 | 10 | 13 | 14) {
                 tracing::warn!(stage, category = ?sqlite.code, sqlite_code = sqlite.extended_code, "Local Agent ledger I/O failed");
                 RuntimeError::LocalIo
             } else {
-                RuntimeError::Profile
+                RuntimeError::Ledger
             }
         }
+        hagency_agent_local::Error::ForeignDatabase | hagency_agent_local::Error::Json(_) => RuntimeError::Ledger,
         _ => RuntimeError::Profile,
     }
 }
@@ -732,9 +747,9 @@ impl OwnedRuntime {
         if config.profile.executable
             != super::owner_provider::external::execution_binary(runtime::kind(&config.credential_ref))
                 .await
-                .map_err(|_| RuntimeError::Profile)?
+                .map_err(|error| RuntimeError::Execution(error.code))?
         {
-            return Err(RuntimeError::Profile);
+            return Err(RuntimeError::Executable);
         }
         if runtime::managed_reference(&config.credential_ref).is_some() {
             super::owner_provider::external::verify_reference(
@@ -836,7 +851,7 @@ impl OwnedRuntime {
         {
             return Err(RuntimeError::Profile);
         }
-        let mut ledger = local(Ledger::open_scoped(
+        let mut ledger = Ledger::open_scoped(
             &path,
             device.owner_mxid(),
             &profile_identity(
@@ -846,7 +861,7 @@ impl OwnedRuntime {
                 device.owner_mxid(),
             )
             .map_err(|_| RuntimeError::Authorization)?,
-        ))?;
+        ).map_err(|error| runtime_ledger_error("open_agent_runtime_ledger", error))?;
         let scope = Scope {
             agent: config.agent_id.clone(),
             binding: binding.id,
@@ -855,7 +870,7 @@ impl OwnedRuntime {
             thread: "runtime-profile-validation".into(),
         };
         local(ledger.register_binding(device.owner_mxid(), &scope))?;
-        match local(ledger.model_profile(&scope))? {
+        match ledger.model_profile(&scope).map_err(|error|runtime_ledger_error("read_agent_model_profile",error))? {
             Some(p)
                 if p.model == config.profile.model
                     && p.workspace_root == config.profile.cwd.to_string_lossy()
@@ -863,7 +878,7 @@ impl OwnedRuntime {
                     && (p.credential_ref.starts_with("keychain:")
                         || p.credential_ref.starts_with("codex-managed:")
                         || runtime::managed_reference(&p.credential_ref).is_some()) => {}
-            _ => return Err(RuntimeError::Profile),
+            _ => return Err(RuntimeError::ModelProfile),
         }
         let key = identity(&device, &config.agent_id);
         let mut entries = self.entries_for(&device).await?;
@@ -1745,6 +1760,10 @@ pub(super) fn failure_code(result: &Result<(), RuntimeError>) -> Option<&'static
         Err(RuntimeError::Authorization) => Some("authorization_or_lease_lost"),
         Err(RuntimeError::LeaseBusy) => Some("agent_lease_busy"),
         Err(RuntimeError::Profile) => Some("profile_or_local_state_unavailable"),
+        Err(RuntimeError::Ledger) => Some("agent_runtime_ledger_unavailable"),
+        Err(RuntimeError::ModelProfile) => Some("agent_runtime_model_profile_changed"),
+        Err(RuntimeError::Executable) => Some("agent_runtime_executable_changed"),
+        Err(RuntimeError::IntentBusy) => Some("agent_runtime_intent_busy"),
         Err(RuntimeError::LocalIo) => Some("agent_local_io_unavailable"),
         Err(RuntimeError::Provider) => Some("provider_authorization_lost"),
         Err(RuntimeError::StorageUnavailable) => Some(STORAGE_UNAVAILABLE),
@@ -2045,7 +2064,8 @@ async fn run_host(
     let checked = tokio::select! {biased;_=canceled(&mut cancel)=>Err(RuntimeError::Stopped),r=async {provider.session.initialize().await?;provider.session.verify_host_environment().await?;provider.session.require_local_account().await}=>r.map_err(|error|startup_check_failure(&error))};
     provider.stop().await.map_err(|_| RuntimeError::Provider)?;
     checked?;
-    let mut ledger = local(Ledger::open_scoped(&path, &owner, &profile_id))?;
+    let mut ledger = Ledger::open_scoped(&path, &owner, &profile_id)
+        .map_err(|error|runtime_ledger_error("open_agent_runtime_ledger",error))?;
     let (lease, history_snapshot, pre_covered) = acquire_for_start(
         &transport,
         &mut ledger,
@@ -2525,13 +2545,14 @@ async fn execution_loop_with_gate<T: Transport>(
             }
             let scope = record.dispatch.scope();
             // Profile changes require another explicit owner start.
-            let profile = local(ledger.model_profile(&scope))?.ok_or(RuntimeError::Profile)?;
+            let profile = ledger.model_profile(&scope).map_err(|error|runtime_ledger_error("read_agent_model_profile",error))?
+                .ok_or(RuntimeError::ModelProfile)?;
             if profile.model != config.profile.model
                 || profile.credential_ref != config.credential_ref
                 || profile.workspace_root != config.profile.cwd.to_string_lossy()
                 || profile.web_search != config.profile.web_search
             {
-                return Err(RuntimeError::Profile);
+                return Err(RuntimeError::ModelProfile);
             }
             if local(ledger.inbox_available_bytes(owner))? < 65_536 {
                 return Err(RuntimeError::Profile);
@@ -2586,6 +2607,10 @@ async fn execution_loop_with_gate<T: Transport>(
                 RuntimeError::Provider => "provider_authorization_lost",
                 RuntimeError::Authorization => "authorization_or_lease_lost",
                 RuntimeError::Profile => "profile_or_local_state_unavailable",
+                RuntimeError::Ledger => "agent_runtime_ledger_unavailable",
+                RuntimeError::ModelProfile => "agent_runtime_model_profile_changed",
+                RuntimeError::Executable => "agent_runtime_executable_changed",
+                RuntimeError::IntentBusy => "agent_runtime_intent_busy",
                 RuntimeError::LocalIo => "agent_local_io_unavailable",
                 RuntimeError::StorageUnavailable => STORAGE_UNAVAILABLE,
                 RuntimeError::Execution(code) => code,
@@ -3896,7 +3921,7 @@ mod tests {
         let held = hagency_store::private::open(&path.with_file_name("runtime-intents.lock"), true)
             .unwrap();
         held.try_lock().unwrap();
-        assert!(change_intent(&path, "owner-a", "a", "b", Some(intended("a", "b", "d"))).is_err());
+        assert!(matches!(change_intent(&path, "owner-a", "a", "b", Some(intended("a", "b", "d"))), Err(RuntimeError::IntentBusy)));
         assert!(!path.exists());
         drop(held);
         change_intent(&path, "owner-a", "a", "b", Some(intended("a", "b", "d"))).unwrap();

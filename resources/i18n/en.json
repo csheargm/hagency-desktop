@@ -3642,5 +3642,9 @@
   "Runs shared components App Hub reviewed, with only this app's permissions: {components}": "Runs shared components App Hub reviewed, with only this app's permissions: {components}",
   "Agent service is recovering automatically.": "Agent service is recovering automatically.",
   "Agent service requires a restart. Stop it and start it again.": "Agent service requires a restart. Stop it and start it again.",
-  "This Agent is permanently retired and cannot be started.": "This Agent is permanently retired and cannot be started."
+  "This Agent is permanently retired and cannot be started.": "This Agent is permanently retired and cannot be started.",
+  "Could not open or read the Agent ledger. Check this Agent's local storage before restarting.": "Could not open or read the Agent ledger. Check this Agent's local storage before restarting.",
+  "The saved Agent model settings changed. Reload its model and resources before starting again.": "The saved Agent model settings changed. Reload its model and resources before starting again.",
+  "The installed coding tool changed. Check the local installation and start the Agent again.": "The installed coding tool changed. Check the local installation and start the Agent again.",
+  "Another operation is updating this Agent's service settings. Wait briefly and retry.": "Another operation is updating this Agent's service settings. Wait briefly and retry."
 }

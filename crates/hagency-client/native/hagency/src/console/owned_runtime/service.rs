@@ -64,6 +64,20 @@ fn schedule_retry(
     );
 }
 
+fn startup_check(error: &RuntimeError) -> &'static str {
+    match error {
+        RuntimeError::Ledger => "open_or_read_ledger",
+        RuntimeError::ModelProfile => "match_saved_model_profile",
+        RuntimeError::Executable => "verify_provider_executable",
+        RuntimeError::IntentBusy => "lock_runtime_intents",
+        RuntimeError::Authorization | RuntimeError::ExecutionDevice => "verify_device_authority",
+        _ => "start_room",
+    }
+}
+fn log_room_start_failure(agent: &str, binding: &str, check: &'static str, code: &'static str) {
+    tracing::warn!(stage = "agent_room_start", agent_id = agent, binding_id = binding, check, code, "An Agent room did not start");
+}
+
 /// What an Agent service does after one pass of its loop.
 ///
 /// Only a stop ends it: the owner's consent is gone, the runtime is closing or
@@ -257,7 +271,7 @@ fn save_options(
 ) -> Result<(), RuntimeError> {
     let lock_path = path.with_file_name("agent-service-options.lock");
     let lock = open_runtime_lock(&lock_path, "open_agent_service_options_lock")?;
-    lock.try_lock().map_err(|error| runtime_io_error("lock_agent_service_options", &error.into()))?;
+    lock_runtime_state(&lock,"lock_agent_service_options")?;
     let mut values = read_options(path, identity)?;
     values
         .options
@@ -311,7 +325,7 @@ fn remove_agent_intents(
 ) -> Result<(), RuntimeError> {
     let lock_path = path.with_file_name("runtime-intents.lock");
     let lock = open_runtime_lock(&lock_path, "open_runtime_intent_lock")?;
-    lock.try_lock().map_err(|error| runtime_io_error("lock_runtime_intents", &error.into()))?;
+    lock_runtime_state(&lock,"lock_runtime_intents")?;
     let mut values = read_intents(path, identity)?;
     values.intents.retain(|intent| intent.agent_id != agent);
     hagency_store::private::replace(
@@ -368,8 +382,11 @@ async fn owner_connection(
     .map_err(|_| RuntimeError::Profile)?;
     if config.profile.executable
         != external::execution_binary(runtime::kind(&config.credential_ref)).await
-            .map_err(|_| RuntimeError::Profile)?
-        || config.profile.codex_home != expected.codex_home
+            .map_err(|error| RuntimeError::Execution(error.code))?
+    {
+        return Err(RuntimeError::Executable);
+    }
+    if config.profile.codex_home != expected.codex_home
         || config.profile.home != expected.home
         || config.profile.shared_auth != expected.shared
         || config.credential_ref != expected.credential_ref
@@ -643,7 +660,7 @@ impl OwnedRuntime {
                             // service started with, and `start` refuses any other.
                             if let Err(error) = current_program(&mut child.profile, &child.credential_ref).await {
                                 let code = failure_code(&Err(error)).unwrap_or("runtime_start_failed");
-                                tracing::warn!(stage = "agent_room_start", code, "An Agent room did not start; it will be retried");
+                                log_room_start_failure(&intent.agent_id,&binding,"resolve_provider_executable",code);
                                 schedule_retry(&mut retries,&binding,code,Instant::now());
                                 continue;
                             }
@@ -670,10 +687,16 @@ impl OwnedRuntime {
                                 Err(RuntimeError::Stopped) => { stop_reason = "runtime_closing"; return Err(RuntimeError::Stopped); }
                                 // The pass decides: an authorization error is
                                 // tried again, another device ends it.
-                                Err(error @ (RuntimeError::Authorization | RuntimeError::ExecutionDevice)) => return Err(error),
+                                Err(error @ (RuntimeError::Authorization | RuntimeError::ExecutionDevice)) => {
+                                    let check = startup_check(&error);
+                                    let result = Err(error);
+                                    log_room_start_failure(&intent.agent_id,&binding,check,failure_code(&result).unwrap_or("runtime_start_failed"));
+                                    return result.map(|_| false);
+                                }
                                 Err(error) => {
+                                    let check = startup_check(&error);
                                     let code = failure_code(&Err(error)).unwrap_or("runtime_start_failed");
-                                    tracing::warn!(stage = "agent_room_start", code, "An Agent room did not start; it will be retried");
+                                    log_room_start_failure(&intent.agent_id,&binding,check,code);
                                     schedule_retry(&mut retries,&binding,code,Instant::now());
                                 }
                             }
@@ -1005,6 +1028,30 @@ impl OwnedRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn room_start_diagnostic_includes_agent_binding_check_and_stable_code() {
+        #[derive(Clone, Default)]
+        struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, bytes:&[u8])->std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self)->std::io::Result<()> {Ok(())}
+        }
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt().with_ansi(false).with_writer(move ||writer.clone()).finish();
+        let error = runtime_ledger_error("open_agent_runtime_ledger",hagency_agent_local::Error::ForeignDatabase);
+        let check = startup_check(&error);
+        let code = failure_code(&Err(error)).unwrap();
+        tracing::subscriber::with_default(subscriber,||log_room_start_failure("agent-a","binding-a",check,code));
+        let output = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        for field in ["stage=\"agent_room_start\"","agent_id=\"agent-a\"","binding_id=\"binding-a\"",
+            "check=\"open_or_read_ledger\"","code=\"agent_runtime_ledger_unavailable\""] {
+            assert!(output.contains(field), "{output}");
+        }
+    }
     const CHILD: &str =
         "console::owned_runtime::service::tests::agent_wide_start_accepts_the_owners_claude_connection_child";
     const CHILD_ROOT: &str = "HAGENCY_SERVICE_CONNECTION_TEST_ROOT";
@@ -1098,7 +1145,7 @@ mod tests {
         let mut other = config.clone();
         std::fs::write(root.join("other"), b"").unwrap();
         other.profile.executable = root.join("other");
-        assert!(matches!(check(&other), Err(RuntimeError::Profile)));
+        assert!(matches!(check(&other), Err(RuntimeError::Executable)));
         // Nor is a Codex reference on Claude's folders.
         let mut other = config.clone();
         other.credential_ref = "codex".into();
@@ -1111,7 +1158,7 @@ mod tests {
             std::fs::write(root.join("claude-2"), b"").unwrap();
             std::fs::remove_file(root.join("claude-launcher")).unwrap();
             std::os::unix::fs::symlink(root.join("claude-2"), root.join("claude-launcher")).unwrap();
-            assert!(matches!(check(&config), Err(RuntimeError::Profile)));
+            assert!(matches!(check(&config), Err(RuntimeError::Executable)));
             let mut retry = config.clone();
             assert_eq!(
                 runtime.block_on(current_program(&mut retry.profile, &retry.credential_ref)).unwrap(),

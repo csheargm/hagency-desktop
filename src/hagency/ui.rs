@@ -430,6 +430,10 @@ fn provider_error_message(error: &str) -> Option<&'static str> {
         "codex_provider_request_rejected" => "Codex rejected this request. Check the local account and configuration before retrying.",
         "provider_login_method_rejected" => "Codex on this computer is not signed in with a ChatGPT account. Run “codex login” in a terminal, sign in with ChatGPT, then check the account.",
         "profile_or_local_state_unavailable" => "The saved model or workspace is unavailable. Check this Agent's local resources and save them before starting.",
+        "agent_runtime_ledger_unavailable" => "Could not open or read the Agent ledger. Check this Agent's local storage before restarting.",
+        "agent_runtime_model_profile_changed" => "The saved Agent model settings changed. Reload its model and resources before starting again.",
+        "agent_runtime_executable_changed" => "The installed coding tool changed. Check the local installation and start the Agent again.",
+        "agent_runtime_intent_busy" => "Another operation is updating this Agent's service settings. Wait briefly and retry.",
         _ => return None,
     })
 }
@@ -5935,6 +5939,17 @@ mod tests {
         assert_eq!(runtime_service_description(Some(&Ok(state)), "a"), message);
         assert_eq!(runtime_service_description(Some(&Err("agent_retired".into())), "a"), message);
         assert_eq!(visible_error("agent_retired"), message);
+    }
+    #[test]
+    fn agent_startup_codes_report_ledger_model_binary_and_lock_separately() {
+        for (code,message) in [
+            ("agent_runtime_ledger_unavailable","Could not open or read the Agent ledger. Check this Agent's local storage before restarting."),
+            ("agent_runtime_model_profile_changed","The saved Agent model settings changed. Reload its model and resources before starting again."),
+            ("agent_runtime_executable_changed","The installed coding tool changed. Check the local installation and start the Agent again."),
+            ("agent_runtime_intent_busy","Another operation is updating this Agent's service settings. Wait briefly and retry."),
+        ] {
+            assert_eq!(runtime_diagnostic(code),format!("{} ({code})",crate::i18n::tr(message)));
+        }
     }
     #[test]
     fn service_detail_does_not_claim_readiness_and_preserves_action_failure() {

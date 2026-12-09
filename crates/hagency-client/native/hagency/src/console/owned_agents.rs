@@ -122,6 +122,10 @@ fn runtime_error(e: super::owned_runtime::RuntimeError) -> OwnerError {
         ExecutionDevice => error(409, "agent_execution_device_required"),
         LedgerRecovery => error(409, "ledger_recovery_required"),
         Profile => error(409, "runtime_profile_unavailable"),
+        Ledger => error(503, "agent_runtime_ledger_unavailable"),
+        ModelProfile => error(409, "agent_runtime_model_profile_changed"),
+        Executable => error(409, "agent_runtime_executable_changed"),
+        IntentBusy => error(409, "agent_runtime_intent_busy"),
         LocalIo => error(503, "agent_local_io_unavailable"),
         Provider => error(401, "provider_authorization_lost"),
         Execution("agent_retired") => error(410, "agent_retired"),
@@ -1726,6 +1730,19 @@ mod profile_tests {
 #[cfg(test)]
 mod execution_projection_tests {
     use super::*;
+    #[test]
+    fn runtime_startup_errors_keep_distinct_http_codes() {
+        use super::super::owned_runtime::RuntimeError;
+        for (failure,status,code) in [
+            (RuntimeError::Ledger,503,"agent_runtime_ledger_unavailable"),
+            (RuntimeError::ModelProfile,409,"agent_runtime_model_profile_changed"),
+            (RuntimeError::Executable,409,"agent_runtime_executable_changed"),
+            (RuntimeError::IntentBusy,409,"agent_runtime_intent_busy"),
+        ] {
+            let error = runtime_error(failure);
+            assert_eq!((error.status,error.code.as_str()),(status,code));
+        }
+    }
     #[test]
     fn retired_agent_runtime_refusal_is_a_permanent_http_error() {
         use super::super::owned_runtime::RuntimeError;
