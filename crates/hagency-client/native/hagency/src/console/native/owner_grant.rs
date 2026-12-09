@@ -684,7 +684,7 @@ impl OwnerGrantIntents {
         let original = history.data.records[index].original.clone();
         if original.succession.is_some() {
             return self
-                .review_existing_successor(&io, registry, enrollment, original)
+                .review_existing_successor(&io, registry, enrollment, original, facts)
                 .await;
         }
         let consent = registry
@@ -752,10 +752,23 @@ impl OwnerGrantIntents {
         registry: &OwnerResourceRegistry,
         enrollment: VerifiedManagementEnrollment,
         original: Original,
+        facts: Option<RootReviewFacts>,
     ) -> Result<OwnerGrantReviewResult, NativeError> {
-        if !Box::pin(self.supports_succession(io)).await? {
-            return Err(failure(409, "management_grant_succession_required"));
-        }
+        let admission = match facts {
+            Some(facts) if facts.original == original => {
+                if !facts.features.iter().any(|v| v.as_str() == Some("pool-grant-succession-v1")) {
+                    return Err(failure(409, "management_grant_succession_required"));
+                }
+                facts.admission
+            }
+            Some(_) => return Err(failure(409, "owner_grant_review_changed")),
+            None => {
+                if !Box::pin(self.supports_succession(io)).await? {
+                    return Err(failure(409, "management_grant_succession_required"));
+                }
+                Box::pin(self.check_grant_admission(io, &original)).await?
+            }
+        };
         let (consent, max_tokens) = self
             .successor_consent(io, registry, enrollment, &original)
             .await?;
@@ -765,7 +778,6 @@ impl OwnerGrantIntents {
         {
             return Err(failure(409, "owner_grant_original_review_expired"));
         }
-        let admission = Box::pin(self.check_grant_admission(io, &original)).await?;
         io.check().await?;
         let (consent, mut context) = self.review_context(io, registry, consent).await?;
         context.remaining_tokens = max_tokens;
@@ -828,7 +840,7 @@ impl OwnerGrantIntents {
         // admission reads. Other callers retain the original proof contract.
         let successor = review.original.succession.is_some();
         let (admission, features) = match click_facts {
-            Some(facts) if !successor && facts.original == review.original => (facts.admission, facts.features),
+            Some(facts) if facts.original == review.original => (facts.admission, facts.features),
             Some(_) => return Err(failure(409, "owner_grant_review_changed")),
             None => (
                 Box::pin(self.check_grant_admission(&io, &review.original)).await?,
@@ -1020,7 +1032,7 @@ impl OwnerGrantAccess {
     }
 
     fn offer_window(&self, review: &mut OwnerGrantReview) {
-        if review.original.succession.is_none() && review.original.receipt_version >= 2
+        if review.original.receipt_version >= 2
             && review.original.binding.verified_resource_binding.is_some() {
             review.native_window = Some(NativeReviewWindow {
                 until: Instant::now() + Duration::from_secs(60),
@@ -1042,11 +1054,6 @@ impl OwnerGrantAccess {
         let progress = service.recover(&self.registry, id.clone()).await?;
         if !matches!(progress.state, OwnerGrantState::ReviewRequired) {
             return Ok((OwnerGrantReviewResult::Progress(Box::new(progress)), None));
-        }
-        if progress.summary.succession.is_some() {
-            let proof = service.verified_enrollment(&self.registry, progress.summary.contribution_id).await?;
-            let result = service.review_existing(&self.registry, proof, id).await?;
-            return Ok((result, None));
         }
         let cookie = service.cookie().await?;
         let io = service.io(&cookie, Permission::ConsentGrants).await?;

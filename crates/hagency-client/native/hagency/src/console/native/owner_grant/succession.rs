@@ -207,6 +207,17 @@ impl OwnerGrantIntents {
         kind: OwnerGrantSuccessionKind,
         choices: OwnerGrantChoices,
     ) -> Result<OwnerGrantReview, NativeError> {
+        self.prepare_successor_scoped(registry, Some(enrollment), contribution, kind, choices).await
+    }
+
+    async fn prepare_successor_scoped(
+        &self,
+        registry: &OwnerResourceRegistry,
+        enrollment: Option<VerifiedManagementEnrollment>,
+        contribution: String,
+        kind: OwnerGrantSuccessionKind,
+        choices: OwnerGrantChoices,
+    ) -> Result<OwnerGrantReview, NativeError> {
         super::super::key(&contribution)?;
         let cookie = self.cookie().await?;
         let io = self.io(&cookie, Permission::ConsentGrants).await?;
@@ -238,9 +249,19 @@ impl OwnerGrantIntents {
         if choices.allocated_tokens < facts.floor_tokens.max(1) {
             return Err(failure(409, "owner_grant_below_floor"));
         }
-        // Resolution may consume most of the local review window. Reauthorize
-        // with the original cookie before taking the mutation lock.
-        let fresh = self.io(&cookie, Permission::ConsentGrants).await?;
+        // Do not spend the short-lived provider proof on remote discovery.
+        // Pin the admission first, then reacquire the same provider under the
+        // original session immediately before preparing the local review.
+        let admission = Box::pin(self.check_grant_admission(&io, &head.original)).await?;
+        let (enrollment, fresh) = match enrollment {
+            Some(proof) => (proof, self.io(&cookie, Permission::ConsentGrants).await?),
+            None => {
+                let (proof, _, current) = Box::pin(self.observe_enrollment(
+                    registry, contribution, &cookie, Some(&admission),
+                )).await?;
+                (proof, current)
+            }
+        };
         if fresh.context != io.context
             || DeviceIdentity::from(&fresh.device) != DeviceIdentity::from(&io.device)
         {
@@ -260,7 +281,6 @@ impl OwnerGrantIntents {
             eligible_managers: choices.eligible_managers,
             allocated_tokens: choices.allocated_tokens,
         };
-        let admission = Box::pin(self.check_grant_admission(&io, &head.original)).await?;
         let request = p.admission_request_id.clone().ok_or_else(history_error)?;
         if admission.request_id != request {
             return Err(failure(409, "management_enrollment_changed"));
@@ -420,11 +440,10 @@ impl OwnerGrantAccess {
         choices: OwnerGrantChoices,
     ) -> Result<OwnerGrantReview, NativeError> {
         let service = self.service();
-        let proof = service
-            .verified_enrollment(&self.registry, contribution.clone())
+        let mut review = service
+            .prepare_successor_scoped(&self.registry, None, contribution, kind, choices)
             .await?;
-        service
-            .prepare_successor(&self.registry, proof, contribution, kind, choices)
-            .await
+        self.offer_window(&mut review);
+        Ok(review)
     }
 }
