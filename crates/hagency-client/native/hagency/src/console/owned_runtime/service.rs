@@ -154,6 +154,10 @@ fn agent_retired(value: &serde_json::Value) -> bool {
 fn service_exit_is_fenced(reason: &str) -> bool {
     matches!(reason, "cancelled" | "service_turned_off" | "runtime_closing" | "agent_retired" | "device_identity_changed" | "agent_execution_device_required")
 }
+fn stopped_service_phase(entry: Option<&ServiceEntry>, pin: &DevicePin, intent: &RuntimeIntent) -> &'static str {
+    if entry.is_some_and(|entry| entry.recoverable(pin, intent)) { "enabled_not_running" }
+    else { "restart_required" }
+}
 
 impl ServiceEntry {
     fn awaiting_recovery(&self) -> bool {
@@ -735,6 +739,9 @@ impl OwnedRuntime {
             }
             let mut final_health = health.borrow().clone();
             final_health.phase = "stopped";
+            if matches!(reason, "device_identity_changed" | "agent_execution_device_required" | "agent_retired") {
+                final_health.last_error = Some(reason);
+            }
             health.send_replace(final_health);
             // Account/device revocation also drains children; the journal stays
             // pinned for a later authenticated startup, never a bearer replay.
@@ -803,15 +810,15 @@ impl OwnedRuntime {
         let mut health = entry
             .map(|entry| entry.health.borrow().clone())
             .unwrap_or_default();
-        if intent.is_some() && !watcher_running {
-            health.phase = "enabled_not_running";
+        if let Some(intent) = &intent && !watcher_running {
+            health.phase = stopped_service_phase(entry, &pin, intent);
             health.last_error.get_or_insert("agent_service_not_running");
         }
         let rooms = match reply {
             Ok(reply) => reply.value["bindings"].clone(),
             Err(error) => {
                 let error = owner_error(error);
-                if health.phase != "enabled_not_running" || !error.unanswered() {
+                if !matches!(health.phase, "enabled_not_running" | "restart_required") || !error.unanswered() {
                     return Err(error);
                 }
                 serde_json::Value::Null
@@ -1347,6 +1354,18 @@ mod tests {
             pin, intent, gate: Arc::new(Mutex::new(())), cancel, task, health,
             fenced: Arc::default(), restart: ServiceRestart::default(),
         }
+    }
+    #[test]
+    fn service_status_distinguishes_automatic_recovery_from_a_fenced_exit() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let entry = runtime.block_on(exited_service());
+        assert_eq!(stopped_service_phase(Some(&entry), &entry.pin, &entry.intent), "enabled_not_running");
+        let mut changed = entry.pin.clone();
+        changed.generation += 1;
+        assert_eq!(stopped_service_phase(Some(&entry), &changed, &entry.intent), "restart_required");
+        entry.fenced.store(true, Ordering::Release);
+        assert_eq!(stopped_service_phase(Some(&entry), &entry.pin, &entry.intent), "restart_required");
+        assert_eq!(stopped_service_phase(None, &entry.pin, &entry.intent), "restart_required");
     }
     #[test]
     fn service_reconciliation_retries_an_unexpected_exit_with_a_bounded_delay() {

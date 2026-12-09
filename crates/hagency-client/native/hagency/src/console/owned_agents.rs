@@ -124,6 +124,7 @@ fn runtime_error(e: super::owned_runtime::RuntimeError) -> OwnerError {
         Profile => error(409, "runtime_profile_unavailable"),
         LocalIo => error(503, "agent_local_io_unavailable"),
         Provider => error(401, "provider_authorization_lost"),
+        Execution("agent_retired") => error(410, "agent_retired"),
         Execution(code) => error(503, code),
         Transport => error(503, "device_transport_unavailable"),
         StorageUnavailable => error(503, STORAGE_UNAVAILABLE),
@@ -1725,6 +1726,14 @@ mod profile_tests {
 #[cfg(test)]
 mod execution_projection_tests {
     use super::*;
+    #[test]
+    fn retired_agent_runtime_refusal_is_a_permanent_http_error() {
+        use super::super::owned_runtime::RuntimeError;
+        let retired = runtime_error(RuntimeError::Execution("agent_retired"));
+        assert_eq!((retired.status, retired.code.as_str()), (410, "agent_retired"));
+        let transient = runtime_error(RuntimeError::Transport);
+        assert_eq!((transient.status, transient.code.as_str()), (503, "device_transport_unavailable"));
+    }
     #[test]
     fn global_creation_has_no_room_and_device_projections_never_expose_tokens() {
         let agent = json!({"id":"a","ownerUserId":"o","puppetMxid":"@a:test","displayName":"Agent","state":"creating","generation":1,"executionDeviceId":"d","token":"secret"});

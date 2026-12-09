@@ -684,14 +684,14 @@ pub(super) fn verify_execution_device(
 ) -> Result<(), RuntimeError> {
     let record: super::owned_agents::ServerAgent = serde_json::from_value(value["agent"].clone())
         .map_err(|_| RuntimeError::ExecutionDevice)?;
-    if record.id != agent
-        || record.execution_device_id.as_deref() != Some(device)
-        || record.generation <= 0
-    {
+    if record.id != agent || record.generation <= 0 {
         return Err(RuntimeError::ExecutionDevice);
     }
     if record.state == "retired" {
         return Err(RuntimeError::Execution("agent_retired"));
+    }
+    if record.execution_device_id.as_deref() != Some(device) {
+        return Err(RuntimeError::ExecutionDevice);
     }
     Ok(())
 }
@@ -7288,7 +7288,9 @@ mod device_assignment_tests {
     use super::*;
     #[test]
     fn legacy_room_start_refuses_a_retired_agent_even_on_its_assigned_device() {
-        let agent = serde_json::json!({"agent":{"id":"a","ownerUserId":"owner","puppetMxid":"@a:test","displayName":"A","state":"retired","executionDeviceId":"d","generation":1}});
+        let mut agent = serde_json::json!({"agent":{"id":"a","ownerUserId":"owner","puppetMxid":"@a:test","displayName":"A","state":"retired","executionDeviceId":"d","generation":1}});
+        assert!(matches!(verify_execution_device(&agent, "a", "d"), Err(RuntimeError::Execution("agent_retired"))));
+        agent["agent"]["executionDeviceId"] = serde_json::Value::Null;
         assert!(matches!(verify_execution_device(&agent, "a", "d"), Err(RuntimeError::Execution("agent_retired"))));
     }
 
