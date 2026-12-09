@@ -214,8 +214,17 @@ impl OwnerGrantIntents {
         if choices.coordinator_mxid != io.identity.owner {
             return Err(failure(409, "resource_owner_is_coordinator"));
         }
-        if !Box::pin(self.supports_succession(&io)).await? {
+        // Use one authenticated feature response for this review only.
+        let features = Box::pin(self.session_features(&io)).await?;
+        let supports = |name: &str| features.iter().any(|v| v.as_str() == Some(name));
+        if !supports("pool-grant-succession-v1") {
             return Err(failure(409, "management_grant_succession_required"));
+        }
+        if choices.renewal_mode.is_some() && !supports("pool-renewal-policy-v1") {
+            return Err(failure(409, "management_pool_renewal_policy_required"));
+        }
+        if choices.per_request_tokens.is_some() && !supports("pool-grant-limits-v1") {
+            return Err(failure(409, "management_pool_limits_required"));
         }
         let head = Box::pin(self.published_head(&io, registry, &contribution)).await?;
         let facts = self.succession_facts(&io, registry, &head, kind).await?;
@@ -229,10 +238,17 @@ impl OwnerGrantIntents {
         if choices.allocated_tokens < facts.floor_tokens.max(1) {
             return Err(failure(409, "owner_grant_below_floor"));
         }
+        // Resolution may consume most of the local review window. Reauthorize
+        // with the original cookie before taking the mutation lock.
+        let fresh = self.io(&cookie, Permission::ConsentGrants).await?;
+        if fresh.context != io.context
+            || DeviceIdentity::from(&fresh.device) != DeviceIdentity::from(&io.device)
+        {
+            return Err(failure(401, "management_scope_changed"));
+        }
+        let io = fresh;
         let _lane = self.manager.owner.0.management.mutations.lock().await;
         io.check().await?;
-        if choices.renewal_mode.is_some() && !Box::pin(self.supports_pool_renewal(&io)).await? { return Err(failure(409,"management_pool_renewal_policy_required")); }
-        if choices.per_request_tokens.is_some() && !Box::pin(self.supports_split_limits(&io)).await? { return Err(failure(409,"management_pool_limits_required")); }
         let selection = OwnerGrantSelection { renewal_mode: choices.renewal_mode, per_request_tokens: choices.per_request_tokens,
             calendar: choices.calendar,
             command_id: random_id()?,
