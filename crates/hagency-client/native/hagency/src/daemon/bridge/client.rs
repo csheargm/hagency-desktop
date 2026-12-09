@@ -334,6 +334,9 @@ impl ControllerClient {
                 if result.as_ref().is_err_and(|error|error.code=="agent_policy_not_applied") {
                     return Ok(serde_json::json!({"policyRecovery":"not_applied","configurationKey":configuration_key}));
                 }
+                if result.as_ref().is_err_and(|error|error.code=="agent_policy_superseded") {
+                    return Ok(serde_json::json!({"policyRecovery":"superseded","configurationKey":configuration_key}));
+                }
                 if result.is_ok() {
                     return Ok(serde_json::json!({"policyRecovery":"applied","configurationKey":configuration_key}));
                 }

@@ -39,7 +39,7 @@ const MAX_MANAGERS: usize = 64;
 fn owner_execute_failure(error: NativeError, policy_save: bool) -> Failure {
     let mut receipt = Failure::from(error);
     if policy_save && matches!((receipt.status, receipt.code.as_str()),
-        (409, "agent_policy_not_applied" | "local_policy_conflict") | (400, "invalid_arguments" | "invalid_local_policy"))
+        (409, "agent_policy_not_applied" | "agent_policy_superseded" | "local_policy_conflict") | (400, "invalid_arguments" | "invalid_local_policy"))
     {
         receipt.terminal = true;
     }
@@ -480,7 +480,7 @@ impl Bridge {
                 let policy_save = NativeOwner::agent_policy_save_target(&command).is_some();
                 let result = if policy_save {
                     owner_handle.execute_agent_policy_save(command, admitted,
-                        |scope| self.journal.pin_native(request_id, scope)).await
+                        |previous,scope| self.journal.advance_native_pin(request_id, previous, scope)).await
                 } else {
                     owner_handle.execute_guarded(command, admitted).await
                 }.map_err(|error| owner_execute_failure(error, policy_save));
@@ -520,7 +520,8 @@ impl Bridge {
                 let until = Instant::now() + LEASE_TTL;
                 let result = match self.journal.native_pin(request_id) {
                     Ok(scope) => native.recover_agent_policy_save(command, scope.as_deref(),
-                        Arc::new(move || live.load(Ordering::Acquire) && Instant::now() < until)).await,
+                        Arc::new(move || live.load(Ordering::Acquire) && Instant::now() < until),
+                        |previous,scope| self.journal.advance_native_pin(request_id, previous, scope)).await,
                     Err(error) => Err(error),
                 }.map_err(|error| owner_execute_failure(error, true));
                 // A confirmed non-application settles this original ID too.

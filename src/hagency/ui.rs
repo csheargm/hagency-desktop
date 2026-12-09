@@ -3099,8 +3099,11 @@ impl HagencyPanel {
                 self.list_page(cx);
                 self.run(cx, Target::AgentJournal, Command::AgentCommands);
                 if let Some(outcome) = value["policyRecovery"].as_str() {
-                    let message = if outcome == "not_applied" {visible_error("agent_policy_not_applied")}
-                    else {crate::i18n::tr("The original Agent permission save was confirmed.").to_owned()};
+                    let message = match outcome {
+                        "not_applied" => visible_error("agent_policy_not_applied"),
+                        "superseded" => visible_error("agent_policy_superseded"),
+                        _ => crate::i18n::tr("The original Agent permission save was confirmed.").to_owned(),
+                    };
                     self.status(cx, &message);
                 }
             }

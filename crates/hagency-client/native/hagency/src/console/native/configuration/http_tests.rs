@@ -24,6 +24,7 @@ struct State {
     completions: Vec<Value>,
     lost: bool,
     old_server: bool,
+    policy_posts: Vec<Value>,
 }
 async fn fixture() -> (String, Arc<StdMutex<State>>, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -132,6 +133,14 @@ async fn fixture() -> (String, Arc<StdMutex<State>>, tokio::task::JoinHandle<()>
                                 json!({"request":null})
                             }
                         }
+                        "/hagency/api/v1/agents/agent_a/configuration/requests" => {
+                            if let Some(original) = s.policy_posts.first() { assert_eq!(original,&input); }
+                            s.policy_posts.push(input.clone());
+                            if s.policy_posts.len() == 1 { return; }
+                            json!({"request":{"id":"cfg_a","agentId":"agent_a","agentGeneration":1,"executionDeviceId":"dev_a",
+                                "deviceGeneration":1,"operation":input["operation"],"input":input["input"],"state":"expired",
+                                "createdAtMs":0,"expiresAtMs":1,"claimedAtMs":null,"completedAtMs":null,"result":null,"errorCode":null}})
+                        }
                         "/hagency/api/v1/agents/agent_a/configuration/requests/cfg_a" => {
                             json!({"request":s.work})
                         }
@@ -174,6 +183,31 @@ async fn open(root: &Path, base: &str) -> NativeOwner {
         let _ = task.await;
     }
     native
+}
+#[tokio::test]
+async fn lost_policy_post_receipt_reuses_the_exact_key_and_input() {
+    let (base,state,server) = fixture().await;
+    let root = hagency_platform::legacy_writer::test_support::initialized_tempdir().unwrap();
+    let native = open(&root.path().join("state"), &base).await;
+    let command = Command::AgentConfiguration {agent_id:"agent_a".into(),expected_generation:1,idempotency_key:"original-key".into(),
+        command:Box::new(Command::Local {agent_id:"agent_a".into(),action:LocalAction::SaveAgentPolicy,binding_id:None,requester:None,
+            input:Some(json!({"expectedRevision":3,"policy":{"budget":{"limit":"Unlimited","period":"Lifetime"},"requests":"Allow","high_risk":"Deny"}}))})};
+    let stored = StdMutex::new(None::<String>);
+    let save = |previous:Option<&str>, next:&str| {
+        let mut stored = stored.lock().unwrap();
+        assert_eq!(stored.as_deref(),previous);
+        *stored=Some(next.into());
+        Ok(())
+    };
+    assert_eq!(native.execute_agent_policy_save(command.clone(),Arc::new(||true),&save).await.unwrap_err().code,"server_unavailable");
+    let original = stored.lock().unwrap().clone().unwrap();
+    assert!(serde_json::from_str::<PolicyRequestReceipt>(&original).unwrap().request_id.is_none());
+    assert_eq!(native.recover_agent_policy_save(command,Some(&original),Arc::new(||true),&save).await.unwrap_err().code,"agent_policy_not_applied");
+    let recovered = stored.lock().unwrap().clone().unwrap();
+    assert_eq!(serde_json::from_str::<PolicyRequestReceipt>(&recovered).unwrap().request_id.as_deref(),Some("cfg_a"));
+    assert_eq!(state.lock().unwrap().policy_posts.len(),2);
+    native.shutdown().await;
+    server.abort();
 }
 #[tokio::test]
 async fn idle_configuration_journal_does_not_create_open_or_migrate_personal_database() {

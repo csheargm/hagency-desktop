@@ -176,6 +176,15 @@ impl Journal {
         Ok(())
     }
     #[cfg(any(unix, test))]
+    pub(super) fn advance_native_pin(&self, id: &str, previous: Option<&str>, native: &str) -> Result<(), NativeError> {
+        let Some(previous) = previous else { return self.pin_native(id,native); };
+        let n = self.0.lock().map_err(|_|error(503,"daemon_bridge_journal_unavailable"))?
+            .execute("UPDATE calls SET native_id=?1 WHERE id=?2 AND recovery_version=1 AND native_id=?3",
+                params![native,id,previous]).map_err(|_|error(503,"daemon_bridge_journal_unavailable"))?;
+        if n != 1 { return Err(error(409,"daemon_command_recovery_required")); }
+        Ok(())
+    }
+    #[cfg(any(unix, test))]
     pub fn finish(&self, id: &str, result: &Result<Value, Failure>) -> Result<(), NativeError> {
         self.2.lock().map_err(|_| error(503, "daemon_bridge_journal_unavailable"))?.insert(id.into(), result.clone());
         let raw = serde_json::to_string(result)

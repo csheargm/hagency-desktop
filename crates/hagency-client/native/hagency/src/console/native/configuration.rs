@@ -193,6 +193,16 @@ async fn api(
     path: &str,
     input: Option<Value>,
 ) -> Result<Value, NativeError> {
+    api_guarded(native, pin, method, path, input, None).await
+}
+async fn api_guarded(
+    native: &NativeOwner,
+    pin: &DeviceIdentity,
+    method: &str,
+    path: &str,
+    input: Option<Value>,
+    admitted: Option<&(dyn Fn() -> bool + Send + Sync)>,
+) -> Result<Value, NativeError> {
     let device = native
         .0
         .host
@@ -234,6 +244,9 @@ async fn api(
             return Err(failure(400, "invalid_arguments"));
         }
         request = request.json(&input);
+    }
+    if admitted.is_some_and(|admitted| !admitted()) {
+        return Err(failure(401, "management_scope_changed"));
     }
     let mut response = request
         .send()
@@ -314,12 +327,14 @@ pub(super) async fn remote_pinned(
     command: Command,
     expected: Option<&DeviceIdentity>,
 ) -> Result<Value, NativeError> {
-    remote_with_receipt(native, command, expected, |_, _| Ok(())).await
+    remote_with_receipt(native, command, expected, None, |_| Ok(()), |_, _| Ok(())).await
 }
 async fn remote_with_receipt(
     native: &NativeOwner,
     command: Command,
     expected: Option<&DeviceIdentity>,
+    admitted: Option<&(dyn Fn() -> bool + Send + Sync)>,
+    before_submit: impl FnOnce(&DeviceIdentity) -> Result<(), NativeError>,
     retain: impl FnOnce(&DeviceIdentity, &Work) -> Result<(), NativeError>,
 ) -> Result<Value, NativeError> {
     let original = pin(native).await?;
@@ -383,7 +398,8 @@ async fn remote_with_receipt(
         }
         _ => return Err(failure(400, "configuration_operation_unsupported")),
     };
-    let mut current=work(&api(native,&original,"POST",&format!("agents/{agent}/configuration/requests"),Some(json!({"idempotencyKey":key_value,"expectedGeneration":generation,"operation":op,"input":input}))).await?)?;
+    before_submit(&original)?;
+    let mut current=submit_configuration(native,&original,&agent,generation,&key_value,op,&input,admitted).await?;
     if current.agent_id != agent || current.agent_generation != generation || current.operation != op || current.input != input {
         return Err(invalid());
     }
@@ -445,6 +461,11 @@ async fn remote_with_receipt(
         )?;
     }
 }
+async fn submit_configuration(native: &NativeOwner, requester: &DeviceIdentity, agent: &str, generation: i64,
+    idempotency_key: &str, operation: &str, input: &Value, admitted: Option<&(dyn Fn() -> bool + Send + Sync)>) -> Result<Work, NativeError> {
+    work(&api_guarded(native, requester, "POST", &format!("agents/{agent}/configuration/requests"),
+        Some(json!({"idempotencyKey":idempotency_key,"expectedGeneration":generation,"operation":operation,"input":input})),admitted).await?)
+}
 fn local_policy_save(command: &Command) -> Option<(&str, &Value)> {
     match command {
         Command::Local {agent_id, action:LocalAction::SaveAgentPolicy, input:Some(input), binding_id:None, requester:None} => Some((agent_id, input)),
@@ -455,9 +476,21 @@ fn local_policy_save(command: &Command) -> Option<(&str, &Value)> {
 #[serde(deny_unknown_fields)]
 struct PolicyRequestReceipt {
     requester: DeviceIdentity,
-    request_id: String,
-    target: String,
-    target_generation: i64,
+    request_id: Option<String>,
+    target: Option<String>,
+    target_generation: Option<i64>,
+}
+impl PolicyRequestReceipt {
+    fn awaiting(requester: &DeviceIdentity) -> Self {
+        Self {requester:requester.clone(),request_id:None,target:None,target_generation:None}
+    }
+    fn received(requester: &DeviceIdentity, work: &Work) -> Self {
+        Self {requester:requester.clone(),request_id:Some(work.id.clone()),target:Some(work.execution_device_id.clone()),
+            target_generation:Some(work.device_generation)}
+    }
+    fn encode(&self) -> Result<String, NativeError> {
+        serde_json::to_string(self).map_err(|_|invalid())
+    }
 }
 impl NativeOwner {
     pub(crate) fn agent_policy_save_target(command: &Command) -> Option<&str> {
@@ -486,36 +519,36 @@ impl NativeOwner {
 
     pub(crate) async fn execute_agent_policy_save(
         &self, command: Command, admitted: Arc<dyn Fn() -> bool + Send + Sync>,
-        retain_scope: impl FnOnce(&str) -> Result<(), NativeError> + Send,
+        retain_scope: impl Fn(Option<&str>, &str) -> Result<(), NativeError> + Send + Sync,
     ) -> Result<Value, NativeError> {
         let Some((agent, _)) = local_policy_save(&command) else {
             self.admit_owner_command(&command).await?;
             if !admitted() { return Err(failure(401, "management_scope_changed")); }
-            return remote_with_receipt(self, command, None, |requester, work| {
+            return remote_with_receipt(self, command, None, Some(admitted.as_ref()), |requester| {
                 if !admitted() { return Err(failure(401, "management_scope_changed")); }
-                let receipt = PolicyRequestReceipt {
-                    requester:requester.clone(), request_id:work.id.clone(), target:work.execution_device_id.clone(),
-                    target_generation:work.device_generation,
-                };
-                retain_scope(&serde_json::to_string(&receipt).map_err(|_| invalid())?)
+                retain_scope(None, &PolicyRequestReceipt::awaiting(requester).encode()?)
+            }, |requester, work| {
+                retain_scope(Some(&PolicyRequestReceipt::awaiting(requester).encode()?),
+                    &PolicyRequestReceipt::received(requester, work).encode()?)
             }).await;
         };
         let _guard = self.0.calls.lock().await;
         let scope = self.agent_policy_scope(agent).await?;
         if !admitted() { return Err(failure(401, "management_scope_changed")); }
-        retain_scope(&scope)?;
+        retain_scope(None, &scope)?;
         self.execute_admitted_locked(command, Some(&admitted)).await
     }
 
     pub(crate) async fn recover_agent_policy_save(
         &self, command: Command, original_scope: Option<&str>,
         admitted: Arc<dyn Fn() -> bool + Send + Sync>,
+        retain_scope: impl Fn(Option<&str>, &str) -> Result<(), NativeError> + Send,
     ) -> Result<Value, NativeError> {
         if Self::agent_policy_save_target(&command).is_none() {
             return Err(failure(400, "invalid_management_arguments"));
         }
         let Some((agent, input)) = local_policy_save(&command) else {
-            return self.read_original_policy_request(command, original_scope, admitted).await;
+            return self.read_original_policy_request(command, original_scope, admitted, retain_scope).await;
         };
         let _guard = self.0.calls.lock().await;
         let scope = self.agent_policy_scope(agent).await?;
@@ -537,27 +570,44 @@ impl NativeOwner {
 
     async fn read_original_policy_request(
         &self, command: Command, original: Option<&str>, admitted: Arc<dyn Fn() -> bool + Send + Sync>,
+        retain_scope: impl Fn(Option<&str>, &str) -> Result<(), NativeError> + Send,
     ) -> Result<Value, NativeError> {
         self.admit_owner_command(&command).await?;
         if !admitted() { return Err(failure(401, "management_scope_changed")); }
-        let Command::AgentConfiguration {agent_id, expected_generation, command, ..} = command else {
+        let Command::AgentConfiguration {agent_id, expected_generation, idempotency_key, command} = command else {
             return Err(failure(400, "invalid_management_arguments"));
         };
         let (op, input) = operation(*command, &agent_id)?;
-        // Without the server's request ID, read-back cannot prove that the
-        // original POST did not arrive. Never create another request here.
-        let receipt: PolicyRequestReceipt = original.and_then(|raw| serde_json::from_str(raw).ok())
-            .ok_or_else(|| failure(409, "configuration_outcome_unknown"))?;
-        key(&receipt.request_id)?;
-        let value = api(self, &receipt.requester, "GET",
-            &format!("agents/{agent_id}/configuration/requests/{}", receipt.request_id), None).await?;
+        key(&agent_id)?;
+        key(&idempotency_key)?;
+        if expected_generation < 1 { return Err(failure(400, "invalid_arguments")); }
+        let requester = pin(self).await?;
+        let receipt = original.map(|raw|serde_json::from_str::<PolicyRequestReceipt>(raw).map_err(|_|invalid())).transpose()?;
+        if receipt.as_ref().is_some_and(|receipt| receipt.requester != requester) {
+            return Err(failure(409, "agent_policy_recovery_device_changed"));
+        }
         if !admitted() { return Err(failure(401, "management_scope_changed")); }
-        let current = work(&value)?;
-        if current.id != receipt.request_id || current.agent_id != agent_id || current.agent_generation != expected_generation
-            || current.execution_device_id != receipt.target || current.device_generation != receipt.target_generation
-            || current.operation != op || current.input != input
+        let existing_id = receipt.as_ref().and_then(|receipt|receipt.request_id.as_deref());
+        let current = if let Some(id) = existing_id {
+            key(id)?;
+            work(&api(self, &requester, "GET", &format!("agents/{agent_id}/configuration/requests/{id}"), None).await?)?
+        } else {
+            let pending = PolicyRequestReceipt::awaiting(&requester).encode()?;
+            if original.is_none() { retain_scope(None, &pending)?; }
+            // The server resolves this owner's original key and input before
+            // testing availability. Never retry with a freshly generated key.
+            submit_configuration(self, &requester, &agent_id, expected_generation, &idempotency_key, op, &input, Some(admitted.as_ref())).await?
+        };
+        if !admitted() { return Err(failure(401, "management_scope_changed")); }
+        if current.agent_id != agent_id || current.agent_generation != expected_generation || current.operation != op || current.input != input
+            || existing_id.is_some_and(|id| current.id != id || receipt.as_ref().is_none_or(|receipt|
+                receipt.target.as_deref() != Some(current.execution_device_id.as_str()) || receipt.target_generation != Some(current.device_generation)))
         {
             return Err(invalid());
+        }
+        if existing_id.is_none() {
+            let pending = PolicyRequestReceipt::awaiting(&requester).encode()?;
+            retain_scope(Some(original.unwrap_or(&pending)), &PolicyRequestReceipt::received(&requester, &current).encode()?)?;
         }
         match current.state.as_str() {
             "succeeded" => {
@@ -567,6 +617,27 @@ impl NativeOwner {
             }
             _ if policy_request_not_applied(&current) => Err(failure(409, "agent_policy_not_applied")),
             "pending" | "claimed" => Err(failure(503, "daemon_command_pending")),
+            "unknown" | "failed" | "expired" => {
+                // A fresh read on the original executor can bound an unknown
+                // save by its CAS revision, even after the original reply was lost.
+                let command = Command::AgentConfiguration {agent_id:agent_id.clone(),expected_generation,
+                    idempotency_key:crate::daemon::new_request_id(),command:Box::new(Command::Local {
+                        agent_id, action:LocalAction::AgentPolicy, input:None, binding_id:None, requester:None,
+                    })};
+                let actual = remote_with_receipt(self,command,Some(&requester),Some(admitted.as_ref()), |_|Ok(()), |_, read| {
+                    if read.execution_device_id != current.execution_device_id || read.device_generation != current.device_generation {
+                        return Err(failure(409,"agent_policy_recovery_device_changed"));
+                    }
+                    Ok(())
+                }).await?;
+                if !admitted() { return Err(failure(401, "management_scope_changed")); }
+                let draft: PolicyInput = serde_json::from_value(input).map_err(|_|invalid())?;
+                if actual["policy"]["revision"].as_i64().is_some_and(|revision|revision > draft.expected_revision) {
+                    recover_policy_readback(actual,draft)
+                } else {
+                    Err(failure(409,"agent_policy_recovery_needs_current_settings"))
+                }
+            }
             _ => Err(failure(409, "configuration_outcome_unknown")),
         }
     }
@@ -582,11 +653,13 @@ fn recover_policy_readback(value: Value, mut draft: PolicyInput) -> Result<Value
     if revision == draft.expected_revision {
         return Err(failure(409, "agent_policy_not_applied"));
     }
-    if revision > draft.expected_revision
-        && super::super::owned_agents::validate_policy(&mut draft.policy).is_ok()
-        && value["policy"]["policy"] == json!(draft.policy)
-    {
-        return Ok(value);
+    if revision > draft.expected_revision {
+        if super::super::owned_agents::validate_policy(&mut draft.policy).is_ok()
+            && value["policy"]["policy"] == json!(draft.policy)
+        {
+            return Ok(value);
+        }
+        return Err(failure(409, "agent_policy_superseded"));
     }
     Err(failure(409, "configuration_outcome_unknown"))
 }
@@ -1272,7 +1345,7 @@ mod tests {
         assert_eq!(recover_policy_readback(reply(2,draft().policy),draft()).unwrap_err().code,"configuration_outcome_unknown");
         let mut other = draft().policy;
         other.budget.limit = hagency_agent_local::Limit::Tokens(500);
-        assert_eq!(recover_policy_readback(reply(4,other),draft()).unwrap_err().code,"configuration_outcome_unknown");
+        assert_eq!(recover_policy_readback(reply(4,other),draft()).unwrap_err().code,"agent_policy_superseded");
         let applied = reply(4,draft().policy);
         assert_eq!(recover_policy_readback(applied.clone(),draft()).unwrap(),applied);
     }
