@@ -39,7 +39,8 @@ const MAX_MANAGERS: usize = 64;
 fn owner_execute_failure(error: NativeError, policy_save: bool) -> Failure {
     let mut receipt = Failure::from(error);
     if policy_save && matches!((receipt.status, receipt.code.as_str()),
-        (409, "agent_policy_not_applied" | "agent_policy_superseded" | "local_policy_conflict") | (400, "invalid_arguments" | "invalid_local_policy"))
+        (409, "agent_policy_not_applied" | "agent_policy_superseded" | "local_policy_conflict" | "local_revision_conflict" | "invalid_local_policy")
+        | (400, "invalid_arguments" | "invalid_local_policy"))
     {
         receipt.terminal = true;
     }
@@ -1318,6 +1319,15 @@ async fn matching_native_receipt(manager: &Arc<NativeManagement>, operation: Ope
 #[cfg(test)]
 mod receipt_matching_tests {
     use super::*;
+    #[test]
+    fn first_policy_save_refusals_keep_their_codes_and_settle_receipts() {
+        for code in ["local_revision_conflict", "invalid_local_policy"] {
+            let refusal = owner_execute_failure(error(409, code), true);
+            assert_eq!((refusal.status, refusal.code.as_str()), (409, code));
+            assert!(super::super::terminal_receipt(&Err(refusal)));
+            assert!(!owner_execute_failure(error(409, code), false).terminal);
+        }
+    }
     #[test]
     fn native_refusal_settles_only_matching_original_payload_and_releases_bridge_id() {
         let args=serde_json::json!([{"commandId":"rename-1","resourceId":"resource-1","name":"new","expectedRevision":3}]);

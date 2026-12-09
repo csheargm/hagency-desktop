@@ -426,9 +426,6 @@ async fn remote_with_receipt(
                 }
                 return Ok(result);
             }
-            "failed" if op == "save_agent_policy" && policy_request_not_applied(&current) => {
-                return Err(failure(409, "agent_policy_not_applied"));
-            }
             "failed" => {
                 return Err(failure(
                     409,
@@ -472,6 +469,7 @@ fn local_policy_save(command: &Command) -> Option<(&str, &Value)> {
         _ => None,
     }
 }
+#[cfg(any(unix, test))]
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PolicyRequestReceipt {
@@ -480,6 +478,7 @@ struct PolicyRequestReceipt {
     target: Option<String>,
     target_generation: Option<i64>,
 }
+#[cfg(any(unix, test))]
 impl PolicyRequestReceipt {
     fn awaiting(requester: &DeviceIdentity) -> Self {
         Self {requester:requester.clone(),request_id:None,target:None,target_generation:None}
@@ -501,7 +500,10 @@ impl NativeOwner {
             local => local_policy_save(local).map(|(agent, _)| agent),
         }
     }
+}
 
+#[cfg(any(unix, test))]
+impl NativeOwner {
     async fn agent_policy_scope(&self, agent: &str) -> Result<String, NativeError> {
         key(agent)?;
         let original = pin(self).await?;
@@ -680,6 +682,7 @@ fn policy_request_not_applied(work: &Work) -> bool {
         || (work.state == "failed" && matches!(work.error_code.as_deref(), Some("local_revision_conflict" | "invalid_local_policy")))
 }
 
+#[cfg(any(unix, test))]
 fn recover_policy_readback(value: Value, mut draft: PolicyInput) -> Result<Value, NativeError> {
     let revision = value["policy"]["revision"].as_i64().ok_or_else(invalid)?;
     if revision == draft.expected_revision {
