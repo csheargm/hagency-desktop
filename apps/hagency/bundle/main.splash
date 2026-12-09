@@ -475,12 +475,24 @@ A.edit_resource_name = fn(){
     if H.busy || H.command != nil || H.resource_detail == nil {return}
     let row=H.resource_detail.resource let name=A.local_name(row)
     if name == nil {return}
-    H.resource_name_draft={resourceId:row.id expectedNameRevision:name.revision originalName:name.name name:name.name}
+    H.resource_name_draft={resourceId:row.id expectedNameRevision:name.revision originalName:name.name name:name.name error:""}
     H.resource_name_mode="edit" H.notice="" A.redraw()
 }
+// The host's own check of a local name: one line, at most 80 characters (320 bytes).
+A.resource_name_valid = fn(name){
+    if name.len() > 320 || name.to_chars().len() > 80 {return false}
+    for bad in ["\n","\r","\t"] {if name.search(bad) >= 0 {return false}}
+    return true
+}
+A.resource_name_error = fn(d){let {error=""}=d return error}
+A.resource_name_typed = fn(d,text){d.name=text if A.resource_name_error(d) != "" {d.error="" A.redraw()}}
 A.review_resource_name = fn(){
     if H.busy || H.command != nil || H.resource_name_draft == nil {return}
-    H.resource_name_draft.name=H.resource_name_draft.name.trim()
+    let d=H.resource_name_draft
+    d.name=d.name.trim()
+    // An invalid name stays in the form, with what was typed, instead of being sent.
+    if !A.resource_name_valid(d.name) {d.error=A.name_error("invalid_management_arguments") H.notice="" A.redraw() return}
+    d.error=""
     H.resource_name_mode="review" H.notice="" A.redraw()
 }
 A.submit_resource_name = fn(){
@@ -9057,6 +9069,14 @@ A.retry_command = fn(){
                 }
                 A.redraw() return
             }
+            if command.service=="hagency.resources.rename" && r.error=="invalid_management_arguments" {
+                // The host refuses such a name before storing anything, so there is no saved
+                // result to acknowledge or recover: keep the form, the pool and what was typed.
+                H.command=nil H.notice="" A.save()
+                let d=H.resource_name_draft
+                if d!=nil && H.page=="resource_detail" && H.resource_detail!=nil && d.resourceId==command.args.resourceId {d.name=command.args.name d.error=A.name_error(r.error) H.resource_name_mode="edit"} else {H.notice=A.name_error(r.error)}
+                A.redraw() return
+            }
             if command.service=="hagency.resources.create" {
                 if r.error=="resource_create_cancelled" || r.error=="provider_confirmation_expired" || r.error=="pool_containers_unavailable" {
                     H.command=nil H.notice=if r.error=="pool_containers_unavailable" {A.error_text(r.error)} else {A.t("Creation review closed. Existing saved requests remain available for recovery.","已关闭创建确认，已有的保存请求仍可恢复。")} A.save()
@@ -9088,7 +9108,8 @@ A.retry_command = fn(){
             if command.service=="hagency.alerts.triage" {H.alert_detail=nil H.alert_draft=nil}
             H.notice = if command.service=="hagency.alerts.triage" {A.alert_error(r.error)} else if command.service=="hagency.accounts.enroll" {A.enrollment_error_for(command.args,r.error)} else if command.service == "hagency.agents.settlement.request" {A.settlement_reason(r.error)} else if topup_service {A.budget_reason(r.error)} else if command.service == "hagency.agents.control.set" {A.control_reason(r.error)} else if name_service {A.name_error(r.error)} else if command.service == "hagency.personal_agents.observe" && A.observe_closed(r.error) {A.observe_reason(r.error)} else if personal_service {A.personal_reason(r.error)} else if allocation_service {A.allocation_reason(r.error)} else if agent_service {A.agent_reason(r.error)} else {A.error_text(r.error)}
             if topup_service {H.agent_budget=nil H.budget_topup=nil H.budget_confirmation=nil H.budget_mode=""}
-            if name_service {H.resource_detail=nil H.resource_name_mode="" H.resource_name_draft=nil}
+            // A refused rename changed nothing: the pool stays on screen with the reason.
+            if name_service {if !A.name_not_applied(command.service,r.error) {H.resource_detail=nil} H.resource_name_mode="" H.resource_name_draft=nil}
             let kept_draft=H.personal_draft
             if personal_service {H.personal_draft=nil H.personal_mode="detail"}
             let personal_refused=personal_service && A.personal_not_applied(command.service,r.error)
@@ -15629,8 +15650,9 @@ View{width:Fill height:Fit flow:Down spacing:(12 * mod.widgets.RINX_SPACING)    
                     let draft=H.resource_name_draft
                     mod.widgets.HagencyListLabel{text:A.t("NAME","名称")}
                     mod.widgets.HagencyList{View{width:Fill height:Fit padding:Inset{left:12 right:12 top:6 bottom:6}
-                        resource_name_input := mod.widgets.HagencyInput{width:Fill text:draft.name empty_text:row.model on_change:|text| {draft.name=text}}
+                        resource_name_input := mod.widgets.HagencyInput{width:Fill text:draft.name empty_text:row.model on_change:|text| A.resource_name_typed(draft,text)}
                     }}
+                    if A.resource_name_error(draft) != "" {resource_name_error := mod.widgets.HagencyListNote{text:A.resource_name_error(draft) draw_text.color:mod.widgets.RINX_DANGER_FG}}
                     mod.widgets.HagencyListNote{text:A.t("Only shown on this device. Leave it empty to show the model name.","名称只在本机显示。留空则显示模型名称。")}
                 }}
                 if H.resource_name_mode=="" {View{width:Fill height:Fit flow:Down spacing:6
