@@ -462,6 +462,9 @@ A.clear_requested_draft = fn(project){
 }
 A.local_name = fn(row){let {localName=nil}=row return localName}
 A.resource_title = fn(row){let name=A.local_name(row) if name != nil && name.name != "" {return name.name} return row.model}
+// Pages that list the cached pools (This Computer, Requests) show a pool's current name
+// once its detail is read, e.g. right after a rename, without reading the list again.
+A.pool_row_name = fn(resource){let name=A.local_name(resource) if name == nil {return} for row in H.resources {if row.id == resource.id {row.localName=name}}}
 A.name_not_applied = fn(service,code){return service == "hagency.resources.rename" && (code == "management_resource_name_changed" || code == "invalid_management_arguments")}
 A.name_error = fn(code){
     if code == "management_resource_name_changed" {return A.t("The local name changed. Refresh its current name before reviewing another edit.", "名称已变化，请刷新后再改。")}
@@ -642,6 +645,7 @@ A.open_resource = fn(id){
     A.request("hagency.resources.get", {id:id}, fn(data){
         if data.protocol != "hagency-management-v1" || data.resource.id != H.resource_id {H.notice=A.t("The resource response did not match this page. Refresh to check again.", "资源响应与当前页面不匹配，请刷新后重新检查。") return}
         H.resource_detail=data
+        A.pool_row_name(data.resource)
         A.pool_edit_sync()
         A.pool_raise_apply()
         A.pool_name_apply(data)
