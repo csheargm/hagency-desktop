@@ -21,6 +21,21 @@ let reply={is_ok:true data:{admission:{contribution:{id:"pool" revision:2}} obse
 '''
 
 CASES = {
+    "applicant_sees_new_pool_after_complete_catalog_read": r'''
+H.page="pools" H.entry_role="manager" H.session={account:"@manager:test"}
+H.pool_rows=[{id:"old"}] H.pool_cat.query="station"
+A.web_refresh_now()
+assert(H.calls.len()==1 && H.calls[0].service=="hagency.pools.list")
+H.callbacks[0]({is_ok:true data:{items:[{id:"existing"}] nextAfter:"next"}})
+assert(H.pool_rows[0].id=="old" && H.calls[1].args.after=="next")
+H.callbacks[1]({is_ok:true data:{items:[{id:"new"}] nextAfter:nil}})
+assert(H.pool_rows.len()==2 && H.pool_rows[1].id=="new" && H.pool_cat.query=="station")
+A.web_refresh_now()
+H.callbacks[2]({is_ok:true data:{items:[] nextAfter:"next"}})
+H.session={account:"@other:test"}
+H.callbacks[3]({is_ok:true data:{items:[] nextAfter:nil}})
+assert(H.pool_rows.len()==2)
+''',
     "confirmation_opened_during_refresh_remains_operable": r'''
 A.web_refresh_now()
 assert(H.calls.len()==1 && H.webRefresh.inFlight)

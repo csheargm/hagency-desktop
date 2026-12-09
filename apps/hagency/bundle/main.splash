@@ -4037,6 +4037,12 @@ A.web_refresh_plan=fn(){let w=H.web let c=H.webConnection
             A.tools_shared_quiet()
         }}
     }
+    if H.page=="pools" && H.entry_role=="manager" && H.pool_after==nil && H.session!=nil {
+        let account=H.session.account
+        return {service:"hagency.pools.list" args:{after:nil} done:fn(v){
+            A.pool_catalog_observed(v,[],[],H.webRefresh.epoch,H.read_epoch,account)
+        }}
+    }
     if H.page=="pool_agents"{
         // An applicant's list covers every page: one that fits on a page is replaced, and a
         // longer one is read again behind the one shown.
@@ -9949,6 +9955,21 @@ A.load_pools=fn(after){
         return
     }
     A.request("hagency.pools.list",{after:after},fn(v){H.pool_rows=v.items H.pool_after=v.nextAfter})
+}
+// Publish a fresh catalog only after every page has arrived. A foreground
+// read, navigation, or account change supersedes outstanding continuation pages.
+A.pool_catalog_observed=fn(v,rows,cursors,epoch,read_epoch,account){
+    if H.page!="pools" || H.entry_role!="manager" || H.session==nil || H.session.account!=account || H.webRefresh.epoch!=epoch || !H.webRefresh.visible || H.read_epoch!=read_epoch || H.busy {return}
+    let {items=nil,nextAfter=nil}=v
+    if items==nil {return}
+    for p in items {rows.push(p)}
+    if nextAfter==nil {H.pool_rows=rows A.redraw() return}
+    for cursor in cursors {if cursor==nextAfter {return}}
+    if cursors.len()>=15 {return}
+    cursors.push(nextAfter)
+    host.request("hagency.pools.list",{after:nextAfter},fn(r){
+        if r.is_ok {A.pool_catalog_observed(r.data,rows,cursors,epoch,read_epoch,account)}
+    })
 }
 A.pool_cat_read=fn(after,rows,pages){
     A.request("hagency.pools.list",{after:after},fn(v){
