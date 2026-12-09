@@ -19400,9 +19400,10 @@ shell := View{width:Fill height:Fill flow:Down spacing:6
                     draw_text.text_style:theme.font_regular{font_size:mod.widgets.RINX_META_SIZE}
                     on_click:||A.entry_switch()
                 }
+                // A read-only load keeps refresh in the slot so the read can be dropped; only a write shows the spinner here.
                 refresh_slot := View{width:44 height:50 flow:Overlay align:Align{x:0.5 y:0.5}
-                    refresh := mod.widgets.HagencyIconButton{visible:!H.busy enabled:A.nav_free() && !A.must_reopen() draw_icon.svg:mod.rinx_icons.refresh on_click:||{A.read_cancel() A.refresh()}}
-                    activity := mod.widgets.PacedLoadingSpinner{width:20 height:20 visible:H.busy}
+                    refresh := mod.widgets.HagencyIconButton{visible:A.nav_free() enabled:A.nav_free() && !A.must_reopen() draw_icon.svg:mod.rinx_icons.refresh on_click:||{A.read_cancel() A.refresh()}}
+                    activity := mod.widgets.PacedLoadingSpinner{width:20 height:20 visible:!A.nav_free()}
                 }
             }
         }
