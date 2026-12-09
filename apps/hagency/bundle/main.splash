@@ -6270,6 +6270,7 @@ A.pool_save_state=fn(){
     s.visible=v.maxMode!="locked" || v.quotaEditable || v.quotaMode=="amend"
     s.label=if s.maxDirty && e.unlimited {A.t("Pause Sharing","暂停共享")} else if s.maxDirty && max>=0 {A.pool_change_label("max",max)} else if s.publicationDirty {A.t("Update Pool Allowance","更新资源池额度")} else if v.quotaMode=="amend" && s.quotaDirty && quota>=1 {A.pool_change_label("quota",quota)} else if v.quotaEditable {A.pool_publish_label(v.now)} else {A.t("Save Changes","保存更改")}
     s.note=if s.maxDirty && v.maxMode=="amend" && v.quotaMode=="amend" && s.quotaDirty {A.t("Confirm the monthly maximum first, then the per-request limit, each in its confirmation window.","先在确认窗口里确认每月上限，再确认每次申请上限。")} else if s.maxDirty && v.maxMode=="amend" {A.t("Confirm it in the confirmation window. Running Agents aren’t affected.","在确认窗口里确认；正在运行的 Agent 不受影响。")} else if s.maxDirty {A.t("Confirm it in the confirmation window.","在确认窗口里确认。")} else if v.quotaMode=="amend" {A.t("Confirm it in the confirmation window; it applies this month right away.","在确认窗口里确认，本月立即生效。")} else if v.quotaEditable {A.t("Choose people and publish in the confirmation window.","在确认窗口里选人并发布。")} else {""}
+    if !s.maxDirty && s.publicationDirty {s.note=A.t("Published pool allowance · ","已发布的资源池额度 · ")+A.tokens(v.totalTokens)+" → "+A.tokens(v.b.ceiling)}
     s.enabled=!H.busy && H.command==nil && s.maxError=="" && (s.maxDirty || (v.quotaEditable && s.quotaError=="") || (v.quotaMode=="amend" && s.quotaDirty && s.quotaError==""))
     // A change that can't be confirmed says why above its own button, in the words beside its control.
     if s.maxDirty && s.maxError!="" {s.note=A.t("Monthly maximum: ","每月上限：")+s.maxError}
@@ -6317,7 +6318,7 @@ A.pool_unsaved=fn(){
     let was=if v.b.ceiling==nil {A.t("not set","未设置")} else {A.tokens(v.b.ceiling)}
     if s.maxDirty && e.unlimited {out.max=A.t("Unsaved · pause sharing","未保存 · 暂停共享")}
     if s.maxDirty && !e.unlimited && A.pool_whole(e.max)>=0 {out.max=A.t("Unsaved · ","未保存 · ")+was+" → "+A.tokens(A.pool_whole(e.max))}
-    if v.quotaMode=="amend" && s.quotaDirty {out.quota=A.t("Unsaved · ","未保存 · ")+A.tokens(v.publishedTokens)+" → "+A.tokens(A.pool_whole(e.quota))}
+    if v.quotaMode=="amend" && s.quotaDirty && A.pool_whole(e.quota)!=v.publishedTokens {out.quota=A.t("Unsaved · ","未保存 · ")+A.tokens(v.publishedTokens)+" → "+A.tokens(A.pool_whole(e.quota))}
     return out
 }
 // The bar under the page while a pool has something to save or publish.
