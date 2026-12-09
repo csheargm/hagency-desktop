@@ -293,6 +293,19 @@ fn remote_configuration_command(command: &Command) -> bool {
 fn configuration_outcome_unconfirmed(error: &str) -> bool {
     matches!(error,"invalid_configuration_response"|"configuration_outcome_unknown"|"configuration_request_unknown"|"configuration_request_timeout"|"server_unavailable"|"device_transport_unavailable"|"matrix_authorization_unavailable")
 }
+/// A save the daemon took but has not finished, or whose request it already holds: the
+/// original request may still apply, so its result is unconfirmed rather than refused.
+fn policy_save_pending(error: &str) -> bool {
+    matches!(error, "daemon_command_pending" | "request_id_reused" | "management_outcome_unknown")
+}
+/// What the Limits page says beside Save once a permission save replies.
+fn policy_save_feedback(result: &Result<Value, String>) -> (bool, String) {
+    match result {
+        Ok(_) => (true, crate::i18n::tr("Settings saved.").to_owned()),
+        Err(error) if configuration_outcome_unconfirmed(error) || policy_save_pending(error) => (false, crate::i18n::tr("The save result is unconfirmed. Reload this scope to check it before saving again.").to_owned()),
+        Err(error) => (false, crate::i18n::format("Settings were not saved: {reason}", &[("reason", visible_error(error))])),
+    }
+}
 fn configuration_connection_lost(error: &str) -> bool {
     matches!(error,"configuration_device_offline"|"configuration_device_unavailable"|"execution_device_offline"|"configuration_target_changed"|"server_unavailable"|"device_transport_unavailable"|"matrix_authorization_unavailable"|"device_authorization_required")
 }
@@ -871,6 +884,8 @@ script_mod! {
  allowed_directories := Input {empty_text: #(crate::i18n::tr("Exact absolute directories, comma separated")) i18n_empty_text: "Exact absolute directories, comma separated"}}
                         Text {text: #(crate::i18n::tr("Saving keeps recorded usage and pending reservations. Any applicable deny rule still blocks the request.")) i18n_text: "Saving keeps recorded usage and pending reservations. Any applicable deny rule still blocks the request."}
                         save_policy := Primary {text: #(crate::i18n::tr("Save settings")) i18n_text: "Save settings"}
+                        policy_saved := Text {visible: false text: #(crate::i18n::tr("Settings saved.")) i18n_text: "Settings saved." draw_text.color: mod.widgets.RINX_SUCCESS_FG}
+                        policy_save_failed := Text {visible: false text: "" draw_text.color: mod.widgets.RINX_DANGER_FG}
                         reset_policy := Action {text: #(crate::i18n::tr("Reset this scope")) i18n_text: "Reset this scope"}
                     }
                     model_section := Section {visible: false width: Fill height: Fit flow: Down spacing: 8
@@ -1114,6 +1129,9 @@ pub struct HagencyPanel {
     #[rust] configuration_timer: Timer,
     #[rust] configuration_discover: bool,
     #[rust] configuration_feedback: String,
+    /// A permission save is in flight; its reply is said beside the Save button.
+    #[rust] policy_saving: bool,
+    #[rust] policy_save_feedback: Option<(bool, String)>,
     #[rust] configuration_metadata_error: String,
     #[rust] configuration_poll_request: Option<u64>,
     #[rust] configuration_keys: ConfigurationKeys,
@@ -1700,6 +1718,8 @@ impl HagencyPanel {
         for id in [ids!(leave_confirm), ids!(takeover), ids!(host_files)] {
             self.view.check_box(cx, id).set_active(cx, false, Animate::No);
         }
+        self.policy_save_feedback = None;
+        self.render_policy_save(cx);
         self.policy = Value::Null;
         self.runtime_room_active=false;self.agent_service_state=Value::Null;self.service_row_targets.clear();self.runtime_pending_action=None;self.runtime_action_error.clear();
         self.clear_approval_state(cx);
@@ -3653,7 +3673,19 @@ impl HagencyPanel {
             _ => json!("Deny"),
         })
     }
+    fn render_policy_save(&self, cx: &mut Cx) {
+        let (saved, failed) = match &self.policy_save_feedback {
+            Some((true, _)) => (true, ""),
+            Some((false, text)) => (false, text.as_str()),
+            None => (false, ""),
+        };
+        self.view.widget(cx, ids!(policy_saved)).set_visible(cx, saved);
+        self.view.label(cx, ids!(policy_save_failed)).set_text(cx, failed);
+        self.view.widget(cx, ids!(policy_save_failed)).set_visible(cx, !failed.is_empty());
+    }
     fn save_policy(&mut self, cx: &mut Cx) {
+        self.policy_save_feedback = None;
+        self.render_policy_save(cx);
         let Some(agent) = self.agent(cx) else {
             return;
         };
@@ -3708,6 +3740,8 @@ impl HagencyPanel {
         } else if let Some(binding_id) = binding {
             self.local(cx, Target::Policy, LocalAction::SavePolicy, Some(json!({"bindingId":binding_id,"requester":requester,"layer":(["agent","room","requester"][index]),"expectedRevision":revision,"policy":policy})));
         }
+        // Only a save that was actually sent waits for a reply to report.
+        self.policy_saving = self.busy;
     }
 }
 impl Widget for HagencyPanel {
@@ -3823,6 +3857,7 @@ impl Widget for HagencyPanel {
                 && current_completion(self.active, &self.identity, self.request, done)
             {
                 self.cancel_read_wait(cx);
+                let policy_saved = matches!(done.target, Target::Policy) && std::mem::take(&mut self.policy_saving);
                 if done.configuration_fence.as_ref().is_some_and(|(agent,generation,device)|self.agent(cx).as_deref()!=Some(agent.as_str()) || self.execution_agent_record["generation"].as_i64()!=Some(*generation) || string(&self.execution_agent_record,"executionDeviceId")!=device) {
                     self.set_busy(cx,false);self.clear_configuration(cx);continue;
                 }
@@ -3834,6 +3869,10 @@ impl Widget for HagencyPanel {
                 self.sync_navigation(cx);
                 if matches!(done.target, Target::Agents) { self.agents_loading = false; }
                 if done.configuration_fence.is_some() {self.finish_configuration_intent(done.configuration_digest.as_ref(),&done.result);}
+                if policy_saved {
+                    self.policy_save_feedback = Some(policy_save_feedback(&done.result));
+                    self.render_policy_save(cx);
+                }
                 match &done.result {
                     Ok(value) => {
                         self.view.button(cx, ids!(login)).set_visible(cx, false);
@@ -6227,6 +6266,38 @@ mod tests {
         assert!(panel.view.button(&mut cx,ids!(leave_binding)).borrow().unwrap().enabled());
         assert!(panel.view.button(&mut cx,ids!(open_binding_chat)).borrow().unwrap().enabled());
 
+    }
+    #[test]
+    fn permission_save_says_its_result_beside_save() {
+        assert_eq!(policy_save_feedback(&Ok(Value::Null)), (true, "Settings saved.".to_owned()));
+        let unconfirmed = "The save result is unconfirmed. Reload this scope to check it before saving again.";
+        // Daemon-hosted saves that are pending or already held are unconfirmed, never "not saved".
+        for code in ["configuration_outcome_unknown", "daemon_command_pending", "request_id_reused", "management_outcome_unknown"] {
+            let (saved, text) = policy_save_feedback(&Err(code.into()));
+            assert!(!saved, "{code}");
+            assert_eq!(text, unconfirmed, "{code}");
+            assert!(!text.contains("not saved"), "{code}");
+        }
+        let (saved, text) = policy_save_feedback(&Err("policy_revision_conflict".into()));
+        assert!(!saved && text.starts_with("Settings were not saved: "));
+        assert_eq!(crate::i18n::text_for(crate::i18n::Language::Chinese, "Settings saved."), "设置已保存。");
+        let mut cx=Cx::new(Box::new(|_,_|{}));
+        let mut panel=cx.with_vm(|vm|{makepad_widgets::script_mod(vm);crate::app::register_widgets(vm);let value=script_eval!(vm,{mod.widgets.HagencyPanel {}});HagencyPanel::script_from_value(vm,value)});
+        panel.render_policy_save(&mut cx);
+        assert!(!panel.view.widget(&mut cx,ids!(policy_saved)).visible() && !panel.view.widget(&mut cx,ids!(policy_save_failed)).visible());
+        panel.policy_save_feedback=Some(policy_save_feedback(&Ok(Value::Null)));
+        panel.render_policy_save(&mut cx);
+        assert!(panel.view.widget(&mut cx,ids!(policy_saved)).visible() && !panel.view.widget(&mut cx,ids!(policy_save_failed)).visible());
+        panel.policy_save_feedback=Some((false,"Settings were not saved: x".into()));
+        panel.render_policy_save(&mut cx);
+        assert!(!panel.view.widget(&mut cx,ids!(policy_saved)).visible() && panel.view.widget(&mut cx,ids!(policy_save_failed)).visible());
+        assert_eq!(panel.view.label(&mut cx,ids!(policy_save_failed)).text(),"Settings were not saved: x");
+        // Another Room's settings do not keep this Room's result.
+        panel.select_policy_room(&mut cx,0);
+        assert!(panel.policy_save_feedback.is_none() && !panel.view.widget(&mut cx,ids!(policy_save_failed)).visible());
+        // A save that could not be sent does not wait for a reply.
+        panel.save_policy(&mut cx);
+        assert!(!panel.policy_saving);
     }
     #[test]
     fn changing_the_selected_room_clears_the_leave_confirmation() {
