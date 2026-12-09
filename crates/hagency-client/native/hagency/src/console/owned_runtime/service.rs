@@ -206,7 +206,9 @@ fn save_options(
 /// An owner request's failure, read by `said()` as every failure of this host
 /// is: what it decides is a refusal, the rest is tried again.
 pub(super) fn owner_error(error: super::super::server_login::OwnerError) -> RuntimeError {
-    if said(&error) == crate::console::native::Said::Decided {
+    if server_storage_unavailable(error.status, &error.code) {
+        RuntimeError::StorageUnavailable
+    } else if said(&error) == crate::console::native::Said::Decided {
         RuntimeError::Authorization
     } else {
         RuntimeError::Transport
@@ -1140,6 +1142,20 @@ mod tests {
             next_pass(&Err(answer(401)), &mut failures),
             NextPass::After(Duration::from_secs(2))
         );
+    }
+    #[test]
+    fn storage_503_keeps_the_server_code_and_retries_service_discovery() {
+        let error = |code: &str| assignment_error(crate::console::server_login::OwnerError {
+            status: 503,
+            code: code.into(),
+        });
+        let outage = Err(error(STORAGE_UNAVAILABLE));
+        assert_eq!(failure_code(&outage), Some(STORAGE_UNAVAILABLE));
+        assert_eq!(failure_code(&Err(error("server_unavailable"))), Some("device_transport_unavailable"));
+        let mut failures = 0;
+        assert_eq!(next_pass(&outage, &mut failures), NextPass::After(Duration::from_secs(2)));
+        assert_eq!(next_pass(&Ok(()), &mut failures), NextPass::After(Duration::from_secs(2)));
+        assert_eq!(failures, 0);
     }
     #[test]
     fn discovery_excludes_paused_and_foreign_rooms_and_discovers_new_rooms() {

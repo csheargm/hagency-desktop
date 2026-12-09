@@ -113,7 +113,7 @@ fn default_effort() -> String {
     "medium".into()
 }
 fn runtime_error(e: super::owned_runtime::RuntimeError) -> OwnerError {
-    use super::owned_runtime::RuntimeError::*;
+    use super::owned_runtime::{RuntimeError::*, STORAGE_UNAVAILABLE};
     match e {
         Approval => error(409, "invalid_tool_approval"),
         Authorization => error(401, "owner_authorization_required"),
@@ -125,6 +125,7 @@ fn runtime_error(e: super::owned_runtime::RuntimeError) -> OwnerError {
         Provider => error(401, "provider_authorization_lost"),
         Execution(code) => error(503, code),
         Transport => error(503, "device_transport_unavailable"),
+        StorageUnavailable => error(503, STORAGE_UNAVAILABLE),
         Request => error(409, "execution_not_running"),
         Stopped => error(409, "runtime_stopped"),
     }

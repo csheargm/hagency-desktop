@@ -209,12 +209,14 @@ pub(crate) fn runtime_list_label(runtime:Option<&Result<Value,String>>,agent:&st
     else if phases.iter().all(|p|matches!(*p,"stopped"|"")) {"Not running on this device. Open Service to configure and start."}
     else {"The runtime has not confirmed it is ready. Refresh its status."}
 }
+const SERVER_STORAGE_UNAVAILABLE: &str = "The server's storage is temporarily unavailable. The service will retry automatically.";
 fn runtime_diagnostic(code: &str) -> String {
     // Only engine-defined codes are rendered; arbitrary backend text is discarded.
     let message = match code {
         "agent_lease_busy" => "The previous runtime lease is still active. Wait briefly and retry.",
         "authorization_or_lease_lost" => "Runtime authorization or its lease was lost. Stop the service, check your account and device assignment, then start again.",
         "device_transport_unavailable" => "The runtime could not reach the server. Check the connection; the service will retry automatically.",
+        "storage_unavailable" => SERVER_STORAGE_UNAVAILABLE,
         // The wall clock ended the lease ahead of its count: the computer slept, or its clock was set.
         "execution_lease_elapsed" => "The Agent's lease ran out while this computer was asleep or its clock was changed. The service will retry automatically.",
         "agent_process_closing" => "The previous runtime is still stopping. The service will retry automatically.",
@@ -375,7 +377,7 @@ pub(crate) fn runtime_summary(runtime:&Value,agent:&str,binding:Option<&str>)->S
     };
     let failure=string(value,"lastError");
     let text = crate::i18n::tr(text);
-    if failure.is_empty() {text.into()} else if failure=="ledger_recovery_required" {crate::i18n::tr("Restore this owner's complete ledger before new requests. Stop, restore, then start again.").into()} else {format!("{text} {}",user_error(failure))}
+    if failure.is_empty() {text.into()} else if failure=="ledger_recovery_required" {crate::i18n::tr("Restore this owner's complete ledger before new requests. Stop, restore, then start again.").into()} else {format!("{text} {}",crate::i18n::tr(user_error(failure)))}
 }
 // Only these static native error codes are safe to expose as diagnostics.
 // Never render a provider's raw JSON, stderr, filesystem paths, or credentials.
@@ -520,6 +522,7 @@ fn user_error(error: &str) -> &str {
     if let Some(message) = provider_error_message(error) { return message; }
     match error {
         "shared_workspace_changed" => "The workspace changed. Refresh its settings and confirm the directory again.",
+        "storage_unavailable" => SERVER_STORAGE_UNAVAILABLE,
         "configuration_unsupported" | "unsupported_hagency_capabilities" => "This server does not support execution device configuration. Upgrade the server and execution device client, then refresh.",
         "server_unavailable" | "configuration_local_state_unavailable" => "Could not reach execution device configuration. Check your connection and refresh.",
         "configuration_authority_changed" | "configuration_authority_invalidated" => "Account or device authorization changed. Sign in again and reopen this Agent.",
@@ -5867,6 +5870,18 @@ mod tests {
         // A lease a sleep ran past is not worded as a connection fault.
         let elapsed = runtime_diagnostic("execution_lease_elapsed");
         assert!(elapsed.contains("execution_lease_elapsed") && elapsed.contains("asleep") && !elapsed.contains("connection"), "{elapsed}");
+    }
+    #[test]
+    fn storage_unavailable_service_and_room_use_the_server_message() {
+        let runtime = json!({"agentId":"a","phase":"online_chat_only","lastError":"storage_unavailable"});
+        let result = json!({"service":{"enabled":true,"watcherRunning":true,"lastError":"storage_unavailable"},"runtime":runtime});
+        let message = crate::i18n::tr(SERVER_STORAGE_UNAVAILABLE);
+        let service = runtime_service_description(Some(&Ok(result.clone())), "a");
+        assert!(service.contains(message) && service.contains("(storage_unavailable)"), "{service}");
+        let room = runtime_summary(&result["runtime"], "a", None);
+        assert!(room.contains(message), "{room}");
+        let recovered = json!({"agentId":"a","phase":"online_chat_only","lastError":null});
+        assert!(!runtime_summary(&recovered, "a", None).contains(message));
     }
     #[test]
     fn service_detail_does_not_claim_readiness_and_preserves_action_failure() {

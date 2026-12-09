@@ -329,6 +329,8 @@ pub(super) enum RuntimeError {
     Execution(&'static str),
     #[error("device transport unavailable")]
     Transport,
+    #[error("server storage temporarily unavailable")]
+    StorageUnavailable,
     #[error("the current request is no longer executable")]
     Request,
     #[error("invalid or expired tool approval")]
@@ -337,6 +339,15 @@ pub(super) enum RuntimeError {
     LedgerRecovery,
     #[error("runtime stopped")]
     Stopped,
+}
+pub(super) const STORAGE_UNAVAILABLE: &str = "storage_unavailable";
+fn server_storage_unavailable(status: u16, code: &str) -> bool {
+    status == 503 && code == STORAGE_UNAVAILABLE
+}
+impl RuntimeError {
+    fn unanswered(&self) -> bool {
+        matches!(self, Self::Transport | Self::StorageUnavailable)
+    }
 }
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -355,6 +366,13 @@ pub(super) struct RuntimeStatus {
     pub capability_version: Option<&'static str>,
 }
 impl RuntimeStatus {
+    fn storage_health(&mut self, unavailable: bool) -> bool {
+        if unavailable == (self.last_error == Some(STORAGE_UNAVAILABLE)) {
+            return false;
+        }
+        self.last_error = unavailable.then_some(STORAGE_UNAVAILABLE);
+        true
+    }
     fn with_capabilities(self, config: &StartConfig) -> Self {
         let mut status = self.with_host_files(config.host_files || config.shared_workspace);
         status.file_replace = config.shared_workspace;
@@ -1308,6 +1326,8 @@ fn transport_error(status: u16, code: &str, acquiring: bool, request: bool) -> R
         RuntimeError::LeaseBusy
     } else if code == CLOCK_AHEAD {
         RuntimeError::Execution(CLOCK_AHEAD)
+    } else if server_storage_unavailable(status, code) {
+        RuntimeError::StorageUnavailable
     } else if matches!(
         code,
         "execution_history_changed" | "ledger_recovery_required"
@@ -1422,7 +1442,7 @@ async fn ask_start<T: Transport>(
             Ok(response) => return (Ok(response), unanswered),
             Err(failure) => failure,
         };
-        let undecided = matches!(error, RuntimeError::Transport);
+        let undecided = error.unanswered();
         unanswered |= sent && undecided;
         if !undecided
             || asked_again == START_ASKED_AGAIN
@@ -1519,6 +1539,7 @@ async fn heartbeat(
     let mut next = heartbeat_next(Instant::now(), first_expiry.min(device.valid_until()));
     // Since when the device refresh after a renewal has had no answer.
     let mut refresh_unanswered: Option<Instant> = None;
+    let mut renewal_storage_unavailable = false;
     let reason = loop {
         let Ok(expiry) = deadline(&lease) else {
             break lease_over(&lease, Instant::now());
@@ -1531,13 +1552,14 @@ async fn heartbeat(
             let value = match renewed {
                 Ok(Response::Lease(value)) => value,
                 Err(error) if error.said() != super::native::Said::Decided => {
+                    renewal_storage_unavailable = server_storage_unavailable(error.status, &error.code);
                     tracing::warn!(
                         stage = "lease_renewal",
                         status = error.status,
                         code = %error.code,
                         remaining_ms =
                             expiry.saturating_duration_since(Instant::now()).as_millis() as u64,
-                        "Lease renewal transport failure; retrying before deadline"
+                        "Lease renewal unavailable; retrying before deadline"
                     );
                     next = Instant::now() + Duration::from_secs(1);
                     tokio::select! {biased; _=canceled(&mut receiver)=>return,
@@ -1552,6 +1574,7 @@ async fn heartbeat(
                 }
                 Ok(_) => break "lease_renewal_rejected",
             };
+            renewal_storage_unavailable = false;
             lease = value;
             // The successful renewal replaces the lease deadline. Waiting for a
             // fresh device against the previous deadline would cancel a valid renewal.
@@ -1613,6 +1636,8 @@ async fn heartbeat(
         5
     } else if terminal {
         1
+    } else if renewal_storage_unavailable {
+        6
     } else {
         2
     };
@@ -1659,6 +1684,7 @@ fn failure_code(result: &Result<(), RuntimeError>) -> Option<&'static str> {
         Err(RuntimeError::LeaseBusy) => Some("agent_lease_busy"),
         Err(RuntimeError::Profile) => Some("profile_or_local_state_unavailable"),
         Err(RuntimeError::Provider) => Some("provider_authorization_lost"),
+        Err(RuntimeError::StorageUnavailable) => Some(STORAGE_UNAVAILABLE),
         Err(RuntimeError::Execution(code)) => Some(code),
         Err(RuntimeError::LedgerRecovery) => Some("ledger_recovery_required"),
         Err(RuntimeError::ExecutionDevice) => Some("agent_execution_device_required"),
@@ -2031,6 +2057,7 @@ fn heartbeat_result(failed: u8, result: Result<(), RuntimeError>) -> Result<(), 
         2 => Err(RuntimeError::Transport),
         4 => Err(RuntimeError::Execution(CLOCK_AHEAD)),
         5 => Err(RuntimeError::Execution(LEASE_ELAPSED)),
+        6 => Err(RuntimeError::StorageUnavailable),
         _ => result,
     }
 }
@@ -2070,7 +2097,7 @@ async fn release<T: Transport>(transport: &T, lease: &LeaseRef, time: Duration, 
         match sent {
             Ok(Ok(_)) => return,
             // Not decided: it may not have reached the server.
-            Ok(Err(RuntimeError::Transport)) => {}
+            Ok(Err(error)) if error.unanswered() => {}
             Ok(Err(_)) => {
                 tracing::debug!(
                     stage = "lease_release",
@@ -2305,8 +2332,14 @@ async fn execution_loop_with_gate<T: Transport>(
         )
         .await
         {
-            Ok(Response::Events(events)) => events,
-            Err(RuntimeError::Transport) => {
+            Ok(Response::Events(events)) => {
+                status.send_if_modified(|state| state.storage_health(false));
+                events
+            }
+            Err(error) if error.unanswered() => {
+                if matches!(error, RuntimeError::StorageUnavailable) {
+                    status.send_if_modified(|state| state.storage_health(true));
+                }
                 tokio::select! {biased; _=canceled(cancel)=>return Err(RuntimeError::Stopped), _=tokio::time::sleep(Duration::from_secs(1))=>{}}
                 continue;
             }
@@ -2372,7 +2405,12 @@ async fn execution_loop_with_gate<T: Transport>(
             .await
             {
                 Ok(Response::Acknowledged) => local(ledger.acknowledge_dispatch(owner, &event.id))?,
-                Err(RuntimeError::Transport) => continue,
+                Err(error) if error.unanswered() => {
+                    if matches!(error, RuntimeError::StorageUnavailable) {
+                        status.send_if_modified(|state| state.storage_health(true));
+                    }
+                    continue;
+                }
                 Err(RuntimeError::Request) => {
                     // No provider work was started. Retain a terminal witness,
                     // retire this offer, and let the next request be polled.
@@ -2484,6 +2522,7 @@ async fn execution_loop_with_gate<T: Transport>(
                 RuntimeError::Provider => "provider_authorization_lost",
                 RuntimeError::Authorization => "authorization_or_lease_lost",
                 RuntimeError::Profile => "profile_or_local_state_unavailable",
+                RuntimeError::StorageUnavailable => STORAGE_UNAVAILABLE,
                 RuntimeError::Execution(code) => code,
                 _ => "device_transport_unavailable",
             });
@@ -2620,7 +2659,7 @@ async fn fresh_running<T: Transport>(
     loop {
         match check_running(transport, lease, expected, execution, cancel).await {
             Ok(()) => return true,
-            Err(RuntimeError::Transport) if tokio::time::Instant::now() < give_up => {}
+            Err(error) if error.unanswered() && tokio::time::Instant::now() < give_up => {}
             Err(_) => return false,
         }
         tracing::warn!(
@@ -2740,7 +2779,7 @@ async fn monitor_running<T: Transport>(
     let mut unanswered_since: Option<tokio::time::Instant> = None;
     loop {
         tokio::select! {biased;_=canceled(&mut cancel)=>return RuntimeError::Stopped,_=tokio::time::sleep(Duration::from_secs(5))=>{}}
-        match tokio::time::timeout(
+        let error = match tokio::time::timeout(
             Duration::from_secs(5),
             check_running(
                 transport,
@@ -2756,14 +2795,15 @@ async fn monitor_running<T: Transport>(
                 unanswered_since = None;
                 continue;
             }
-            Ok(Err(RuntimeError::Transport)) | Err(_) => {}
+            Ok(Err(error)) if error.unanswered() => error,
+            Err(_) => RuntimeError::Transport,
             Ok(Err(error)) => return error,
-        }
+        };
         let unanswered = unanswered_since
             .get_or_insert_with(tokio::time::Instant::now)
             .elapsed();
         if unanswered >= RUNNING_CHECK_GRACE {
-            return RuntimeError::Transport;
+            return error;
         }
         tracing::warn!(
             stage = "running_check",
@@ -6950,6 +6990,49 @@ for raw in sys.stdin:
             transport_error(409, "agent_leased_to_another_device", true, false),
             RuntimeError::LeaseBusy
         ));
+    }
+    #[test]
+    fn storage_503_keeps_the_server_code_through_execution_and_heartbeat() {
+        let outage = transport_error(503, STORAGE_UNAVAILABLE, false, true);
+        assert!(outage.unanswered());
+        assert_eq!(failure_code(&Err(outage)), Some(STORAGE_UNAVAILABLE));
+        assert_eq!(failure_code(&heartbeat_result(6, Ok(()))), Some(STORAGE_UNAVAILABLE));
+    }
+    #[test]
+    fn storage_503_is_cleared_when_the_room_poll_recovers() {
+        struct Poll {
+            status: watch::Receiver<RuntimeStatus>,
+            stop: watch::Sender<bool>,
+            observed: StdMutex<Vec<Option<&'static str>>>,
+        }
+        impl Transport for Poll {
+            async fn execute(&self, op: Op) -> Result<Response, RuntimeError> {
+                assert!(matches!(op, Op::Poll { .. }));
+                let mut observed = self.observed.lock().unwrap();
+                observed.push(self.status.borrow().last_error);
+                match observed.len() {
+                    1 => Err(transport_error(503, STORAGE_UNAVAILABLE, false, false)),
+                    2 => Ok(Response::Events(vec![])),
+                    3 => {
+                        self.stop.send_replace(true);
+                        Ok(Response::Events(vec![]))
+                    }
+                    _ => panic!("unexpected extra Room poll"),
+                }
+            }
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            tokio::time::pause();
+            let tmp = hagency_platform::legacy_writer::test_support::initialized_tempdir().unwrap();
+            let mut ledger = setup(&tmp.path().join("ledger"), tmp.path());
+            let (status, rx) = watch::channel(RuntimeStatus::new("agent-a", "online_chat_only", None));
+            let (stop, mut cancel) = watch::channel(false);
+            let fake = Poll { status: rx, stop, observed: StdMutex::new(Vec::new()) };
+            let result = execution_loop(&fake, OWNER, &mut ledger, &config(tmp.path()), &lease(), &mut cancel, &status).await;
+            assert!(matches!(result, Err(RuntimeError::Stopped)));
+            assert_eq!(*fake.observed.lock().unwrap(), [None, Some(STORAGE_UNAVAILABLE), None]);
+        });
     }
     #[test]
     fn a_runtime_ends_with_what_stopped_its_heartbeat() {
