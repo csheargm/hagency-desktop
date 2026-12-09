@@ -4,7 +4,7 @@ use super::Failure;
 use crate::native_owner::*;
 #[cfg(feature = "resource-adoption")]
 use hagency_store::management as service;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use service::PendingIntent;
 use std::{
@@ -15,6 +15,14 @@ use std::{
     },
     time::{Duration, Instant},
 };
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PendingPolicySave {
+    owner: String,
+    origin: String,
+    command: Value,
+}
 
 #[cfg(unix)]
 const IPC_MAX_CONCURRENT: usize = 6;
@@ -206,6 +214,18 @@ impl ControllerClient {
         *slot = Some(journal.clone());
         Ok(journal)
     }
+    fn original_policy_save(&self, journal: &Journal, id: &str) -> Result<Option<(Value, Command, String)>, NativeError> {
+        let Some(raw) = journal.pending_payload(&self.owner,id)? else {return Ok(None);};
+        let saved: PendingPolicySave = serde_json::from_str(&raw)
+            .map_err(|_|error(503,"daemon_bridge_journal_unavailable"))?;
+        if saved.owner != self.owner || saved.origin != self.origin {return Ok(None);}
+        let command: Command = decode(saved.command.clone())?;
+        if NativeOwner::agent_policy_save_target(&command).is_none() {return Err(error(503,"daemon_bridge_journal_unavailable"));}
+        let call = Call::Execute {controller:String::new(),command:saved.command.clone()};
+        let original = fingerprint(&self.owner, "owner", &call)?;
+        if journal.pending_id(&self.owner, &original)?.as_deref() != Some(id) {return Ok(None);}
+        Ok(Some((saved.command, command, original)))
+    }
     async fn call(&self, scope: &str, call: Call, mutation: bool) -> Result<Value, NativeError> {
         self.check()?;
         if serde_json::to_vec(&call).map_or(true, |bytes| {
@@ -213,6 +233,14 @@ impl ControllerClient {
         }) {
             return Err(error(413, "invalid_management_arguments"));
         }
+        let policy = match &call {
+            Call::Execute {controller, command} if mutation
+                && decode::<Command>(command.clone()).is_ok_and(|command|NativeOwner::agent_policy_save_target(&command).is_some()) => {
+                Some(Call::RecoverAgentPolicy {controller:controller.clone(), command:command.clone()})
+            }
+            _ => None,
+        };
+        let mut recover = false;
         let (id, record) = if mutation {
             let fingerprint = fingerprint(&self.owner, scope, &call)?;
             let journal = self.journal()?;
@@ -221,13 +249,32 @@ impl ControllerClient {
                     journal.resume_fingerprint(&self.owner,&fingerprint)?;
                     journal.pending_for(&self.owner,&fingerprint)?
                 },
+                Err(error) if error.code=="daemon_command_receipt_expired" && policy.is_some() => {
+                    recover = true;
+                    journal.pending_id(&self.owner,&fingerprint)?.ok_or(error)?
+                },
                 result=>result?,
             };
+            if let Some(Call::RecoverAgentPolicy {command,..}) = &policy {
+                let payload = serde_json::to_string(&PendingPolicySave {
+                    owner:self.owner.clone(), origin:self.origin.clone(), command:command.clone(),
+                }).map_err(|_|error(503,"daemon_bridge_journal_unavailable"))?;
+                journal.retain_pending_payload(&self.owner,&id,&fingerprint,&payload)?;
+            }
             (id, Some((journal, fingerprint)))
         } else {
             (super::super::new_request_id(), None)
         };
-        let (result, recorded) = self.send_receipt(id.clone(), call, mutation).await;
+        let (mut result, mut recorded) = if recover && let Some(recovery) = &policy {
+            self.send_receipt(id.clone(), recovery.clone(), true).await
+        } else {
+            self.send_receipt(id.clone(), call, mutation).await
+        };
+        if !recover && !recorded && result.as_ref().is_err_and(|error|error.code=="daemon_command_recovery_required")
+            && let Some(recovery) = &policy
+        {
+            (result, recorded) = self.send_receipt(id.clone(), recovery.clone(), true).await;
+        }
         // An outer gate or unrecognized error cannot settle an earlier
         // attempt. Only an authoritative receipt releases its logical ID.
         let pending = !recorded || result.as_ref().is_err_and(|error| error.code == "daemon_bridge_result_too_large");
@@ -244,6 +291,56 @@ impl ControllerClient {
     pub fn pending_commands(&self) -> Result<Vec<super::PendingCommand>, NativeError> {
         self.check()?;
         self.journal()?.pending_commands(&self.owner)
+    }
+    fn policy_saves(&self) -> Result<Vec<(String, Command)>, NativeError> {
+        self.check()?;
+        let journal = self.journal()?;
+        let mut out = Vec::new();
+        for pending in journal.pending_commands(&self.owner)? {
+            if let Some((_, command, _)) = self.original_policy_save(&journal, &pending.request_id)?
+            {
+                out.push((pending.request_id,command));
+            }
+        }
+        Ok(out)
+    }
+    pub fn pending_agent_policy_saves(&self) -> Result<Vec<Value>, NativeError> {
+        Ok(self.policy_saves()?.into_iter().filter_map(|(id, command)| {
+            let agent = NativeOwner::agent_policy_save_target(&command)?;
+            Some(serde_json::json!({"id":id,"agentId":agent,"operation":"agent.policy","state":"unknown"}))
+        }).collect())
+    }
+    pub async fn recover_pending_agent_policy(&self, id: &str) -> Result<Value, NativeError> {
+        self.check()?;
+        let journal = self.journal()?;
+        let (payload, command, fingerprint) = self.original_policy_save(&journal, id)?
+            .ok_or_else(||error(404,"daemon_command_not_found"))?;
+        let configuration_key = match &command {
+            Command::AgentConfiguration {idempotency_key,..} => Some(idempotency_key),
+            _ => None,
+        };
+        for attempt in 0..2 {
+            let lease = self.lease().await?;
+            let (result, recorded) = self.send_receipt(id.into(), Call::RecoverAgentPolicy {
+                controller:lease.id.clone(), command:payload.clone(),
+            }, true).await;
+            self.check()?;
+            if attempt==0 && result.as_ref().is_err_and(|error|error.code=="daemon_bridge_lease_expired") {
+                self.invalidate_lease(&lease.id).await;
+                continue;
+            }
+            if recorded && !result.as_ref().is_err_and(|error|error.code=="daemon_bridge_result_too_large") {
+                journal.clear(&fingerprint, id)?;
+                if result.as_ref().is_err_and(|error|error.code=="agent_policy_not_applied") {
+                    return Ok(serde_json::json!({"policyRecovery":"not_applied","configurationKey":configuration_key}));
+                }
+                if result.is_ok() {
+                    return Ok(serde_json::json!({"policyRecovery":"applied","configurationKey":configuration_key}));
+                }
+            }
+            return result;
+        }
+        Err(error(503,"owner_daemon_unavailable"))
     }
     /// After the user selects an original request, allow its exact operation
     /// to recover that request again. This does not execute or clear anything.
@@ -299,6 +396,14 @@ impl ControllerClient {
 
     }
     pub async fn execute(&self, command: Command) -> Result<Value, NativeError> {
+        if let Command::RecoverAgentPolicySave {id} = &command {
+            return self.recover_pending_agent_policy(id).await;
+        }
+        if NativeOwner::agent_policy_save_target(&command).is_some() && matches!(&command, Command::AgentConfiguration {..}) {
+            if self.policy_saves()?.into_iter().any(|(_, original)| replaces_remote_policy_key(&original, &command)) {
+                return Err(error(409,"agent_policy_recovery_required"));
+            }
+        }
         let mutation = super::owner_mutation(&command);
         let command = encode(command)?;
         for attempt in 0..2 {
@@ -421,6 +526,16 @@ fn explicit_original_recovery(call:&Call)->bool {
         Call::Invoke{operation:Operation::retry_saved_command|Operation::acknowledge_command,..}=>true,
         Call::Invoke{operation:Operation::project_setup,arguments,..}=>matches!(decode::<super::project_setup::SetupOperation>(arguments.clone()),Ok(super::project_setup::SetupOperation::Resume{..}|super::project_setup::SetupOperation::Retry{..}|super::project_setup::SetupOperation::Acknowledge{..})),
         _=>false,
+    }
+}
+fn replaces_remote_policy_key(original: &Command, proposed: &Command) -> bool {
+    match (original, proposed) {
+        (Command::AgentConfiguration {agent_id,expected_generation,idempotency_key,command},
+         Command::AgentConfiguration {agent_id:new_agent,expected_generation:new_generation,idempotency_key:new_key,command:new_command}) => {
+            agent_id==new_agent && expected_generation==new_generation && idempotency_key!=new_key
+                && encode(command).is_ok_and(|old|encode(new_command).is_ok_and(|new|old==new))
+        }
+        _ => false,
     }
 }
 pub(crate) fn fingerprint(owner: &str, scope: &str, call: &Call) -> Result<String, NativeError> {

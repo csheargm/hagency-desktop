@@ -2036,6 +2036,8 @@
   "Prepare a comment authored by your signed-in account": "Prepare a comment authored by your signed-in account",
   "Review an original saved task command": "Review an original saved task command",
   "Apply or recover an original saved task command with its original operation permission": "Apply or recover an original saved task command with its original operation permission",
+  "Check saved permissions for Agent {agent}": "Check saved permissions for Agent {agent}",
+  "The original Agent permission save was confirmed.": "The original Agent permission save was confirmed.",
   "Read your personal agents and observed policy settings": "Read your personal agents and observed policy settings",
   "Change your personal agent budget and approval policy on its execution device": "Change your personal agent budget and approval policy on its execution device",
   "Request a current personal-agent settings observation from its execution device": "Request a current personal-agent settings observation from its execution device",

@@ -603,7 +603,7 @@ fn view(ledger: &Ledger, scope: &Scope) -> Result<Value, OwnerError> {
         json!({"agentId":scope.agent,"bindingId":scope.binding,"roomId":scope.room,"requester":scope.requester,"policies":policies,"usage":usage,"modelProfile":ledger.model_profile(scope).map_err(local_error)?,"runtime":"codex","transportOnline":false}),
     )
 }
-fn validate_policy(policy: &mut Policy) -> Result<(), OwnerError> {
+pub(super) fn validate_policy(policy: &mut Policy) -> Result<(), OwnerError> {
     if let ToolPolicy::AllowWithRules { tools, directories } = &mut policy.high_risk {
         if tools.is_empty()
             || tools.len() > 64

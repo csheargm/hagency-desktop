@@ -334,6 +334,9 @@ pub enum Command {
     ResumeAgentCommand {
         id: String,
     },
+    RecoverAgentPolicySave {
+        id: String,
+    },
     ScopeServiceState {
         project_id: String,
         room_id: Option<String>,
@@ -1043,6 +1046,9 @@ fn request(command: Command) -> Result<(&'static str, String, Option<Value>), Na
         Command::ResumeAgentCommand { id } => {
             key(&id)?;
             ("POST", format!("{root}/owned-agents/commands/{id}/resume"))
+        }
+        Command::RecoverAgentPolicySave { .. } => {
+            return Err(failure(409, "owner_daemon_management_required"));
         }
         Command::ScopeServiceState {
             project_id,

@@ -604,7 +604,7 @@ fn validate_event_context(
     }
     Ok(())
 }
-fn verify_execution_device(
+pub(super) fn verify_execution_device(
     value: &serde_json::Value,
     agent: &str,
     device: &str,

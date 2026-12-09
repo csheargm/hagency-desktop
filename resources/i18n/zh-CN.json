@@ -2043,6 +2043,8 @@
   "Prepare a comment authored by your signed-in account": "准备以当前登录账号署名的评论",
   "Review an original saved task command": "核对原始已保存任务请求",
   "Apply or recover an original saved task command with its original operation permission": "使用原操作权限应用或恢复原始已保存任务请求",
+  "Check saved permissions for Agent {agent}": "检查 Agent {agent} 的权限保存",
+  "The original Agent permission save was confirmed.": "已确认原 Agent 权限保存。",
   "Read your personal agents and observed policy settings": "读取个人 Agent 及其策略观测",
   "Change your personal agent budget and approval policy on its execution device": "在执行设备修改个人 Agent 的预算与审批策略",
   "Request a current personal-agent settings observation from its execution device": "请求执行设备读取个人 Agent 的当前设置",

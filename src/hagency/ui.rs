@@ -291,7 +291,7 @@ fn remote_configuration_command(command: &Command) -> bool {
         | Command::RuntimeProvider {action: ProviderAction::Status | ProviderAction::Models | ProviderAction::UseLocal, ..})
 }
 fn configuration_outcome_unconfirmed(error: &str) -> bool {
-    matches!(error,"invalid_configuration_response"|"configuration_outcome_unknown"|"configuration_request_unknown"|"configuration_request_timeout"|"server_unavailable"|"device_transport_unavailable"|"matrix_authorization_unavailable")
+    matches!(error,"invalid_configuration_response"|"configuration_outcome_unknown"|"configuration_request_unknown"|"configuration_request_timeout"|"server_unavailable"|"device_transport_unavailable"|"matrix_authorization_unavailable"|"daemon_command_pending"|"daemon_command_recovery_required"|"daemon_command_receipt_expired"|"daemon_bridge_journal_unavailable"|"owner_daemon_unavailable"|"agent_policy_recovery_device_changed"|"agent_policy_recovery_required")
 }
 /// A save the daemon took but has not finished, or whose request it already holds: the
 /// original request may still apply, so its result is unconfirmed rather than refused.
@@ -339,13 +339,21 @@ fn members_match(target: &Option<(String, bool)>, value: &Value) -> bool {
 }
 fn agent_command_label(command:&Value)->String {
     let state=if string(command,"state") == "unknown" {"result unconfirmed"} else {"still being confirmed"};
-    if string(command,"operation") == "agent.create" {format!("Create {} · {state}",string(&command["input"],"displayName"))}
+    if string(command,"operation") == "agent.policy" {
+        crate::i18n::format("Check saved permissions for Agent {agent}",&[("agent",string(command,"agentId").to_owned())])
+    }
+    else if string(command,"operation") == "agent.create" {format!("Create {} · {state}",string(&command["input"],"displayName"))}
     else {format!("Connect to {} · {state}",string(&command["input"],"roomId"))}
 }
 fn agent_command_details(command:&Value)->String {
     let heading=agent_command_label(command);
-    if string(command,"operation") == "agent.create" {heading}
+    if matches!(string(command,"operation"),"agent.create"|"agent.policy") {heading}
     else {format!("{heading}\nAgent: {}\nProject: {}",string(command,"agentId"),string(&command["input"],"projectId"))}
+}
+fn resume_agent_request(command:&Value)->Command {
+    let id=string(command,"id").to_owned();
+    if string(command,"operation")=="agent.policy" {Command::RecoverAgentPolicySave {id}}
+    else {Command::ResumeAgentCommand {id}}
 }
 pub(crate) fn runtime_summary(runtime:&Value,agent:&str,binding:Option<&str>)->String {
     if runtime.is_null() {return crate::i18n::tr("Not running on this device.").into();}
@@ -3068,7 +3076,7 @@ impl HagencyPanel {
                 if let Some(agent_id) = self.agent(cx) {self.run(cx,Target::Bindings,Command::Bindings {agent_id});}
             }
             Target::AgentJournal => {
-                self.agent_journal_loaded = true;
+                self.agent_journal_loaded = value["policyRecoveryOnly"] != true;
                 self.agent_pending_commands = array(value, "commands").into_iter().filter(|c|matches!(string(c,"state"),"unknown"|"pending") && !string(c,"id").is_empty()).collect();
                 self.view
                     .view(cx, ids!(agent_recovery))
@@ -3085,8 +3093,16 @@ impl HagencyPanel {
             }
             Target::AgentResumed => {
                 self.agent_command = None;
+                if let Some(key) = value["configurationKey"].as_str() {
+                    self.configuration_keys.retain(|_, current| current.as_str() != key);
+                }
                 self.list_page(cx);
                 self.run(cx, Target::AgentJournal, Command::AgentCommands);
+                if let Some(outcome) = value["policyRecovery"].as_str() {
+                    let message = if outcome == "not_applied" {visible_error("agent_policy_not_applied")}
+                    else {crate::i18n::tr("The original Agent permission save was confirmed.").to_owned()};
+                    self.status(cx, &message);
+                }
             }
             Target::ScopeChanged => {
                 let room = self.scope_state["roomId"].is_string();
@@ -4819,9 +4835,7 @@ impl Widget for HagencyPanel {
                 self.run(
                     cx,
                     Target::AgentResumed,
-                    Command::ResumeAgentCommand {
-                        id: string(&command, "id").into(),
-                    },
+                    resume_agent_request(&command),
                 );
             } else {
                 self.status(cx, "Select the original Agent request first.");
@@ -6274,6 +6288,15 @@ mod tests {
         );
     }
     #[test]
+    fn agent_policy_journal_resumes_the_original_save() {
+        let save = json!({"id":"original-id","agentId":"agent-a","operation":"agent.policy","state":"unknown"});
+        assert!(agent_command_label(&save).contains("agent-a"));
+        assert_eq!(agent_command_details(&save),agent_command_label(&save));
+        assert!(matches!(resume_agent_request(&save),Command::RecoverAgentPolicySave {id} if id=="original-id"));
+        assert!(configuration_outcome_unconfirmed("daemon_command_recovery_required"));
+        assert!(!configuration_outcome_unconfirmed("agent_policy_not_applied"));
+    }
+    #[test]
     fn original_agent_journal_requires_history_but_keeps_other_requests_available() {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         let mut panel = cx.with_vm(|vm| {
@@ -6292,6 +6315,12 @@ mod tests {
                 .enabled()
         );
         panel.page=Page::Agents;
+        panel.apply(&mut cx,Target::AgentJournal,&json!({"policyRecoveryOnly":true,"commands":[
+            {"id":"policy-id","operation":"agent.policy","agentId":"agent-a","state":"unknown"}
+        ]}));
+        panel.sync_navigation(&mut cx);
+        assert!(panel.view.view(&mut cx,ids!(agent_recovery)).visible());
+        assert!(!panel.agent_journal_loaded);
         let original = json!({"commands":[{"id":"original-id","operation":"agent.create","state":"unknown","input":{"idempotencyKey":"original-id","projectId":"project-a","roomId":"!a:server","displayName":"Original"}}]});
         let global=json!({"operation":"agent.create","state":"pending","input":{"displayName":"My Agent"}});
         assert!(agent_command_label(&global).contains("My Agent"));
