@@ -478,10 +478,18 @@ A.edit_resource_name = fn(){
     H.resource_name_draft={resourceId:row.id expectedNameRevision:name.revision originalName:name.name name:name.name error:""}
     H.resource_name_mode="edit" H.notice="" A.redraw()
 }
-// The host's own check of a local name: one line, at most 80 characters (320 bytes).
+// The host's own check of a local name: one line, at most 80 characters (320 bytes), and
+// no control character (C0, DEL, C1) or line/paragraph separator (U+2028/U+2029). Read in
+// UTF-8 bytes: C1 is C2 80–9F, U+2028/U+2029 are E2 80 A8/A9.
 A.resource_name_valid = fn(name){
     if name.len() > 320 || name.to_chars().len() > 80 {return false}
-    for bad in ["\n","\r","\t"] {if name.search(bad) >= 0 {return false}}
+    let bytes=name.to_bytes() let n=bytes.len()
+    for i in n {
+        let b=bytes[i]
+        if b < 32 || b == 127 {return false}
+        if b == 194 && i+1 < n {if bytes[i+1] >= 128 && bytes[i+1] <= 159 {return false}}
+        if b == 226 && i+2 < n {if bytes[i+1] == 128 && (bytes[i+2] == 168 || bytes[i+2] == 169) {return false}}
+    }
     return true
 }
 A.resource_name_error = fn(d){let {error=""}=d return error}
@@ -19442,7 +19450,11 @@ shell := View{width:Fill height:Fill flow:Down spacing:6
                     draw_text.text_style:theme.font_regular{font_size:mod.widgets.RINX_META_SIZE}
                     on_click:||A.entry_switch()
                 }
-                // A read-only load keeps refresh in the slot so the read can be dropped; only a write shows the spinner here.
+                // A read-only load keeps refresh in the slot so the read can be dropped, and shows its
+                // own spinner beside it; only a write (or a pending command) puts the spinner in the slot.
+                read_activity_slot := View{width:Fit height:50 align:Align{y:0.5}
+                    read_activity := mod.widgets.PacedLoadingSpinner{width:20 height:20 visible:H.busy && A.nav_free()}
+                }
                 refresh_slot := View{width:44 height:50 flow:Overlay align:Align{x:0.5 y:0.5}
                     refresh := mod.widgets.HagencyIconButton{visible:A.nav_free() enabled:A.nav_free() && !A.must_reopen() draw_icon.svg:mod.rinx_icons.refresh on_click:||{A.read_cancel() A.refresh()}}
                     activity := mod.widgets.PacedLoadingSpinner{width:20 height:20 visible:!A.nav_free()}

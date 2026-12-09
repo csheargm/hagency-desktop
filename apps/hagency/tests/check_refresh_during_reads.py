@@ -2,8 +2,9 @@
 """The compact top bar keeps refresh pressable while a read-only load runs (#357).
 
 Evaluates the shipped bundle in the pinned Splash VM, in EN/CN, and the actual
-refresh slot extracted from it. A read can be dropped with refresh; a write or a
-pending command still shows only the spinner. No native pixels are checked.
+refresh slot extracted from it. A read can be dropped with refresh while its own
+spinner shows beside it; a write or a pending command still shows only the slot's
+spinner. No native pixels are checked.
 """
 import argparse,json,subprocess
 from pathlib import Path
@@ -29,20 +30,20 @@ let find=fn(value,id){
 let slot=fn(){return SLOT}
 '''
 CASES={
-    'idle_shows_refresh':'let s=slot() assert(find(s,"refresh").visible && find(s,"refresh").enabled && !find(s,"activity").visible)',
-    'read_only_load_keeps_refresh':'A.sub_read("hagency.resources.list",{},fn(d){},fn(e){}) assert(H.busy && H.reading && calls.len()==1) let s=slot() assert(find(s,"refresh").visible && find(s,"refresh").enabled && !find(s,"activity").visible)',
-    'refresh_drops_the_read':'let applied=[] A.sub_read("hagency.resources.list",{},fn(d){applied.push(d)},fn(e){}) find(slot(),"refresh").on_click() assert(!H.busy && !H.reading && refreshed==1) replies[0]({is_ok:true data:{}}) assert(applied.len()==0)',
-    'write_shows_spinner_only':'A.sub_read("hagency.intent.new",{},fn(d){},fn(e){}) assert(H.busy && !H.reading) let s=slot() assert(!find(s,"refresh").visible && !find(s,"refresh").enabled && find(s,"activity").visible)',
-    'pending_command_shows_spinner_only':'H.busy=true H.reading=true H.command={commandId:"original"} let s=slot() assert(!find(s,"refresh").visible && find(s,"activity").visible) find(s,"refresh").on_click() assert(H.busy && H.command.commandId=="original")',
+    'idle_shows_refresh':'let s=slot() assert(find(s,"refresh").visible && find(s,"refresh").enabled && !find(s,"activity").visible && !find(s,"read_activity").visible)',
+    'read_only_load_keeps_refresh':'A.sub_read("hagency.resources.list",{},fn(d){},fn(e){}) assert(H.busy && H.reading && calls.len()==1) let s=slot() assert(find(s,"refresh").visible && find(s,"refresh").enabled && !find(s,"activity").visible && find(s,"read_activity").visible)',
+    'refresh_drops_the_read':'let applied=[] A.sub_read("hagency.resources.list",{},fn(d){applied.push(d)},fn(e){}) find(slot(),"refresh").on_click() assert(!H.busy && !H.reading && refreshed==1) assert(!find(slot(),"read_activity").visible) replies[0]({is_ok:true data:{}}) assert(applied.len()==0)',
+    'write_shows_spinner_only':'A.sub_read("hagency.intent.new",{},fn(d){},fn(e){}) assert(H.busy && !H.reading) let s=slot() assert(!find(s,"refresh").visible && !find(s,"refresh").enabled && find(s,"activity").visible && !find(s,"read_activity").visible)',
+    'pending_command_shows_spinner_only':'H.busy=true H.reading=true H.command={commandId:"original"} let s=slot() assert(!find(s,"refresh").visible && find(s,"activity").visible && !find(s,"read_activity").visible) find(s,"refresh").on_click() assert(H.busy && H.command.commandId=="original")',
 }
 
 def main():
     p=argparse.ArgumentParser();p.add_argument('vm',type=Path);p.add_argument('--output',type=Path,required=True);a=p.parse_args();a.output.mkdir(parents=True,exist_ok=True)
     source=(APP/'bundle/main.splash').read_text()
-    start=source.index('                refresh_slot := View{')
-    end=source.index('\n                }\n',start)+len('\n                }')
+    start=source.index('                read_activity_slot := View{')
+    end=source.index('\n                }\n',source.index('                refresh_slot := View{',start))+len('\n                }')
     slot='View{\n'+source[start:end]+'\n}'
-    assert 'refresh := ' in slot and 'activity := ' in slot
+    assert 'refresh := ' in slot and 'activity := ' in slot and 'read_activity := ' in slot
     results=[]
     for language in ['en','zh-CN']:
         prefix=fixture(source+'\nmod.refresh_read_actions=A\n',language)

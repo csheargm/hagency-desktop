@@ -41,6 +41,11 @@ A.review_resource_name() assert(H.resource_name_mode=="review" && H.resource_nam
 A.submit_resource_name() assert(sent.len()==1 && sent[0].args.name=="{CJK80}")''',
 'two_lines_stay_on_form':'''A.edit_resource_name() H.resource_name_draft.name="one\\ntwo"
 A.review_resource_name() assert(sent.len()==0 && H.resource_name_mode=="edit" && H.resource_name_draft.error==refusal)''',
+'control_and_separator_characters_stay_on_form':'''let bad=["a\x07b","a\x7fb","a\u0085b","a\u2028b","a\u2029b","a\x1bb"]
+for name in bad {assert(!A.resource_name_valid(name))}
+for name in ["名前 · Pool","café","a–b"] {assert(A.resource_name_valid(name))}
+A.edit_resource_name() H.resource_name_draft.name="one\u2028two"
+A.review_resource_name() assert(sent.len()==0 && H.resource_name_mode=="edit" && H.resource_name_draft.error==refusal)''',
 'typing_clears_the_error':f'''A.edit_resource_name() H.resource_name_draft.name="{LONG}" A.review_resource_name()
 A.resource_name_typed(H.resource_name_draft,"Short") assert(H.resource_name_draft.error=="" && H.resource_name_draft.name=="Short")
 A.review_resource_name() assert(H.resource_name_mode=="review")''',
