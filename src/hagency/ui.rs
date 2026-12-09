@@ -256,6 +256,11 @@ pub(crate) fn runtime_service_description(runtime: Option<&Result<Value,String>>
     if service_requires_restart(&value["service"]) {
         if matches!(service_error,"agent_execution_device_required"|"device_identity_changed") {
             text.push_str(&format!("\n{}",runtime_diagnostic(service_error)));
+        } else if let Some(code) = value["service"]["startupFailure"].as_str().filter(|code|
+            code.len()<=80 && !code.is_empty() && code.bytes().all(|b|b.is_ascii_lowercase() || b.is_ascii_digit() || b==b'_')) {
+            let reason = if provider_error_message(code).is_some() {visible_error(code)}
+            else {crate::i18n::format("Automatic startup stopped ({code}).",&[("code",code.to_owned())])};
+            text.push_str(&format!("\n{reason}"));
         }
         return text;
     }
@@ -5931,6 +5936,17 @@ mod tests {
         state["service"]["phase"] = "restart_required".into();
         state["service"]["lastError"] = "agent_local_io_unavailable".into();
         assert_eq!(runtime_service_description(Some(&Ok(state)), "a"), restart);
+    }
+    #[test]
+    fn exhausted_startup_recovery_shows_failure_without_promising_retry() {
+        let mut state=json!({"service":{"enabled":true,"watcherRunning":false,"phase":"restart_required",
+            "lastError":"agent_service_not_running","startupFailure":"storage_unavailable"},"runtime":null});
+        let status=runtime_service_description(Some(&Ok(state.clone())),"agent");
+        assert!(status.contains(crate::i18n::tr("Agent service requires a restart. Stop it and start it again.")));
+        assert!(status.contains("storage_unavailable"));
+        assert!(!status.contains(crate::i18n::tr(SERVER_STORAGE_UNAVAILABLE)));
+        state["service"]["startupFailure"]="agent_runtime_ledger_unavailable".into();
+        assert!(runtime_service_description(Some(&Ok(state)),"agent").contains(visible_error("agent_runtime_ledger_unavailable").as_str()));
     }
     #[test]
     fn retired_agent_status_and_error_have_a_permanent_stop_message() {

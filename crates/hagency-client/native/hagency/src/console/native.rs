@@ -2002,6 +2002,7 @@ impl NativeOwner {
             self.identity().await?;
         }
         let is_logout = matches!(command, Command::Logout);
+        let explicit_start = runtime_recovery::explicit_runtime_start(&command);
         let service_status = match &command {
             Command::Local {agent_id,action:LocalAction::AgentServiceStatus,..} => Some(agent_id.clone()),
             _ => None,
@@ -2052,6 +2053,9 @@ impl NativeOwner {
         }
         if admitted.is_some_and(|admitted| !admitted()) {
             return Err(failure(401, "management_scope_changed"));
+        }
+        if let Some((agent,binding)) = explicit_start && result.is_ok() {
+            self.0.runtime_recovery.lock().await.explicit_start(agent,binding);
         }
         if let (Some(agent), Ok(value)) = (service_status, &mut result) {
             self.show_queued_startup_recovery(&agent,value).await;
