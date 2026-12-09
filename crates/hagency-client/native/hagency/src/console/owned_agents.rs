@@ -1067,6 +1067,7 @@ async fn call(req: &mut Request, depot: &Depot) -> Result<Value, OwnerError> {
                     shared_workspace_pin: None,
                     owner_direct: false,
                     recovery_device_id: input.recovery_device_id,
+                    recovery_device_generation: input.recovery_device_generation,
                     recovery_consent_id: input.recovery_consent_id,
                     profile: hagency_agent_local::codex::Profile {
                         executable: super::owner_provider::external::execution_binary(
@@ -1208,6 +1209,7 @@ async fn call(req: &mut Request, depot: &Depot) -> Result<Value, OwnerError> {
                     shared_workspace_pin: None,
                     owner_direct: false,
                     recovery_device_id: input.recovery_device_id,
+                    recovery_device_generation: input.recovery_device_generation,
                     recovery_consent_id: input.recovery_consent_id,
                     profile: hagency_agent_local::codex::Profile {
                         executable: super::owner_provider::external::execution_binary(

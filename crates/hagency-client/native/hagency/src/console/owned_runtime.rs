@@ -9,6 +9,7 @@ mod roles;
 mod room_tools;
 pub(in crate::console) mod run_controls;
 mod service;
+pub(super) use service::ServiceRestart;
 mod wakeups;
 #[cfg(unix)]
 mod working_directory;
@@ -52,6 +53,7 @@ pub(super) struct StartConfig {
     // Overwritten from authenticated server binding metadata, never a UI option.
     pub owner_direct: bool,
     pub recovery_device_id: Option<String>,
+    pub recovery_device_generation: Option<u64>,
     pub recovery_consent_id: Option<String>,
 }
 /// Explicit startup consent only. Never contains credentials, approvals, paths,
@@ -240,6 +242,9 @@ fn verify_recovery_intent(
     device: &AuthorizedDevice,
     config: &StartConfig,
 ) -> Result<(), RuntimeError> {
+    if config.recovery_device_generation.is_some_and(|generation|generation != device.generation()) {
+        return Err(RuntimeError::ExecutionDevice);
+    }
     match (&config.recovery_device_id, &config.recovery_consent_id) {
         (None, None) => Ok(()),
         (Some(expected_device), Some(consent)) if expected_device == device.device_id() => {
@@ -4130,6 +4135,7 @@ mod tests {
             shared_workspace_pin: None,
             owner_direct: false,
             recovery_device_id: None,
+            recovery_device_generation: None,
             recovery_consent_id: None,
         }
     }

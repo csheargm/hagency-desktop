@@ -32,7 +32,6 @@ use std::{
 const MAX_EVENTS: usize = 64;
 const ADMISSION_BARRIER: Duration = Duration::from_secs(15);
 const MONITOR_PERIOD: Duration = Duration::from_secs(15);
-const SERVICE_RECOVERY_PERIOD: Duration = Duration::from_secs(5);
 const READ_PERIOD: Duration = Duration::from_secs(60);
 const MAX_PAGES: usize = 8;
 const PROVIDER_PERIOD: Duration = Duration::from_secs(300);
@@ -710,7 +709,7 @@ impl Inner {
         let monitor = tokio::spawn(async move {
             tokio::select! {
                 _ = monitor(monitor_host, monitor_custody, monitor_owner.clone(), monitor_retired, epoch) => {},
-                _ = watch_agent_services(&monitor_owner, &recovery_gate) => {},
+                _ = monitor_owner.watch_runtime_recovery(recovery_gate) => {},
             }
         });
         *hosted = Some(Hosted {
@@ -1003,26 +1002,6 @@ async fn monitor(
                     });
                 if retired.load(Ordering::Acquire) || inner.generation.load(Ordering::Acquire) != epoch { return; }
                 lock(&inner.reads).refresh(reads);
-            }
-        }
-    }
-}
-
-async fn watch_agent_services(owner: &NativeOwner, admitted: &Arc<dyn Fn() -> bool + Send + Sync>) {
-    let mut delay = SERVICE_RECOVERY_PERIOD;
-    loop {
-        tokio::time::sleep(delay).await;
-        if !admitted() {
-            // The authorization monitor owns retirement. A temporary SDK
-            // outage may make the gate false without ending the owner.
-            continue;
-        }
-        match owner.reconcile_agent_service(admitted).await {
-            Ok(()) => delay = SERVICE_RECOVERY_PERIOD,
-            Err(error) => {
-                delay = (delay * 2).min(Duration::from_secs(60));
-                tracing::warn!(stage = "agent_service_recovery", code = %error.code, retry_in_s = delay.as_secs(),
-                    "Agent service reconciliation unavailable");
             }
         }
     }

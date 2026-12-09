@@ -891,8 +891,7 @@ impl Service {
                 // Saved explicit consent is not authority: restoration invokes
                 // every fresh device/binding/provider/history startup gate.
                 // A failure leaves intent for review, never a blind takeover.
-                let restore_personal = selected.is_none();
-                if restore_personal && !management_only {
+                if !management_only {
                     log_runtime_recovery(owner.restore_runtime_intents().await);
                 }
                 if let Err(error) = self.check() {
@@ -904,6 +903,16 @@ impl Service {
                     if let Err(error)=owner.seed_empty_personal_activation_fixture().await {
                         self.close_native_owner(&owner).await?;return Err(error.code);
                     }
+                }
+                if !management_only {
+                    let weak = Arc::downgrade(&self.0);
+                    let supervised = owner.clone();
+                    crate::account_session::spawn(async move {
+                        supervised.watch_runtime_recovery(Arc::new(move ||weak.upgrade().is_some_and(|inner| {
+                            let service = Service(inner);
+                            service.check().is_ok() && service.local_management_only().ok()==Some(false)
+                        }))).await;
+                    });
                 }
                 *native = Some(owner);
             }

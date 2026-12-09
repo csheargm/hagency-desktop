@@ -27,12 +27,12 @@ struct RetryState {
     error: &'static str,
 }
 #[derive(Clone, Copy, Default)]
-struct ServiceRestart {
+pub(in crate::console) struct ServiceRestart {
     failures: u8,
     next: Option<Instant>,
 }
 impl ServiceRestart {
-    fn due(&mut self, now: Instant) -> bool {
+    pub(in crate::console) fn due(&mut self, now: Instant) -> bool {
         if self.next.is_some_and(|next| now.saturating_duration_since(next) > Duration::from_secs(60)) {
             *self = Self::default();
         }
@@ -409,7 +409,7 @@ impl OwnedRuntime {
     pub(in crate::console) async fn claim_service_recovery(
         &self,
         console: &Console,
-    ) -> Result<Option<RuntimeIntent>, RuntimeError> {
+    ) -> Result<Option<(RuntimeIntent,u64)>, RuntimeError> {
         let _activity = self.tasks.enter().map_err(|_| RuntimeError::Stopped)?;
         if !self.services.lock().await.values().any(ServiceEntry::awaiting_recovery) {
             return Ok(None);
@@ -428,7 +428,7 @@ impl OwnedRuntime {
         for intent in intents_for_device(read_intents(&path, &profile_id)?, device.device_id()) {
             let Some(entry) = services.get_mut(&identity(&device, &intent.agent_id)) else { continue };
             if entry.claim_restart(&pin, &intent, Instant::now()) {
-                return Ok(Some(intent));
+                return Ok(Some((intent,pin.generation)));
             }
         }
         Ok(None)
@@ -566,6 +566,7 @@ impl OwnedRuntime {
             config.recovery_consent_id.as_deref(),
         )?;
         config.recovery_device_id = None;
+        config.recovery_device_generation = None;
         config.recovery_consent_id = None;
         let (cancel, mut receiver) = watch::channel(false);
         let (health, health_receiver) = watch::channel(ServiceHealth {
@@ -1121,6 +1122,7 @@ mod tests {
             shared_workspace_pin: None,
             owner_direct: false,
             recovery_device_id: None,
+            recovery_device_generation: None,
             recovery_consent_id: None,
         };
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
