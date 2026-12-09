@@ -596,7 +596,15 @@ impl NativeOwner {
             if original.is_none() { retain_scope(None, &pending)?; }
             // The server resolves this owner's original key and input before
             // testing availability. Never retry with a freshly generated key.
-            submit_configuration(self, &requester, &agent_id, expected_generation, &idempotency_key, op, &input, Some(admitted.as_ref())).await?
+            match submit_configuration(self, &requester, &agent_id, expected_generation, &idempotency_key, op, &input, Some(admitted.as_ref())).await {
+                Err(error) if error.status == 409 && error.code == "local_revision_conflict" => {
+                    // A conflict after losing the ID can be the result of the
+                    // original save advancing the revision before its key aged out.
+                    return self.read_remote_policy_after_uncertain_save(&requester,&agent_id,expected_generation,
+                        None,input,admitted.as_ref()).await;
+                }
+                result => result?,
+            }
         };
         if !admitted() { return Err(failure(401, "management_scope_changed")); }
         if current.agent_id != agent_id || current.agent_generation != expected_generation || current.operation != op || current.input != input
@@ -615,30 +623,54 @@ impl NativeOwner {
                 validate_result(op, &result, &agent_id)?;
                 Ok(result)
             }
-            _ if policy_request_not_applied(&current) => Err(failure(409, "agent_policy_not_applied")),
+            _ if policy_request_not_applied(&current) && current.error_code.as_deref()!=Some("local_revision_conflict") => {
+                Err(failure(409, "agent_policy_not_applied"))
+            }
             "pending" | "claimed" => Err(failure(503, "daemon_command_pending")),
             "unknown" | "failed" | "expired" => {
                 // A fresh read on the original executor can bound an unknown
                 // save by its CAS revision, even after the original reply was lost.
-                let command = Command::AgentConfiguration {agent_id:agent_id.clone(),expected_generation,
-                    idempotency_key:crate::daemon::new_request_id(),command:Box::new(Command::Local {
-                        agent_id, action:LocalAction::AgentPolicy, input:None, binding_id:None, requester:None,
-                    })};
-                let actual = remote_with_receipt(self,command,Some(&requester),Some(admitted.as_ref()), |_|Ok(()), |_, read| {
-                    if read.execution_device_id != current.execution_device_id || read.device_generation != current.device_generation {
-                        return Err(failure(409,"agent_policy_recovery_device_changed"));
-                    }
-                    Ok(())
-                }).await?;
-                if !admitted() { return Err(failure(401, "management_scope_changed")); }
-                let draft: PolicyInput = serde_json::from_value(input).map_err(|_|invalid())?;
-                if actual["policy"]["revision"].as_i64().is_some_and(|revision|revision > draft.expected_revision) {
-                    recover_policy_readback(actual,draft)
-                } else {
-                    Err(failure(409,"agent_policy_recovery_needs_current_settings"))
-                }
+                self.read_remote_policy_after_uncertain_save(&requester,&agent_id,expected_generation,
+                    Some((&current.execution_device_id,current.device_generation)),input,admitted.as_ref()).await
             }
             _ => Err(failure(409, "configuration_outcome_unknown")),
+        }
+    }
+
+    async fn read_remote_policy_after_uncertain_save(
+        &self, requester: &DeviceIdentity, agent_id: &str, expected_generation: i64,
+        target: Option<(&str, i64)>, input: Value, admitted: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<Value, NativeError> {
+        let (target,generation) = match target {
+            Some((target,generation)) => (target.to_owned(),generation),
+            None => {
+                let status = api_guarded(self,requester,"GET",&format!("agents/{agent_id}/configuration"),None,Some(admitted)).await?;
+                validate_status(&status,agent_id)?;
+                let current = &status["configuration"];
+                let target = current["executionDeviceId"].as_str().filter(|target|!target.is_empty());
+                let generation = current["deviceGeneration"].as_i64().filter(|generation|*generation>0);
+                match (target,generation) {
+                    (Some(target),Some(generation)) if current["agentGeneration"] == expected_generation => (target.to_owned(),generation),
+                    _ => return Err(failure(409,"agent_policy_recovery_device_changed")),
+                }
+            }
+        };
+        let command = Command::AgentConfiguration {agent_id:agent_id.into(),expected_generation,
+            idempotency_key:crate::daemon::new_request_id(),command:Box::new(Command::Local {
+                agent_id:agent_id.into(), action:LocalAction::AgentPolicy, input:None, binding_id:None, requester:None,
+            })};
+        let actual = remote_with_receipt(self,command,Some(requester),Some(admitted), |_|Ok(()), |_, read| {
+            if read.execution_device_id != target || read.device_generation != generation {
+                return Err(failure(409,"agent_policy_recovery_device_changed"));
+            }
+            Ok(())
+        }).await?;
+        if !admitted() { return Err(failure(401, "management_scope_changed")); }
+        let draft: PolicyInput = serde_json::from_value(input).map_err(|_|invalid())?;
+        if actual["policy"]["revision"].as_i64().is_some_and(|revision|revision > draft.expected_revision) {
+            recover_policy_readback(actual,draft)
+        } else {
+            Err(failure(409,"agent_policy_recovery_needs_current_settings"))
         }
     }
 }
