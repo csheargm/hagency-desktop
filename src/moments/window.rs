@@ -14,7 +14,7 @@ script_mod! {
 
     mod.widgets.MomentsWindow = Window {
         window.inner_size: vec2(480, 760)
-        window.title: "Moments"
+        window.title: #(crate::i18n::tr("Moments"))
         pass.clear_color: #FFFFFF00
         caption_bar +: {
             draw_bg.color: mod.widgets.RINX_PAGE
@@ -94,6 +94,11 @@ impl Widget for MomentsWindowHost {
                 (dc.screen_size, dc.safe_area_insets, dc.updated_on_event_id)
             });
         window.handle_event(cx, event, scope);
+        // A language change reruns the UI as a live edit. The OS title and the
+        // caption, which Makepad fills from that title, follow it.
+        if matches!(event, Event::LiveEdit) {
+            sync_title(cx, &window, crate::i18n::language());
+        }
         if let Some((screen_size, safe_area_insets, updated_on_event_id)) = saved_display {
             cx.display_context.screen_size = screen_size;
             cx.display_context.safe_area_insets = safe_area_insets;
@@ -128,6 +133,7 @@ impl MomentsWindowHost {
                 let template = vm.eval(script! { mod.widgets.MomentsWindow });
                 WidgetRef::script_from_value(vm, template)
             });
+            sync_title(cx, &window, crate::i18n::language());
             self.window = Some(window);
             self.closing = false;
             cx.widget_tree_mark_dirty(self.uid);
@@ -150,6 +156,16 @@ impl MomentsWindowHost {
     }
 }
 
+/// The Moments window's native title, in `language`.
+fn title(language: crate::i18n::Language) -> &'static str {
+    crate::i18n::text_for(language, "Moments")
+}
+
+/// Puts the window's OS title, and the caption Makepad draws from it, in `language`.
+fn sync_title(cx: &mut Cx, window: &WidgetRef, language: crate::i18n::Language) {
+    window.as_window().set_title(cx, title(language));
+}
+
 impl MomentsWindowHostRef {
     pub fn action(&self, cx: &mut Cx, action: &MomentsAction) {
         if let Some(mut inner) = self.borrow_mut() {
@@ -160,5 +176,20 @@ impl MomentsWindowHostRef {
         if let Some(mut inner) = self.borrow_mut() {
             inner.close(cx);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::i18n::Language;
+
+    #[test]
+    fn moments_window_title_follows_the_ui_language() {
+        assert_eq!(title(Language::English), "Moments");
+        assert_eq!(title(Language::Chinese), "朋友圈");
+        // The declaration translates too, so a window opened later starts right.
+        let source = include_str!("window.rs");
+        assert!(source.contains("window.title: #(crate::i18n::tr(\"Moments\"))"));
     }
 }
