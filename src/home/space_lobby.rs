@@ -8,7 +8,6 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::fmt::Write as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use imbl::Vector;
 use makepad_widgets::*;
@@ -1426,27 +1425,26 @@ impl Widget for SpaceLobbyScreen {
 
                             // Add join status for rooms we haven't joined
                             if let Some(state) = &info.state {
-                                info_text.push_str(match state {
-                                    RoomState::Joined => "✅ Joined",
+                                if matches!(state, RoomState::Joined) {
+                                    info_text.push_str("✅ ");
+                                }
+                                info_text.push_str(crate::i18n::tr(match state {
+                                    RoomState::Joined => "Joined",
                                     RoomState::Left => "Left",
                                     RoomState::Invited => "Invited",
                                     RoomState::Knocked => "Knocked",
                                     RoomState::Banned => "Banned",
-                                });
+                                }));
                                 info_text.push_str("  |  ");
                             }
 
                             // Add member count
-                            let _ = write!(
-                                info_text,
-                                "{} {}",
-                                info.num_joined_members,
-                                if info.num_joined_members == 1 { "member" } else { "members" },
-                            );
+                            info_text.push_str(&lobby_member_count(info.num_joined_members));
 
                             // Add children count for spaces
                             if let Some(c) = info.children_count.filter(|c| *c > 0) {
-                                let _ = write!(info_text, "  |  ~{} {}", c, if c == 1 { "room" } else { "rooms" });
+                                info_text.push_str("  |  ");
+                                info_text.push_str(&lobby_room_count(c));
                             }
 
                             // Add topic if available (the label truncates it at 2 lines)
@@ -1983,5 +1981,43 @@ impl SpaceLobbyScreenRef {
     pub fn save_current_state(&self) {
         let Some(mut inner) = self.borrow_mut() else { return };
         inner.save_current_state();
+    }
+}
+
+/// "3 members" in a lobby row, in the UI language.
+fn lobby_member_count(count: u64) -> String {
+    if count == 1 {
+        crate::i18n::tr("1 member").to_owned()
+    } else {
+        crate::i18n::format("{0} members", &[("0", count.to_string())])
+    }
+}
+
+/// "~4 rooms" under a subspace in a lobby row, in the UI language.
+fn lobby_room_count(count: u64) -> String {
+    if count == 1 {
+        crate::i18n::tr("~1 room").to_owned()
+    } else {
+        crate::i18n::format("~{0} rooms", &[("0", count.to_string())])
+    }
+}
+
+#[cfg(test)]
+mod lobby_text_tests {
+    use super::*;
+
+    #[test]
+    fn lobby_counts_use_the_catalog() {
+        assert_eq!(lobby_member_count(1), "1 member");
+        assert_eq!(lobby_member_count(2), "2 members");
+        assert_eq!(lobby_room_count(1), "~1 room");
+        assert_eq!(lobby_room_count(4), "~4 rooms");
+        use crate::i18n::{format_in, text_for, Language::Chinese};
+        assert_eq!(text_for(Chinese, "1 member"), "1 位成员");
+        assert_eq!(format_in(Chinese, "{0} members", &[("0", "2".into())]), "2 位成员");
+        assert_eq!(format_in(Chinese, "~{0} rooms", &[("0", "4".into())]), "约 4 个聊天室");
+        for (state, chinese) in [("Joined", "已加入"), ("Left", "已离开"), ("Invited", "已邀请"), ("Knocked", "已申请加入")] {
+            assert_eq!(text_for(Chinese, state), chinese);
+        }
     }
 }

@@ -38,6 +38,8 @@ struct RoomAllowances {
     cursor: String,
     next: Option<String>,
     checked: Option<std::time::Instant>,
+    /// Each Agent's Matrix ID with its notice, shown with the Agent's room name once known.
+    rows: Vec<(String,&'static str)>,
     text: String,
 }
 impl RoomAllowances {
@@ -54,7 +56,7 @@ impl RoomAllowances {
         let page=&value["roomAllowancePage"];
         self.next=page["next"].as_str().filter(|s| !s.is_empty() && s.len()<=255).map(str::to_owned);
         let rows=page["items"].as_array().into_iter().flatten();
-        self.text=rows.filter_map(|r|{
+        self.rows=rows.filter_map(|r|{
             let agent=r["agentMxid"].as_str().filter(|id| id.starts_with('@') && id.len()<=255 && !id.chars().any(char::is_control))?;
             let msg=match r["state"].as_str()? {
                 "exhausted"=>"{agent}: allowance used up.",
@@ -63,12 +65,21 @@ impl RoomAllowances {
                 "unavailable"=>"{agent}: allowance currently unavailable.",
                 _=>return None,
             };
-            Some(crate::i18n::format(msg,&[("agent",agent.to_owned())]))
-        }).take(8).collect::<Vec<_>>().join("\n");
+            Some((agent.to_owned(),msg))
+        }).take(8).collect();
+        self.name(|_| None);
         if self.next.is_none() && self.text.is_empty() { self.cursor.clear(); }
+    }
+    /// Words the lines with each Agent's name where `name` knows it, its Matrix ID otherwise.
+    fn name(&mut self, mut name: impl FnMut(&str)->Option<String>) {
+        self.text=self.rows.iter().map(|(agent,msg)| {
+            let shown=name(agent).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| agent.clone());
+            crate::i18n::format(msg,&[("agent",shown)])
+        }).collect::<Vec<_>>().join("\n");
     }
     fn turn_page(&mut self) {
         self.cursor=self.next.take().unwrap_or_default();
+        self.rows.clear();
         self.text.clear();
         self.checked=None;
     }
@@ -715,6 +726,10 @@ impl SharedPermissionNotice {
                 line.name=Some(name);
             }
         }
+        self.room_allowances.name(|agent| {
+            let agent=matrix_sdk::ruma::OwnedUserId::try_from(agent).ok()?;
+            get_user_display_name_for_room(cx,agent,Some(&room),true).into_option()
+        });
     }
     fn render(&mut self,cx:&mut Cx) {
         self.name_agents(cx);
@@ -1056,6 +1071,11 @@ mod tests {
         state.receive(&serde_json::json!({"roomAllowanceSupported":true,"roomAllowancePage":{
             "items":[{"agentMxid":"@agent:example","state":"exhausted"}],"next":"next_page"}}));
         assert!(state.text.contains("@agent:example"));
+        // Once the room knows the Agent's name, the line shows it instead of its Matrix ID.
+        state.name(|agent| (agent=="@agent:example").then(|| "QA Codex".to_owned()));
+        assert_eq!(state.text,"QA Codex: allowance used up.");
+        state.name(|_| Some(" ".into()));
+        assert_eq!(state.text,"@agent:example: allowance used up.");
         assert!(state.request().is_none());
         state.turn_page();
         assert_eq!(state.request().as_deref(),Some("next_page"));
