@@ -2357,9 +2357,9 @@ A.reqs_note=fn(result,rows){
     let name=result.name
     if result.stopped {return {title:A.t("Stopped “"+name+"”","已停止「"+name+"」") text:A.t("It takes no new work from this pool. What it was given but hasn’t used goes back to the pool once it finishes up.","它不再从这个资源池接新任务；分给它但没用掉的额度，会在它收尾后回到资源池。")}}
     if result.approve {
-        if state.reservation=="refused" {return {title:A.t("Allocation refused","分配额度被拒绝") text:A.t("The reservation was refused. Open the request to review the reason.","预留额度被拒绝。打开申请可查看原因。") confirmed:false}}
-        if state.reservation=="reserved" {return {title:A.t("Capacity reserved for “"+name+"”","已为「"+name+"」预留额度") text:A.t("The pool reserved "+A.tokens(result.tokens)+" for this Agent.","资源池已为此 Agent 预留 "+A.tokens(result.tokens)+"。") confirmed:true}}
-        return {title:A.t("Approval recorded","已记录批准决定") text:A.t("Check the request for the reservation result.","请查看申请中的额度预留结果。") confirmed:false}
+        if state.reservation=="refused" {return {title:A.t("Allocation refused","分配额度被拒绝") text:A.t("The reservation was refused. Open the request to review the reason.","资源池没有分出额度。打开申请可查看原因。") confirmed:false}}
+        if state.reservation=="reserved" {return {title:A.t("Capacity reserved for “"+name+"”","已为「"+name+"」分配额度") text:A.t("The pool reserved "+A.tokens(result.tokens)+" for this Agent.","此 Agent 已从资源池拿到 "+A.tokens(result.tokens)+"。") confirmed:true}}
+        return {title:A.t("Approval recorded","已记录批准决定") text:A.t("Check the request for the reservation result.","请查看申请中的额度分配结果。") confirmed:false}
     }
     return {title:A.t("Declined “"+name+"”","已拒绝「"+name+"」") text:A.t("The request is closed. Nothing was held from the pool.","申请已关闭，资源池没有分出额度。")}
 }
