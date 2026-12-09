@@ -58,19 +58,46 @@ enum NextPass {
     After(Duration),
     End,
 }
-fn next_pass(result: &Result<(), RuntimeError>, failures: &mut u8) -> NextPass {
-    match result {
-        Ok(()) => {
-            *failures = 0;
-            NextPass::After(Duration::from_secs(2))
+#[derive(Default)]
+struct DiscoveryBackoff {
+    failures: u8,
+    healthy: u8,
+    jitter: u64,
+}
+impl DiscoveryBackoff {
+    fn for_service(agent: &str, device: &str) -> Self {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hash = DefaultHasher::new();
+        (agent, device).hash(&mut hash);
+        Self { jitter: hash.finish(), ..Self::default() }
+    }
+    fn next_pass(&mut self, result: &Result<(), RuntimeError>) -> NextPass {
+        match result {
+            Ok(()) if self.failures != 0 => {
+                self.healthy += 1;
+                if self.healthy == 3 {
+                    self.failures = 0;
+                    self.healthy = 0;
+                }
+            }
+            Ok(()) => {}
+            Err(RuntimeError::Stopped | RuntimeError::ExecutionDevice) => return NextPass::End,
+            Err(_) => {
+                self.healthy = 0;
+                self.failures = self.failures.saturating_add(1).min(6);
+            }
         }
-        Err(RuntimeError::Stopped | RuntimeError::ExecutionDevice) => NextPass::End,
-        Err(_) => {
-            *failures = failures.saturating_add(1);
-            NextPass::After(Duration::from_secs(
-                2u64.saturating_pow(u32::from((*failures).min(6))).min(60),
-            ))
-        }
+        let base = 1_000u64 << self.failures;
+        let delay = match self.failures {
+            0 => 2_000,
+            // Keep services spread out even after a long outage.
+            6 => 55_000 + self.jitter % 5_001,
+            _ => base + self.jitter % (base / 8 + 1),
+        };
+        NextPass::After(Duration::from_millis(delay))
+    }
+    fn recovered(&self) -> bool {
+        self.failures == 0
     }
 }
 
@@ -454,7 +481,7 @@ impl OwnedRuntime {
             let mut attempted = BTreeSet::new();
             let mut retries: BTreeMap<String, RetryState> = BTreeMap::new();
             let mut takeover_consumed = false;
-            let mut discovery_failures = 0u8;
+            let mut backoff = DiscoveryBackoff::for_service(&intent.agent_id, &intent.device_id);
             let mut quiet_passes = 0u8;
             let mut known_rooms: BTreeSet<String> = BTreeSet::new();
             let mut last_failure: Option<&'static str> = None;
@@ -581,9 +608,9 @@ impl OwnedRuntime {
                         problems: Vec::new(),
                     });
                 }
-                let delay = match next_pass(&result, &mut discovery_failures) {
+                let delay = match backoff.next_pass(&result) {
                     NextPass::End => break code.unwrap_or(stop_reason),
-                    NextPass::After(_) if result.is_ok() => serving_delay(busy, &mut quiet_passes),
+                    NextPass::After(delay) if result.is_ok() => delay.max(serving_delay(busy, &mut quiet_passes)),
                     NextPass::After(delay) => {
                         quiet_passes = 0;
                         delay
@@ -599,7 +626,7 @@ impl OwnedRuntime {
                         retry_in_s = delay.as_secs(),
                         "Agent service pass failed; it will be retried"
                     ),
-                    (None, Some(previous)) => tracing::info!(
+                    (None, Some(previous)) if backoff.recovered() => tracing::info!(
                         stage = "agent_service",
                         agent = %intent.agent_id,
                         previous,
@@ -607,7 +634,9 @@ impl OwnedRuntime {
                     ),
                     _ => {}
                 }
-                last_failure = code;
+                if code.is_some() || backoff.recovered() {
+                    last_failure = code;
+                }
                 tokio::select! { biased; _ = canceled(&mut receiver) => break "cancelled", _ = tokio::time::sleep(delay) => {} }
             };
             // The owner's own stop or a closing runtime is routine; any other
@@ -1048,20 +1077,22 @@ mod tests {
     /// soon as a pass succeeds; it used to end at the first such pass.
     #[test]
     fn agent_service_keeps_trying_through_lost_authorization_and_serves_again() {
-        let mut failures = 0;
+        let mut backoff = DiscoveryBackoff::default();
         let delays: Vec<_> = (0..8)
-            .map(|_| next_pass(&Err(RuntimeError::Authorization), &mut failures))
+            .map(|_| backoff.next_pass(&Err(RuntimeError::Authorization)))
             .collect();
         let seconds = |s| NextPass::After(Duration::from_secs(s));
         assert_eq!(
             delays,
-            [2, 4, 8, 16, 32, 60, 60, 60].map(seconds),
+            [2, 4, 8, 16, 32, 55, 55, 55].map(seconds),
             "an authorization error is tried again, never the end"
         );
-        assert_eq!(next_pass(&Ok(()), &mut failures), seconds(2));
-        assert_eq!(failures, 0, "a pass that succeeds starts the back-off again");
+        assert_eq!(backoff.next_pass(&Ok(())), seconds(55));
+        assert_eq!(backoff.next_pass(&Ok(())), seconds(55));
+        assert_eq!(backoff.next_pass(&Ok(())), seconds(2));
+        assert!(backoff.recovered());
         assert_eq!(
-            next_pass(&Err(RuntimeError::Authorization), &mut failures),
+            backoff.next_pass(&Err(RuntimeError::Authorization)),
             seconds(2)
         );
         for transient in [
@@ -1072,17 +1103,42 @@ mod tests {
             RuntimeError::Request,
             RuntimeError::Execution("runtime_start_failed"),
         ] {
-            let mut failures = 0;
-            assert_eq!(next_pass(&Err(transient), &mut failures), seconds(2));
+            let mut backoff = DiscoveryBackoff::default();
+            assert_eq!(backoff.next_pass(&Err(transient)), seconds(2));
         }
+    }
+    #[test]
+    fn alternating_storage_outages_keep_the_discovery_backoff() {
+        let mut backoff = DiscoveryBackoff { jitter: 123, ..DiscoveryBackoff::default() };
+        for expected in [2_123, 4_123, 8_123, 16_123, 32_123, 55_123, 55_123] {
+            let delay = NextPass::After(Duration::from_millis(expected));
+            assert_eq!(backoff.next_pass(&Err(RuntimeError::StorageUnavailable)), delay);
+            assert_eq!(backoff.next_pass(&Ok(())), delay);
+            assert!(!backoff.recovered());
+        }
+    }
+    #[test]
+    fn discovery_backoff_jitter_spreads_services_within_the_retry_cap() {
+        let mut first = DiscoveryBackoff::for_service("a", "device");
+        let mut second = DiscoveryBackoff::for_service("b", "device");
+        let failure = Err(RuntimeError::StorageUnavailable);
+        for _ in 0..6 {
+            first.next_pass(&failure);
+            second.next_pass(&failure);
+        }
+        let NextPass::After(a) = first.next_pass(&failure) else { panic!("must retry") };
+        let NextPass::After(b) = second.next_pass(&failure) else { panic!("must retry") };
+        let range = Duration::from_secs(55)..=Duration::from_secs(60);
+        assert!(range.contains(&a) && range.contains(&b));
+        assert_ne!(a, b);
     }
     /// A stop (consent gone, runtime closing, another sign-in) and an Agent
     /// moved to another device end the service at once.
     #[test]
     fn agent_service_ends_only_on_a_stop_or_another_device() {
         for end in [RuntimeError::Stopped, RuntimeError::ExecutionDevice] {
-            let mut failures = 3;
-            assert_eq!(next_pass(&Err(end), &mut failures), NextPass::End);
+            let mut backoff = DiscoveryBackoff { failures: 3, ..DiscoveryBackoff::default() };
+            assert_eq!(backoff.next_pass(&Err(end)), NextPass::End);
         }
     }
     /// A service with nothing to do looks less often, up to every 10 seconds;
@@ -1136,10 +1192,10 @@ mod tests {
         for status in [401, 403, 404, 409] {
             assert!(matches!(coded(status, "server_request_failed"), RuntimeError::Transport));
         }
-        let mut failures = 0;
-        assert_eq!(next_pass(&Err(answer(404)), &mut failures), NextPass::End);
+        let mut backoff = DiscoveryBackoff::default();
+        assert_eq!(backoff.next_pass(&Err(answer(404))), NextPass::End);
         assert_eq!(
-            next_pass(&Err(answer(401)), &mut failures),
+            backoff.next_pass(&Err(answer(401))),
             NextPass::After(Duration::from_secs(2))
         );
     }
@@ -1152,10 +1208,12 @@ mod tests {
         let outage = Err(error(STORAGE_UNAVAILABLE));
         assert_eq!(failure_code(&outage), Some(STORAGE_UNAVAILABLE));
         assert_eq!(failure_code(&Err(error("server_unavailable"))), Some("device_transport_unavailable"));
-        let mut failures = 0;
-        assert_eq!(next_pass(&outage, &mut failures), NextPass::After(Duration::from_secs(2)));
-        assert_eq!(next_pass(&Ok(()), &mut failures), NextPass::After(Duration::from_secs(2)));
-        assert_eq!(failures, 0);
+        let mut backoff = DiscoveryBackoff::default();
+        assert_eq!(backoff.next_pass(&outage), NextPass::After(Duration::from_secs(2)));
+        for _ in 0..3 {
+            assert_eq!(backoff.next_pass(&Ok(())), NextPass::After(Duration::from_secs(2)));
+        }
+        assert!(backoff.recovered());
     }
     #[test]
     fn discovery_excludes_paused_and_foreign_rooms_and_discovers_new_rooms() {

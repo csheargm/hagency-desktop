@@ -635,6 +635,9 @@ pub(super) fn verify_execution_device(
     {
         return Err(RuntimeError::ExecutionDevice);
     }
+    if record.state == "retired" {
+        return Err(RuntimeError::Execution("agent_retired"));
+    }
     Ok(())
 }
 impl OwnedRuntime {
@@ -7221,6 +7224,12 @@ mod http_tests;
 #[cfg(test)]
 mod device_assignment_tests {
     use super::*;
+    #[test]
+    fn legacy_room_start_refuses_a_retired_agent_even_on_its_assigned_device() {
+        let agent = serde_json::json!({"agent":{"id":"a","ownerUserId":"owner","puppetMxid":"@a:test","displayName":"A","state":"retired","executionDeviceId":"d","generation":1}});
+        assert!(matches!(verify_execution_device(&agent, "a", "d"), Err(RuntimeError::Execution("agent_retired"))));
+    }
+
     #[test]
     fn assignment_is_required_and_cannot_be_bypassed_by_takeover() {
         let correct = serde_json::json!({"agent":{"id":"a","ownerUserId":"owner","puppetMxid":"@a:test","displayName":"A","state":"active","executionDeviceId":"d","generation":1}});
