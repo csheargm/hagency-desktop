@@ -134,6 +134,8 @@ fn room_name(room: &matrix_sdk::Room) -> String {
 }
 
 struct Agent {
+    /// The Agent record's own lifecycle state (`active`, `retiring`, `retired`).
+    state: String,
     here: bool,
     device_name: String,
     bindings: Vec<Value>,
@@ -147,6 +149,7 @@ async fn agent(service: &Service, id: &str) -> Result<Agent, String> {
     let devices = service.execute(Command::Devices).await?;
     let current = text(&devices, "currentDeviceId");
     let device = text(record, "executionDeviceId");
+    let state = text(record, "state").to_owned();
     let record = devices["devices"]
         .as_array()
         .and_then(|all| all.iter().find(|d| text(d, "id") == device && d["revoked"] == false));
@@ -160,10 +163,23 @@ async fn agent(service: &Service, id: &str) -> Result<Agent, String> {
         .into_iter()
         .filter(|b| text(b, "agentId") == id)
         .collect();
-    Ok(Agent { here, device_name, bindings })
+    Ok(Agent { state, here, device_name, bindings })
+}
+/// A retiring or retired Agent stays that way whatever its old service
+/// reported: it is never shown as starting or running, nor started again.
+fn retirement(state: &str) -> Option<&'static str> {
+    match state {
+        "retiring" => Some("retiring"),
+        "retired" => Some("retired"),
+        _ => None,
+    }
 }
 /// The Agent's active owner-direct Room, never a Room the script names.
+/// A retired Agent has no chat to open.
 fn direct_room(agent: &Agent) -> Result<matrix_sdk::ruma::OwnedRoomId, String> {
+    if retirement(&agent.state).is_some() {
+        return Err("personal_agent_retired".into());
+    }
     let binding = agent
         .bindings
         .iter()
@@ -175,7 +191,9 @@ fn direct_room(agent: &Agent) -> Result<matrix_sdk::ruma::OwnedRoomId, String> {
 async fn status(account: &str, id: &str) -> Result<Value, String> {
     let service = service_for(account)?;
     let agent = agent(&service, id).await?;
-    let state = if agent.here && service.local_agent_host().is_ok_and(|host| host != LocalAgentHost::Here) {
+    let state = if let Some(retired) = retirement(&agent.state) {
+        retired
+    } else if agent.here && service.local_agent_host().is_ok_and(|host| host != LocalAgentHost::Here) {
         // The Agent is assigned to this device, but nothing on this computer
         // runs this account's Agents (another account is hosted here, or
         // hosting is not set up). Its saved service state would only mislead.
@@ -223,7 +241,7 @@ async fn status(account: &str, id: &str) -> Result<Value, String> {
         .date_naive()
         .and_hms_opt(0, 0, 0)
         .map(|midnight| midnight.and_utc().with_timezone(&chrono::Local).format("%H:%M").to_string());
-    Ok(json!({"agentId": id, "here": agent.here, "deviceName": agent.device_name, "service": {"state": state}, "chat": chat, "rooms": rooms, "resetLocalTime": reset}))
+    Ok(json!({"agentId": id, "agentState": agent.state, "here": agent.here, "deviceName": agent.device_name, "service": {"state": state}, "chat": chat, "rooms": rooms, "resetLocalTime": reset}))
 }
 
 impl Call {
@@ -232,7 +250,11 @@ impl Call {
             Self::Status(id) => status(account, &id).await,
             Self::Service(id, running) => {
                 let service = service_for(account)?;
-                if !agent(&service, &id).await?.here {
+                let agent = agent(&service, &id).await?;
+                if running && retirement(&agent.state).is_some() {
+                    return Err("personal_agent_retired".into());
+                }
+                if !agent.here {
                     return Err("personal_agent_not_on_this_device".into());
                 }
                 service
@@ -311,6 +333,20 @@ mod tests {
         let mut odd = json!("text");
         host_fields(&mut odd, LocalAgentHost::OtherAccount);
         assert_eq!(odd, json!("text"));
+    }
+    #[test]
+    fn a_retired_agent_stays_retired_and_has_no_chat() {
+        assert_eq!(retirement("retired"), Some("retired"));
+        assert_eq!(retirement("retiring"), Some("retiring"));
+        for live in ["active", "", "suspended"] {
+            assert_eq!(retirement(live), None);
+        }
+        let direct = json!({"scopeKind": "owner_direct", "projectId": null, "state": "active", "roomId": "!dm:example.org"});
+        let agent = |state: &str| Agent { state: state.into(), here: true, device_name: String::new(), bindings: vec![direct.clone()] };
+        assert!(direct_room(&agent("active")).is_ok());
+        for state in ["retiring", "retired"] {
+            assert_eq!(direct_room(&agent(state)).unwrap_err(), "personal_agent_retired");
+        }
     }
     #[test]
     fn only_agent_ids_are_accepted() {

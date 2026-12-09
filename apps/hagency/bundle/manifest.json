@@ -160,7 +160,7 @@
   ],
   "id": "im.palpo.operations",
   "integrity": {
-    "bundle_blake3": "57c9b0085d1c24d21447c514ca53d4a6b1beb2dc1d9c4bdd291f5e08d9207175"
+    "bundle_blake3": "4ee53e42cc7072a6684d74f7ee375a1cc428aa37edcb9e5fd05f38135192c70b"
   },
   "name": "Hagency",
   "requires": [

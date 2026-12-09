@@ -9354,7 +9354,8 @@ A.local_list_read=fn(after,rows,pages){
         H.local_list=rows
         for row in H.local_list {row.local=nil
             let item=row
-            host.request("hagency.personal_agents.status",{id:item.id},fn(s){if s.is_ok {item.local=s.data A.redraw()}})
+            // A failed read ends as "Status unavailable", not "Checking…" for ever; refresh reads it again.
+            host.request("hagency.personal_agents.status",{id:item.id},fn(s){item.local=if s.is_ok {s.data} else {{here:false failed:true service:{state:"unknown"}}} A.redraw()})
         }
         A.redraw()
     })
@@ -9388,6 +9389,7 @@ A.local_reason=fn(code){
     if code=="status_unavailable" {return A.t("Couldn’t read the service status.","暂时无法读取运行状态。")}
     if code=="personal_agent_not_on_this_device" {return A.t("This Agent runs on another device. Start or stop it there.","此 Agent 在其他设备上运行，请在那台设备上启动或停止。")}
     if code=="personal_agent_chat_unavailable" {return A.t("The private chat isn’t set up yet.","私聊尚未建立。")}
+    if code=="personal_agent_retired" {return A.t("This Agent is retired. It can’t be started or messaged.","此 Agent 已停用，无法启动或发消息。")}
     if code=="local_no_response_stop" {return A.t("The device didn’t respond. The service may still be running.","没有收到设备响应，服务可能仍在运行。")}
     if code=="local_no_response_start" {return A.t("The device didn’t respond. The service may not have started.","没有收到设备响应，服务可能尚未启动。")}
     if code=="local_no_response" {return A.t("No response yet. Refresh to see the current state.","暂未收到响应，请刷新查看当前状态。")}
@@ -9408,6 +9410,8 @@ A.local_state_text=fn(state){
     if state=="no_host" {return A.t("Can’t run on this computer","无法在本机运行")}
     if state=="stopped" {return A.t("Stopped","已停止")}
     if state=="unknown" {return A.t("Status unavailable","状态不可用")}
+    if state=="retired" {return A.t("Retired","已停用")}
+    if state=="retiring" {return A.t("Retiring","正在停用")}
     return A.t("Checking…","正在检查…")
 }
 A.local_tone_bg=fn(state){
@@ -9436,12 +9440,21 @@ A.local_need_short=fn(){
     if A.local_need()=="other_account" {return A.t("This computer hosts another account.","这台电脑托管的是另一个账号。")}
     return A.t("Set up resource hosting here first.","请先在这台电脑上开启「资源托管」。")
 }
+// A retiring or retired Agent stays so whatever its old service says: its record (or the
+// host's copy of it) wins, and it is neither started nor messaged.
+A.local_retired=fn(row,local){
+    if row!=nil {let {state=""}=row if state=="retired" || state=="retiring" {return state}}
+    if local!=nil {let {agentState=""}=local if agentState=="retired" || agentState=="retiring" {return agentState}}
+    return ""
+}
+A.local_detail_retired=fn(){return A.local_retired(if H.personal_detail==nil {nil} else {H.personal_detail.agent},H.local_status)}
 A.local_toggle_service=fn(){
     let s=H.local_status
-    if s==nil || !s.here || H.local_pending!="" {return}
+    if s==nil || !s.here || H.local_pending!="" || A.local_detail_retired()!="" {return}
     A.local_act("hagency.personal_agents.service",{id:H.personal_id running:!A.local_running(s.service.state)})
 }
 A.local_open_chat=fn(){
+    if A.local_detail_retired()!="" {return}
     if H.local_status==nil || H.local_status.chat==nil {A.native_open_agent(H.personal_id) return}
     host.request("hagency.personal_agents.chat.open",{id:H.personal_id},fn(r){if !r.is_ok {H.local_error=r.error A.redraw()}})
 }
@@ -9980,9 +9993,11 @@ A.my_agents_hay=fn(q){
 // A local Agent's row: how it is doing, and where. Search looks at its name, and at
 // "Local", so that word finds every local Agent.
 A.my_local_state=fn(row){
+    let retired=A.local_retired(row,row.local)
+    if retired!="" {return A.local_state_text(retired)}
     if row.local==nil {return A.t("Checking…","正在检查…")}
     let state=row.local.service.state
-    if state=="no_host" {return A.local_state_text("no_host")}
+    if state=="no_host" || state=="unknown" {return A.local_state_text(state)}
     if row.local.here {return A.local_state_text(state)+A.t(" · This device"," · 本机")}
     return A.local_state_text("elsewhere")
 }
@@ -9994,7 +10009,7 @@ A.my_local_names=fn(){
     let keyed=[]
     if H.local_list!=nil {for row in H.local_list {
         let name=A.my_local_name(row)
-        if name!="" && row.local!=nil {if row.local.here {keyed.push({name:name key:A.list_fold(name).to_bytes()})}}
+        if name!="" && row.local!=nil && A.local_retired(row,row.local)=="" {if row.local.here {keyed.push({name:name key:A.list_fold(name).to_bytes()})}}
     }}
     let s={names:""}
     for item in A.list_sorted(keyed,fn(a,b){return A.list_bytes_before(a.key,b.key)}) {s.names=if s.names=="" {item.name} else {s.names+"、"+item.name}}
@@ -11108,7 +11123,7 @@ A.render_page = fn(){
                             mod.widgets.HagencyListSubtitle{text:A.my_local_state(local_row)}
                             mod.widgets.HagencyListSubtitle{max_lines:1 text_overflow:TextOverflow.Ellipsis text:A.t("Local · your own model account","本地 · 你自己的模型账号")}
                         }
-                        if local_row.local!=nil {mod.widgets.HagencyPillDot{draw_bg.color:A.local_tone_fg(local_row.local.service.state)}}
+                        if local_row.local!=nil || A.local_retired(local_row,nil)!="" {mod.widgets.HagencyPillDot{draw_bg.color:A.local_tone_fg(if A.local_retired(local_row,local_row.local)!="" {"retired"} else {local_row.local.service.state})}}
                         mod.widgets.HagencyChevron{}
                     }
                     local_agent_open := mod.widgets.HagencyListFitTap{enabled:!H.busy on_click: || A.open_personal_agent(local_row.id)}
@@ -17136,7 +17151,8 @@ View{width:Fill height:Fit flow:Down spacing:(12 * mod.widgets.RINX_SPACING)    
                 let s=H.personal_detail.settings
                 let o=s.observation
                 let st=H.local_status
-                let state=if st!=nil && st.service.state=="no_host" {"no_host"} else if !s.online {"offline"} else if st!=nil {st.service.state} else if H.local_error=="status_unavailable" {"unknown"} else {""}
+                let retired=A.local_retired(row,st)
+                let state=if retired!="" {retired} else if st!=nil && st.service.state=="no_host" {"no_host"} else if !s.online {"offline"} else if st!=nil {st.service.state} else if H.local_error=="status_unavailable" {"unknown"} else {""}
                 let alert=H.local_discard!="" || H.local_confirm=="encrypt"
                 let service_pending=H.local_pending=="hagency.personal_agents.service"
                 let chat=if st==nil {nil} else {st.chat}
@@ -17152,9 +17168,9 @@ View{width:Fill height:Fit flow:Down spacing:(12 * mod.widgets.RINX_SPACING)    
                             mod.widgets.HagencyPillText{text:if service_pending {A.local_pending_text(state)} else {A.local_state_text(state)} draw_text.color:A.local_tone_fg(state)}
                         }
                         View{width:Fit height:48 padding:Inset{top:4}
-                            local_chat := mod.widgets.HagencyCapsule{text:if chat==nil {A.t("Set Up Private Chat","建立私聊")} else {A.t("Message","发消息")} draw_icon.svg:mod.rinx_icons.chat enabled:st!=nil && !alert on_click: || A.local_open_chat()}
+                            local_chat := mod.widgets.HagencyCapsule{text:if chat==nil {A.t("Set Up Private Chat","建立私聊")} else {A.t("Message","发消息")} draw_icon.svg:mod.rinx_icons.chat enabled:st!=nil && !alert && retired=="" on_click: || A.local_open_chat()}
                         }
-                        if state!="no_host" {local_state_hint := mod.widgets.HagencyHint{width:Fill height:24 max_lines:1 align:Align{x:0.5} text:if state=="stopped" {A.t("It replies after its service starts.","服务启动后才会回复。")} else if state=="offline" {A.t("It replies when its device is back online.","设备上线后才会回复。")} else {""}}}
+                        if state!="no_host" {local_state_hint := mod.widgets.HagencyHint{width:Fill height:24 max_lines:1 align:Align{x:0.5} text:if retired!="" {A.t("A retired Agent no longer replies.","已停用的 Agent 不再回复。")} else if state=="stopped" {A.t("It replies after its service starts.","服务启动后才会回复。")} else if state=="offline" {A.t("It replies when its device is back online.","设备上线后才会回复。")} else {""}}}
                         if state=="no_host" {local_host_hint := mod.widgets.HagencyHint{width:Fill height:Fit align:Align{x:0.5} text:A.local_need_text()}}
                     }
 
@@ -17189,7 +17205,7 @@ View{width:Fill height:Fit flow:Down spacing:(12 * mod.widgets.RINX_SPACING)    
 
                     mod.widgets.HagencyListLabel{text:A.t("SERVICE","运行")}
                     mod.widgets.HagencyList{
-                        if st!=nil && st.here && s.online && state!="no_host" {mod.widgets.HagencySwitchRow{
+                        if st!=nil && st.here && s.online && state!="no_host" && retired=="" {mod.widgets.HagencySwitchRow{
                             mod.widgets.HagencyRowIcon{draw_bg.color:mod.widgets.RINX_SUCCESS_FG mod.widgets.HagencyRowGlyph{draw_icon.svg:mod.rinx_icons.power}}
                             mod.widgets.HagencyListText{
                                 mod.widgets.HagencyListTitle{text:A.t("Service","服务")}
