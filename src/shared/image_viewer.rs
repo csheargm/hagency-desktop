@@ -462,6 +462,7 @@ impl Widget for ImageViewer {
         let closing = matches!(event, Event::Actions(actions)
             if actions.iter().any(|action| matches!(action.downcast_ref(), Some(ModalAction::Dismissed))));
         if closing {
+            self.reset(cx);
             cx.unblock_scrolling_within_area(Area::Empty);
         } else {
             cx.block_scrolling_except_within(Area::Empty);
@@ -793,6 +794,8 @@ impl MatchEvent for ImageViewer {
             if let Some(ImageViewerAction::Show(state)) = action.downcast_ref() {
                 match state {
                     LoadState::Loading(texture, metadata) => {
+                        self.receiver = None;
+                        self.is_loaded = false;
                         self.texture = texture.clone();
                         self.next_frame = cx.new_next_frame();
                         if let Some(metadata) = metadata {
@@ -1138,6 +1141,20 @@ impl ImageViewer {
         meta_view
             .label(cx, ids!(image_name_and_size))
             .set_text(cx, &display_text);
+        let has_avatar = metadata.avatar_parameter.is_some();
+        let has_timestamp = metadata.timestamp.is_some();
+        meta_view
+            .view(cx, ids!(avatar_timestamp_view))
+            .set_visible(cx, has_avatar || has_timestamp);
+        meta_view
+            .widget(cx, ids!(avatar_timestamp_view.avatar))
+            .set_visible(cx, has_avatar);
+        meta_view
+            .widget(cx, ids!(avatar_timestamp_view.timestamp))
+            .set_visible(cx, has_timestamp);
+        meta_view
+            .view(cx, ids!(username_label_view))
+            .set_visible(cx, has_avatar);
         if let Some(timestamp) = metadata.timestamp {
             meta_view
                 .timestamp(cx, ids!(avatar_timestamp_view.timestamp))
@@ -1146,7 +1163,11 @@ impl ImageViewer {
 
         self.loaded_bytes = None;
         self.downloadable = metadata.downloadable.clone();
-        self.view.button(cx, ids!(download_button))
+        self.view
+            .button(cx, ids!(download_button))
+            .set_visible(cx, self.downloadable.is_some());
+        self.view
+            .button(cx, ids!(share_button))
             .set_visible(cx, self.downloadable.is_some());
 
         if let Some((timeline_kind, event_timeline_item)) = &metadata.avatar_parameter {

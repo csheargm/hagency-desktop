@@ -157,11 +157,11 @@ script_mod! {
                 align: Align{x: 0.5, y: 0.5}
                 icon_walk: Walk{width: 10, height: 10}
                 text: ""
-                draw_icon +: { svg: (ICON_CLOSE), color: #fff }
+                draw_icon +: { svg: (ICON_CLOSE), color: #fff } // theme-content: fixed white glyph over dark scrim on arbitrary photo thumbnails.
                 draw_bg +: {
-                    color: #000000a8
-                    color_hover: #d93025e0
-                    color_down: #b3261ee0
+                    color: #000000a8 // theme-content: fixed dark scrim over arbitrary photo thumbnails.
+                    color_hover: mod.widgets.RINX_DANGER_FG
+                    color_down: mod.widgets.RINX_DANGER_FG
                     border_radius: 9.0
                     border_size: 0.0
                 }
@@ -564,6 +564,9 @@ pub struct RoomInputBar {
     #[rust] next_paste_id: u64,
     /// Pending clipboard read initiated by a paste keystroke in the composer.
     #[rust] pending_paste: Option<PendingPaste>,
+    /// Snapshot captured when `Event::TextInput { was_paste: true }` arrives BEFORE `Event::KeyDown(KeyV)`
+    /// (as on macOS AppKit), so a subsequent image clipboard reply can cleanly roll back the pasted text.
+    #[rust] pre_keydown_paste_state: Option<MentionableTextInputState>,
     /// When an image paste arrived before the HAL's accompanying `Event::TextInput { was_paste: true }`,
     /// swallow that single trailing text paste so file-path garbage does not pollute the draft.
     #[rust] suppress_next_hal_text_paste: bool,
@@ -736,8 +739,10 @@ impl Widget for RoomInputBar {
         }
 
         // Composer paste handling: capture paste shortcuts (Ctrl+V, Cmd+V, Linux Super+V,
-        // Shift+Insert), snapshot input state before HAL text paste arrives, and handle
-        // rollback/suppression when the clipboard contains an image alongside file-path text.
+        // Shift+Insert) across all 3 platform event arrival orders:
+        //   1. `TextInput(was_paste) -> KeyDown -> Clipboard` (macOS AppKit)
+        //   2. `KeyDown -> TextInput(was_paste) -> Clipboard` (Linux / Windows)
+        //   3. `KeyDown -> Clipboard -> TextInput(was_paste)` (async clipboard reply first)
         match event {
             Event::KeyDown(ke) => {
                 if let Some(hal_pastes_text) = classify_paste_keystroke(ke) {
@@ -749,21 +754,30 @@ impl Widget for RoomInputBar {
                     {
                         self.suppress_next_hal_text_paste = false;
                         self.next_paste_id = self.next_paste_id.saturating_add(1);
-                        let saved_input_state = refs.mentionable_text_input.save_state();
+                        let (saved_input_state, saw_hal_text_paste) =
+                            if let Some(pre) = self.pre_keydown_paste_state.take() {
+                                (pre, true)
+                            } else {
+                                (refs.mentionable_text_input.save_state(), false)
+                            };
                         self.pending_paste = Some(PendingPaste {
                             request: cx.read_clipboard(),
                             paste_id: self.next_paste_id,
                             hal_pastes_text,
-                            saw_hal_text_paste: false,
+                            saw_hal_text_paste,
                             saved_input_state,
                         });
+                    } else {
+                        self.pre_keydown_paste_state = None;
                     }
                 } else {
                     self.suppress_next_hal_text_paste = false;
+                    self.pre_keydown_paste_state = None;
                 }
             }
             Event::MouseDown(_) => {
                 self.suppress_next_hal_text_paste = false;
+                self.pre_keydown_paste_state = None;
             }
             Event::TextInput(te) if te.was_paste => {
                 if self.suppress_next_hal_text_paste {
@@ -772,6 +786,15 @@ impl Widget for RoomInputBar {
                 }
                 if let Some(pending) = self.pending_paste.as_mut() {
                     pending.saw_hal_text_paste = true;
+                } else {
+                    let refs = self.child_refs(cx).clone();
+                    let input = refs.mentionable_text_input.text_input_ref();
+                    if cx.has_key_focus(input.area())
+                        && refs.input_bar.visible()
+                        && !refs.editing_pane.is_currently_shown(cx)
+                    {
+                        self.pre_keydown_paste_state = Some(refs.mentionable_text_input.save_state());
+                    }
                 }
             }
             Event::Clipboard(reply)
@@ -1096,23 +1119,30 @@ impl RoomInputBar {
                 text_input.set_submit_on_enter(*v);
                 continue;
             }
-            // Handle off-thread clipboard image staging results for this composer instance.
+            // Handle off-thread clipboard image staging results for this composer & room.
             if let Some(DraftAttachmentAction::Staged {
                 epoch,
                 bar_uid,
+                timeline_kind,
                 paste_id: _,
+                is_speculative,
                 result,
             }) = action.downcast_ref()
                 && *epoch == crate::account_session::epoch()
                 && *bar_uid == self.widget_uid()
+                && self.timeline_kind.as_ref() == Some(timeline_kind)
             {
-                self.staging_in_flight = self.staging_in_flight.saturating_sub(1);
+                if !*is_speculative {
+                    self.staging_in_flight = self.staging_in_flight.saturating_sub(1);
+                }
+                let mut added_any = false;
                 match result {
                     Ok(items) => {
                         let mut overflowed = false;
                         for item in items {
                             if self.staged_attachments.len() < MAX_STAGED_ATTACHMENTS {
                                 self.staged_attachments.push(item.clone());
+                                added_any = true;
                             } else {
                                 overflowed = true;
                             }
@@ -1132,9 +1162,11 @@ impl RoomInputBar {
                         enqueue_popup_notification(err.clone(), PopupKind::Error, Some(5.0));
                     }
                 }
-                self.sync_draft_attachment_strip(cx);
-                self.refresh_send_button_enabled(cx);
-                text_input.set_key_focus(cx);
+                if !*is_speculative || added_any {
+                    self.sync_draft_attachment_strip(cx);
+                    self.refresh_send_button_enabled(cx);
+                    text_input.set_key_focus(cx);
+                }
             }
         }
 
@@ -1344,9 +1376,7 @@ impl RoomInputBar {
             } else if entered_text.is_empty() && has_staged {
                 if !self.check_if_upload_in_progress() {
                     #[cfg(feature = "tsp")]
-                    let sign_with_tsp = self.is_tsp_signing_enabled(cx);
-                    #[cfg(feature = "tsp")]
-                    if sign_with_tsp {
+                    if self.is_tsp_signing_enabled(cx) {
                         enqueue_popup_notification(
                             "TSP-signed attachment uploads are not supported yet.",
                             PopupKind::Warning,
@@ -1358,6 +1388,7 @@ impl RoomInputBar {
                         .replying_to
                         .as_ref()
                         .and_then(|(event_tl_item, _)| event_tl_item.event_id().map(ToOwned::to_owned));
+                    let completion = self.track_composer_send(cx, &mentionable_text_input);
                     let staged = std::mem::take(&mut self.staged_attachments);
                     let uploads = staged
                         .into_iter()
@@ -1386,6 +1417,7 @@ impl RoomInputBar {
                     self.enable_send_message_button(cx, false);
                     text_input.set_key_focus(cx);
                     submit_async_request(MatrixRequest::SendComposerBatch {
+                        completion,
                         timeline_kind: timeline_kind.clone(),
                         uploads,
                         trailing_message: None,
@@ -1395,6 +1427,15 @@ impl RoomInputBar {
                 match mentionable_text_input.parse_input(&entered_text) {
                     SlashCommandOutcome::Message(message) => {
                         if self.check_if_upload_in_progress() {
+                            return;
+                        }
+                        #[cfg(feature = "tsp")]
+                        if self.is_tsp_signing_enabled(cx) {
+                            enqueue_popup_notification(
+                                "TSP-signed attachment uploads are not supported yet.",
+                                PopupKind::Warning,
+                                Some(5.0),
+                            );
                             return;
                         }
                         let settings = crate::agent_access::current();
@@ -1446,10 +1487,10 @@ impl RoomInputBar {
                         self.enable_send_message_button(cx, false);
                         text_input.set_key_focus(cx);
                         submit_async_request(MatrixRequest::SendComposerBatch {
+                            completion,
                             timeline_kind: timeline_kind.clone(),
                             uploads,
                             trailing_message: Some(TrailingTextMessage {
-                                completion,
                                 routing,
                                 message,
                                 replied_to,
@@ -1705,13 +1746,20 @@ impl RoomInputBar {
             match send.completion.try_recv() {
                 Err(TryRecvError::Empty) => self.pending_sends.push_back(send),
                 Ok(ComposerSendOutcome::Queued) => {}
-                result => {
-                    if result.is_err() {
-                        enqueue_popup_notification(
-                            crate::i18n::tr("Send interrupted. Check the conversation before retrying."),
-                            PopupKind::Error, None,
-                        );
-                    }
+                Ok(ComposerSendOutcome::FailedAfterUploads(sent_uploads)) => {
+                    let drain_n = sent_uploads.min(send.draft.staged_attachments.len());
+                    send.draft.staged_attachments.drain(..drain_n);
+                    self.unsent_drafts.push_back(send.draft);
+                }
+                Ok(ComposerSendOutcome::Failed) => {
+                    self.unsent_drafts.push_back(send.draft);
+                }
+                Err(TryRecvError::Closed) => {
+                    enqueue_popup_notification(
+                        crate::i18n::tr("Send interrupted. Check the conversation before retrying."),
+                        PopupKind::Error,
+                        None,
+                    );
                     self.unsent_drafts.push_back(send.draft);
                 }
             }
@@ -2074,10 +2122,10 @@ impl RoomInputBar {
         let text_input = mentionable_text_input.text_input_ref();
 
         if let Some(source) = extract_clipboard_image_sources(content) {
-            if !refs.input_bar.visible()
-                || refs.editing_pane.is_currently_shown(cx)
-                || self.timeline_kind.is_none()
-            {
+            let Some(timeline_kind) = self.timeline_kind.clone() else {
+                return;
+            };
+            if !refs.input_bar.visible() || refs.editing_pane.is_currently_shown(cx) {
                 return;
             }
             // Roll back or suppress any accompanying file path/URI pasted by the HAL.
@@ -2103,34 +2151,41 @@ impl RoomInputBar {
                 return;
             }
 
-            self.staging_in_flight = self.staging_in_flight.saturating_add(1);
-            self.sync_draft_attachment_strip(cx);
-            self.refresh_send_button_enabled(cx);
-            spawn_stage_clipboard_source(
+            if spawn_stage_clipboard_source(
                 crate::account_session::epoch(),
                 self.widget_uid(),
+                timeline_kind,
                 pending.paste_id,
                 source,
                 remaining,
-            );
+            ) {
+                self.staging_in_flight = self.staging_in_flight.saturating_add(1);
+                self.sync_draft_attachment_strip(cx);
+                self.refresh_send_button_enabled(cx);
+            } else {
+                enqueue_popup_notification(
+                    "Failed to start image clipboard worker.",
+                    PopupKind::Error,
+                    Some(5.0),
+                );
+            }
             text_input.set_key_focus(cx);
             return;
         }
 
         // Linux non-PNG fallback (Wayland `wl-paste` / X11 `arboard`) when Makepad's PNG-only
-        // clipboard read returned no image and no text.
+        // clipboard read returned no image and no text. Kept speculative so an empty clipboard
+        // never flashes the 60px strip spinner or disables text sending.
         #[cfg(target_os = "linux")]
         if content.text.is_none()
             && refs.input_bar.visible()
             && !refs.editing_pane.is_currently_shown(cx)
-            && self.timeline_kind.is_some()
+            && let Some(timeline_kind) = self.timeline_kind.clone()
         {
-            self.staging_in_flight = self.staging_in_flight.saturating_add(1);
-            self.sync_draft_attachment_strip(cx);
-            self.refresh_send_button_enabled(cx);
-            spawn_stage_linux_clipboard_fallback(
+            let _ = spawn_stage_linux_clipboard_fallback(
                 crate::account_session::epoch(),
                 self.widget_uid(),
+                timeline_kind,
                 pending.paste_id,
             );
             text_input.set_key_focus(cx);
@@ -2314,6 +2369,7 @@ impl RoomInputBarRef {
         };
         inner.staging_in_flight = 0;
         inner.pending_paste = None;
+        inner.pre_keydown_paste_state = None;
         inner.suppress_next_hal_text_paste = false;
         if let Some(speech) = &inner.speech {
             speech.cancel();
@@ -2351,6 +2407,7 @@ impl RoomInputBarRef {
         inner.staged_attachments = staged_attachments;
         inner.staging_in_flight = 0;
         inner.pending_paste = None;
+        inner.pre_keydown_paste_state = None;
         inner.suppress_next_hal_text_paste = false;
         inner.update_send_status(cx);
 
@@ -2769,7 +2826,9 @@ mod composer_send_tests {
             cx.action(DraftAttachmentAction::Staged {
                 epoch: crate::account_session::epoch(),
                 bar_uid,
+                timeline_kind: _room.clone(),
                 paste_id,
+                is_speculative: false,
                 result: Ok(vec![staged]),
             });
         });
@@ -2787,9 +2846,212 @@ mod composer_send_tests {
     }
 
     #[test]
-    fn empty_text_with_staged_image_enables_send_and_submits_on_enter() {
+    fn macos_text_input_before_keydown_rolls_back_image_path_and_preserves_next_pure_text_paste() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let (bar, room) = new_test_input_bar(&mut cx);
+        let png = sample_png_bytes();
+        let modifiers = if cfg!(target_vendor = "apple") {
+            KeyModifiers { logo: true, ..Default::default() }
+        } else {
+            KeyModifiers { control: true, ..Default::default() }
+        };
+
+        let (bar_uid, paste_id) = {
+            let mut composer = bar.borrow_mut().unwrap();
+            let refs = composer.child_refs(&mut cx).clone();
+            refs.mentionable_text_input.set_text(&mut cx, "@agent ");
+            refs.mentionable_text_input.text_input_ref().set_key_focus(&mut cx);
+
+            // 1. macOS AppKit order: Event::TextInput(was_paste: true) arrives BEFORE KeyDown(KeyV).
+            let text_paste = Event::TextInput(TextInputEvent {
+                input: "shot.png".into(),
+                replace_last: false,
+                was_paste: true,
+                composition: None,
+                full_state_sync: None,
+                replace_range: None,
+            });
+            composer.handle_event(&mut cx, &text_paste, &mut Scope::empty());
+            refs.mentionable_text_input.insert_at_cursor(&mut cx, "shot.png");
+            assert!(refs.mentionable_text_input.text().contains("shot.png"));
+
+            // 2. Then KeyDown(KeyV) arrives and picks up `pre_keydown_paste_state`.
+            let key_down = Event::KeyDown(KeyEvent {
+                key_code: KeyCode::KeyV,
+                is_repeat: false,
+                modifiers,
+                time: 0.0,
+            });
+            composer.handle_event(&mut cx, &key_down, &mut Scope::empty());
+            let pending = composer.pending_paste.as_ref().expect("pending_paste set");
+            assert!(pending.saw_hal_text_paste);
+            let req = pending.request;
+            let pid = pending.paste_id;
+
+            // 3. Clipboard reply with BOTH image and text rolls back "shot.png" and does NOT arm suppress!
+            let clip_event = Event::Clipboard(
+                makepad_widgets::makepad_platform::clipboard_read::ClipboardEvent {
+                    request: req,
+                    content: Arc::new(
+                        makepad_widgets::makepad_platform::clipboard_read::ClipboardContent {
+                            supported: true,
+                            text: Some("shot.png".into()),
+                            image: Some(
+                                makepad_widgets::makepad_platform::clipboard_read::ClipboardImage::Png(
+                                    Arc::new(png.clone()),
+                                ),
+                            ),
+                            files: Vec::new(),
+                        },
+                    ),
+                },
+            );
+            composer.handle_event(&mut cx, &clip_event, &mut Scope::empty());
+            assert_eq!(refs.mentionable_text_input.text(), "@agent ");
+            assert!(!composer.suppress_next_hal_text_paste);
+
+            // 4. Subsequent pure-text Cmd+V (`TextInput -> KeyDown -> Clipboard(text)`) is NOT swallowed!
+            let pure_text_paste = Event::TextInput(TextInputEvent {
+                input: "hello".into(),
+                replace_last: false,
+                was_paste: true,
+                composition: None,
+                full_state_sync: None,
+                replace_range: None,
+            });
+            composer.handle_event(&mut cx, &pure_text_paste, &mut Scope::empty());
+            assert!(composer.pre_keydown_paste_state.is_some());
+            refs.mentionable_text_input.insert_at_cursor(&mut cx, "hello");
+            composer.handle_event(&mut cx, &key_down, &mut Scope::empty());
+            let req2 = composer.pending_paste.as_ref().unwrap().request;
+            let clip_text = Event::Clipboard(
+                makepad_widgets::makepad_platform::clipboard_read::ClipboardEvent {
+                    request: req2,
+                    content: Arc::new(
+                        makepad_widgets::makepad_platform::clipboard_read::ClipboardContent {
+                            supported: true,
+                            text: Some("hello".into()),
+                            image: None,
+                            files: Vec::new(),
+                        },
+                    ),
+                },
+            );
+            composer.handle_event(&mut cx, &clip_text, &mut Scope::empty());
+            assert!(refs.mentionable_text_input.text().contains("hello"));
+            assert!(refs.mentionable_text_input.text().contains("@agent "));
+            (composer.widget_uid(), pid)
+        };
+
+        // Also verify cross-room guard: an action for another room is ignored!
+        let other_room = TimelineKind::MainRoom {
+            room_id: ruma::room_id!("!other-room:example.org").to_owned(),
+        };
+        let staged = crate::room::draft_attachment::stage_encoded_image_bytes(
+            "shot.png".into(),
+            "image/png".into(),
+            png,
+        )
+        .unwrap();
+        let wrong_room_actions = cx.capture_actions(|cx| {
+            cx.action(DraftAttachmentAction::Staged {
+                epoch: crate::account_session::epoch(),
+                bar_uid,
+                timeline_kind: other_room,
+                paste_id,
+                is_speculative: false,
+                result: Ok(vec![staged.clone()]),
+            });
+        });
+        {
+            let mut composer = bar.borrow_mut().unwrap();
+            composer.handle_actions(&mut cx, &wrong_room_actions);
+            assert!(composer.staged_attachments.is_empty());
+            assert_eq!(composer.staging_in_flight, 1);
+        }
+        let right_room_actions = cx.capture_actions(|cx| {
+            cx.action(DraftAttachmentAction::Staged {
+                epoch: crate::account_session::epoch(),
+                bar_uid,
+                timeline_kind: room,
+                paste_id,
+                is_speculative: false,
+                result: Ok(vec![staged]),
+            });
+        });
+        {
+            let mut composer = bar.borrow_mut().unwrap();
+            composer.handle_actions(&mut cx, &right_room_actions);
+            assert_eq!(composer.staged_attachments.len(), 1);
+            assert_eq!(composer.staging_in_flight, 0);
+        }
+    }
+
+    #[test]
+    fn async_clipboard_before_hal_text_paste_suppresses_garbage_path_without_affecting_next_paste() {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         let (bar, _room) = new_test_input_bar(&mut cx);
+        let png = sample_png_bytes();
+        let modifiers = if cfg!(target_vendor = "apple") {
+            KeyModifiers { logo: true, ..Default::default() }
+        } else {
+            KeyModifiers { control: true, ..Default::default() }
+        };
+
+        let mut composer = bar.borrow_mut().unwrap();
+        let refs = composer.child_refs(&mut cx).clone();
+        refs.mentionable_text_input.set_text(&mut cx, "keep ");
+        refs.mentionable_text_input.text_input_ref().set_key_focus(&mut cx);
+
+        // 1. KeyDown(KeyV)
+        let key_down = Event::KeyDown(KeyEvent {
+            key_code: KeyCode::KeyV,
+            is_repeat: false,
+            modifiers,
+            time: 0.0,
+        });
+        composer.handle_event(&mut cx, &key_down, &mut Scope::empty());
+        let req = composer.pending_paste.as_ref().unwrap().request;
+
+        // 2. Clipboard reply (image + garbage text) arrives BEFORE TextInput(was_paste: true).
+        let clip_event = Event::Clipboard(
+            makepad_widgets::makepad_platform::clipboard_read::ClipboardEvent {
+                request: req,
+                content: Arc::new(
+                    makepad_widgets::makepad_platform::clipboard_read::ClipboardContent {
+                        supported: true,
+                        text: Some("/tmp/garbage.png".into()),
+                        image: Some(
+                            makepad_widgets::makepad_platform::clipboard_read::ClipboardImage::Png(
+                                Arc::new(png),
+                            ),
+                        ),
+                        files: Vec::new(),
+                    },
+                ),
+            },
+        );
+        composer.handle_event(&mut cx, &clip_event, &mut Scope::empty());
+        assert!(composer.suppress_next_hal_text_paste);
+
+        // 3. Trailing HAL TextInput(was_paste: true) is swallowed and disarms the flag.
+        let trailing_paste = Event::TextInput(TextInputEvent {
+            input: "/tmp/garbage.png".into(),
+            replace_last: false,
+            was_paste: true,
+            composition: None,
+            full_state_sync: None,
+            replace_range: None,
+        });
+        composer.handle_event(&mut cx, &trailing_paste, &mut Scope::empty());
+        assert!(!composer.suppress_next_hal_text_paste);
+        assert_eq!(refs.mentionable_text_input.text(), "keep ");
+    }
+
+    #[test]
+    fn empty_text_with_staged_image_enables_send_and_submits_on_enter() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let (bar, room) = new_test_input_bar(&mut cx);
         let staged = crate::room::draft_attachment::stage_encoded_image_bytes(
             "clip.png".into(),
             "image/png".into(),
@@ -2805,7 +3067,9 @@ mod composer_send_tests {
                 cx.action(DraftAttachmentAction::Staged {
                     epoch: crate::account_session::epoch(),
                     bar_uid,
+                    timeline_kind: room.clone(),
                     paste_id: 1,
+                    is_speculative: false,
                     result: Ok(vec![staged]),
                 });
             });
@@ -2831,6 +3095,44 @@ mod composer_send_tests {
             assert!(composer.staged_attachments.is_empty());
             assert!(!composer.is_send_enabled);
             assert!(!composer.view.view(&mut cx, ids!(draft_attachment_strip)).visible());
+            assert_eq!(composer.pending_sends.len(), 1);
         }
+    }
+
+    #[test]
+    fn batch_partial_failure_drains_sent_uploads_from_restorable_draft() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let (bar, room) = new_test_input_bar(&mut cx);
+        let png = sample_png_bytes();
+        let first_img = crate::room::draft_attachment::stage_encoded_image_bytes(
+            "first.png".into(),
+            "image/png".into(),
+            png.clone(),
+        )
+        .unwrap();
+        let second_img = crate::room::draft_attachment::stage_encoded_image_bytes(
+            "second.png".into(),
+            "image/png".into(),
+            png,
+        )
+        .unwrap();
+
+        let mut composer = bar.borrow_mut().unwrap();
+        let input = composer.child_refs(&mut cx).mentionable_text_input.clone();
+        input.set_text(&mut cx, "follow-up text");
+        composer.staged_attachments = vec![first_img, second_img];
+        let completion = composer.track_composer_send(&mut cx, &input);
+        composer.staged_attachments.clear();
+        input.set_text(&mut cx, "");
+
+        // Simulate upload #1 succeeded, upload #2 failed.
+        completion.finish(ComposerSendOutcome::FailedAfterUploads(1));
+        composer.poll_pending_sends(&mut cx);
+        assert_eq!(composer.unsent_drafts.len(), 1);
+
+        composer.restore_next_draft(&mut cx, &room);
+        assert_eq!(input.text(), "follow-up text");
+        assert_eq!(composer.staged_attachments.len(), 1);
+        assert_eq!(composer.staged_attachments[0].filename, "second.png");
     }
 }

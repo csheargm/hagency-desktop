@@ -232,7 +232,7 @@ impl TextOrImage {
         self.view(cx, ids!(card_view)).set_visible(cx, true);
 
         let title = if filename.trim().is_empty() {
-            "Image"
+            crate::i18n::tr("Image")
         } else {
             filename
         };

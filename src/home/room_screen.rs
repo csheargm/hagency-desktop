@@ -3902,6 +3902,7 @@ impl RoomScreen {
                         && info.size.is_none_or(|s| s <= crate::memory_budget::IMAGE_FILE_BYTES as u64)
                         && !self.tl_state.as_ref().is_some_and(|tl| {
                             tl.media_cache.is_failed_too_large(&info.media_source)
+                                || tl.media_cache.get_loaded_file(&info.media_source).is_some()
                         });
                     if is_previewable_image {
                         self.load_image_in_place(cx, portal_list, info.media_source.clone(), None);
@@ -7241,6 +7242,7 @@ fn show_loaded_timeline_image(
         );
         error!("{err_str}");
         text_or_image_ref.show_text(cx, &err_str);
+        return false;
     }
     true
 }
@@ -7271,7 +7273,7 @@ fn populate_timeline_image_content(
     };
 
     if let Some(mime) = mimetype {
-        if !utils::is_supported_image_mimetype(mime) {
+        if !utils::is_supported_raster_image_mimetype(mime) {
             text_or_image_ref.show_text(
                 cx,
                 format!(
@@ -7281,7 +7283,13 @@ fn populate_timeline_image_content(
                     mime,
                 ),
             );
-            return (true, Some(make_fallback()));
+            return (
+                true,
+                Some(DownloadableAttachment {
+                    kind: DownloadKind::File,
+                    ..make_fallback()
+                }),
+            );
         }
     }
 
@@ -7346,7 +7354,7 @@ fn populate_timeline_image_content(
         }
         return match entry {
             MediaCacheEntry::Loaded(data) => {
-                show_loaded_timeline_image(
+                let displayed = show_loaded_timeline_image(
                     cx,
                     text_or_image_ref,
                     original_source.clone(),
@@ -7355,7 +7363,11 @@ fn populate_timeline_image_content(
                     &fmt,
                     body,
                 );
-                (true, None)
+                let fallback = (!displayed).then(|| DownloadableAttachment {
+                    kind: DownloadKind::File,
+                    ..make_fallback()
+                });
+                (true, fallback)
             }
             MediaCacheEntry::Requested => {
                 show_card(cx, true);
@@ -7381,7 +7393,7 @@ fn populate_timeline_image_content(
         // if uncached, show the clickable card so clicking loads in-place up to 8 MiB.
         return match media_cache.try_get_media_or_fetch_with_policy(&original_source, MediaFormat::File, false) {
             (MediaCacheEntry::Loaded(data), fmt) => {
-                show_loaded_timeline_image(
+                let displayed = show_loaded_timeline_image(
                     cx,
                     text_or_image_ref,
                     original_source.clone(),
@@ -7390,7 +7402,11 @@ fn populate_timeline_image_content(
                     &fmt,
                     body,
                 );
-                (true, None)
+                let fallback = (!displayed).then(|| DownloadableAttachment {
+                    kind: DownloadKind::File,
+                    ..make_fallback()
+                });
+                (true, fallback)
             }
             (MediaCacheEntry::Requested, _) => {
                 show_card(cx, true);
@@ -7407,7 +7423,7 @@ fn populate_timeline_image_content(
         media_cache.try_get_media_or_fetch_with_policy(&source_to_fetch, requested_format, true);
     match entry {
         MediaCacheEntry::Loaded(data) => {
-            show_loaded_timeline_image(
+            let displayed = show_loaded_timeline_image(
                 cx,
                 text_or_image_ref,
                 original_source.clone(),
@@ -7416,7 +7432,11 @@ fn populate_timeline_image_content(
                 &media_format,
                 body,
             );
-            (true, None)
+            let fallback = (!displayed).then(|| DownloadableAttachment {
+                kind: DownloadKind::File,
+                ..make_fallback()
+            });
+            (true, fallback)
         }
         MediaCacheEntry::Requested => {
             if is_explicit {
@@ -7447,7 +7467,7 @@ fn populate_timeline_image_content(
                     false,
                 ) {
                     (MediaCacheEntry::Loaded(data), fmt) => {
-                        show_loaded_timeline_image(
+                        let displayed = show_loaded_timeline_image(
                             cx,
                             text_or_image_ref,
                             original_source.clone(),
@@ -7456,7 +7476,11 @@ fn populate_timeline_image_content(
                             &fmt,
                             body,
                         );
-                        (true, None)
+                        let fallback = (!displayed).then(|| DownloadableAttachment {
+                            kind: DownloadKind::File,
+                            ..make_fallback()
+                        });
+                        (true, fallback)
                     }
                     (MediaCacheEntry::Requested, _) => {
                         show_card(cx, true);
@@ -7470,7 +7494,7 @@ fn populate_timeline_image_content(
             }
             match media_cache.try_get_media_or_fetch_with_policy(&original_source, MediaFormat::File, true) {
                 (MediaCacheEntry::Loaded(data), fmt) => {
-                    show_loaded_timeline_image(
+                    let displayed = show_loaded_timeline_image(
                         cx,
                         text_or_image_ref,
                         original_source.clone(),
@@ -7479,7 +7503,11 @@ fn populate_timeline_image_content(
                         &fmt,
                         body,
                     );
-                    (true, None)
+                    let fallback = (!displayed).then(|| DownloadableAttachment {
+                        kind: DownloadKind::File,
+                        ..make_fallback()
+                    });
+                    (true, fallback)
                 }
                 (MediaCacheEntry::Requested, _) => {
                     show_card(cx, true);

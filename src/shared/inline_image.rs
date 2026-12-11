@@ -201,6 +201,11 @@ impl Widget for InlineImage {
             }
             return DrawStep::done();
         }
+        if self.fetch_state == FetchState::BlockedByAutoDownload
+            && (crate::settings::app_preferences::auto_download_images() || is_drawing_own_message())
+        {
+            self.fetch_state = FetchState::NotFetched;
+        }
         if self.fetch_state != FetchState::Fetched
             && self.fetch_state != FetchState::BlockedByAutoDownload
         {

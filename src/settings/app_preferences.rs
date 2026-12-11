@@ -580,4 +580,29 @@ mod startup_zoom_tests {
         assert!(cx.global::<AppPreferencesGlobal>().0.auto_download_images);
         assert!(auto_download_images());
     }
+
+    #[test]
+    fn on_thumbnail_max_height_changed_updates_script_objects_without_errors() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+            vm.bx.captured_errors = Some(Vec::new());
+        });
+        let mut prefs = AppPreferences::default();
+        for variant in [
+            ThumbnailMaxHeight::Small,
+            ThumbnailMaxHeight::Medium,
+            ThumbnailMaxHeight::Large,
+            ThumbnailMaxHeight::Custom(160),
+        ] {
+            prefs.thumbnail_max_height = variant;
+            prefs.on_thumbnail_max_height_changed(&mut cx);
+        }
+        let errors = cx.with_vm(|vm| vm.take_errors());
+        assert!(
+            errors.is_empty(),
+            "on_thumbnail_max_height_changed produced VM errors: {errors:?}"
+        );
+    }
 }

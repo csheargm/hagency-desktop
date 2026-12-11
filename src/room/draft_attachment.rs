@@ -16,6 +16,8 @@ use makepad_widgets::{
     makepad_platform::clipboard_read::{ClipboardContent, ClipboardImage},
 };
 
+use crate::sliding_sync::TimelineKind;
+
 /// Maximum number of images that can be staged inline in a single composer message.
 pub const MAX_STAGED_ATTACHMENTS: usize = 8;
 
@@ -48,7 +50,9 @@ pub enum DraftAttachmentAction {
     Staged {
         epoch: u64,
         bar_uid: WidgetUid,
+        timeline_kind: TimelineKind,
         paste_id: u64,
+        is_speculative: bool,
         result: Result<Vec<StagedAttachment>, String>,
     },
 }
@@ -68,14 +72,22 @@ fn next_staged_attachment_id() -> u64 {
 /// Returns `Some(hal_pastes_text)` if `ke` is a composer paste keystroke.
 ///
 /// * `Some(true)`: the platform HAL also emits `Event::TextInput { was_paste: true }` if
-///   the clipboard holds text (`Ctrl+V` / `Cmd+V` / Linux `Super+V`).
-/// * `Some(false)`: the platform HAL does NOT emit `Event::TextInput` (`Shift+Insert` on Wayland),
+///   the clipboard holds text (`Ctrl+V` / `Cmd+V` / Linux `Super+V`, and `Shift+Insert` on Windows).
+/// * `Some(false)`: the platform HAL does NOT emit `Event::TextInput` (`Shift+Insert` on Wayland/macOS),
 ///   so `RoomInputBar` will insert `content.text` itself if no image is present.
 pub fn classify_paste_keystroke(ke: &KeyEvent) -> Option<bool> {
-    classify_paste_keystroke_for_platform(ke, cfg!(target_vendor = "apple"))
+    classify_paste_keystroke_for_platform(
+        ke,
+        cfg!(target_vendor = "apple"),
+        cfg!(target_os = "windows"),
+    )
 }
 
-fn classify_paste_keystroke_for_platform(ke: &KeyEvent, is_apple: bool) -> Option<bool> {
+fn classify_paste_keystroke_for_platform(
+    ke: &KeyEvent,
+    is_apple: bool,
+    is_windows: bool,
+) -> Option<bool> {
     if ke.is_repeat || ke.modifiers.alt {
         return None;
     }
@@ -90,13 +102,14 @@ fn classify_paste_keystroke_for_platform(ke: &KeyEvent, is_apple: bool) -> Optio
     if ke.key_code == KeyCode::KeyV && primary_v {
         return Some(true);
     }
-    // 2. Shift+Insert (X11 / Wayland / Omarchy terminal & universal paste remap).
+    // 2. Shift+Insert (X11 / Wayland / Omarchy terminal & Windows universal paste).
+    // Win32 HAL emits `input::text::PASTE` on Shift+Insert; Wayland/macOS HAL does not.
     if ke.key_code == KeyCode::Insert
         && ke.modifiers.shift
         && !ke.modifiers.control
         && !ke.modifiers.logo
     {
-        return Some(false);
+        return Some(is_windows);
     }
     None
 }
@@ -160,14 +173,16 @@ fn is_supported_raster_path(path: &Path) -> bool {
 }
 
 /// Spawns a background worker thread to decode, thumbnail, and stage `source`.
+/// Returns `true` if the worker thread was spawned successfully.
 pub fn spawn_stage_clipboard_source(
     epoch: u64,
     bar_uid: WidgetUid,
+    timeline_kind: TimelineKind,
     paste_id: u64,
     source: ClipboardImageSource,
     max_count: usize,
-) {
-    let _ = std::thread::Builder::new()
+) -> bool {
+    std::thread::Builder::new()
         .name("clipboard-image".into())
         .spawn(move || {
             let result = stage_clipboard_source(source, max_count);
@@ -175,19 +190,28 @@ pub fn spawn_stage_clipboard_source(
                 Cx::post_action(DraftAttachmentAction::Staged {
                     epoch,
                     bar_uid,
+                    timeline_kind,
                     paste_id,
+                    is_speculative: false,
                     result,
                 });
                 SignalToUI::set_ui_signal();
             }
-        });
+        })
+        .is_ok()
 }
 
 /// Spawns a Linux-only background worker that probes `wl-paste` (Wayland) or `arboard` (X11)
 /// for non-PNG clipboard image formats (`image/webp`, `image/jpeg`, `image/gif`, `image/bmp`, etc.).
+/// Returns `true` if the worker thread was spawned successfully.
 #[cfg(target_os = "linux")]
-pub fn spawn_stage_linux_clipboard_fallback(epoch: u64, bar_uid: WidgetUid, paste_id: u64) {
-    let _ = std::thread::Builder::new()
+pub fn spawn_stage_linux_clipboard_fallback(
+    epoch: u64,
+    bar_uid: WidgetUid,
+    timeline_kind: TimelineKind,
+    paste_id: u64,
+) -> bool {
+    std::thread::Builder::new()
         .name("clipboard-image".into())
         .spawn(move || {
             let result = read_linux_clipboard_image();
@@ -195,19 +219,78 @@ pub fn spawn_stage_linux_clipboard_fallback(epoch: u64, bar_uid: WidgetUid, past
                 Cx::post_action(DraftAttachmentAction::Staged {
                     epoch,
                     bar_uid,
+                    timeline_kind,
                     paste_id,
+                    is_speculative: true,
                     result,
                 });
                 SignalToUI::set_ui_signal();
             }
+        })
+        .is_ok()
+}
+
+#[cfg(target_os = "linux")]
+fn run_wl_paste_with_timeout(
+    args: &[&str],
+    max_bytes: u64,
+    timeout: std::time::Duration,
+) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+
+    let mut child = Command::new("wl-paste")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+
+    let stdout = child.stdout.take();
+    let (tx, rx) = mpsc::channel();
+    let _ = std::thread::Builder::new()
+        .name("wl-paste-read".into())
+        .spawn(move || {
+            let mut buf = Vec::new();
+            let res = if let Some(stdout) = stdout {
+                stdout.take(max_bytes).read_to_end(&mut buf).map(|_| buf)
+            } else {
+                Ok(buf)
+            };
+            let _ = tx.send(res);
         });
+
+    match rx.recv_timeout(timeout) {
+        Ok(Ok(bytes)) => {
+            let status = child.wait()?;
+            if status.success() {
+                Ok(bytes)
+            } else {
+                Err(std::io::Error::other("wl-paste exited with non-zero status"))
+            }
+        }
+        Ok(Err(err)) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(err)
+        }
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "wl-paste timed out",
+            ))
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
 fn read_linux_clipboard_image() -> Result<Vec<StagedAttachment>, String> {
-    use std::io::Read;
-    use std::process::{Command, Stdio};
+    use std::time::Duration;
 
+    const WL_PASTE_TIMEOUT: Duration = Duration::from_millis(1500);
     const MIME_CANDIDATES: &[(&str, &str)] = &[
         ("image/png", "png"),
         ("image/webp", "webp"),
@@ -218,49 +301,59 @@ fn read_linux_clipboard_image() -> Result<Vec<StagedAttachment>, String> {
         ("image/qoi", "qoi"),
     ];
 
-    if std::env::var_os("WAYLAND_DISPLAY").is_some()
-        && let Ok(list_out) = Command::new("wl-paste")
-            .arg("--list-types")
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-        && list_out.status.success()
-    {
-        let offered = String::from_utf8_lossy(&list_out.stdout);
-        let offered_types: Vec<&str> = offered.lines().map(str::trim).collect();
-        for &(mime, ext) in MIME_CANDIDATES {
-            if offered_types.iter().any(|t| t.eq_ignore_ascii_case(mime))
-                && let Ok(mut child) = Command::new("wl-paste")
-                    .args(["--no-newline", "--type", mime])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::null())
-                    .spawn()
-            {
-                let mut bytes = Vec::new();
-                if let Some(stdout) = child.stdout.take() {
-                    let _ = stdout
-                        .take(MAX_CLIPBOARD_IMAGE_BYTES + 1)
-                        .read_to_end(&mut bytes);
+    let mut try_arboard = true;
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        match run_wl_paste_with_timeout(&["--list-types"], 64 * 1024, WL_PASTE_TIMEOUT) {
+            Ok(list_bytes) => {
+                // `wl-paste` actually ran on Wayland: never fall through to X11-only arboard.
+                try_arboard = false;
+                let offered = String::from_utf8_lossy(&list_bytes);
+                let offered_types: Vec<&str> = offered.lines().map(str::trim).collect();
+                for &(mime, ext) in MIME_CANDIDATES {
+                    if offered_types.iter().any(|t| t.eq_ignore_ascii_case(mime)) {
+                        if let Ok(bytes) = run_wl_paste_with_timeout(
+                            &["--no-newline", "--type", mime],
+                            MAX_CLIPBOARD_IMAGE_BYTES + 1,
+                            WL_PASTE_TIMEOUT,
+                        ) {
+                            if bytes.len() as u64 > MAX_CLIPBOARD_IMAGE_BYTES {
+                                return Err("The pasted image exceeds the 32 MiB limit.".into());
+                            }
+                            if !bytes.is_empty() {
+                                let normalized_mime =
+                                    if mime == "image/jpg" { "image/jpeg" } else { mime };
+                                let filename = format!(
+                                    "pasted-image-{}.{ext}",
+                                    chrono::Local::now().format("%Y%m%d-%H%M%S")
+                                );
+                                let staged = stage_encoded_image_bytes(
+                                    filename,
+                                    normalized_mime.to_string(),
+                                    bytes,
+                                )?;
+                                return Ok(vec![staged]);
+                            }
+                        }
+                        break;
+                    }
                 }
-                let _ = child.wait();
-                if bytes.len() as u64 > MAX_CLIPBOARD_IMAGE_BYTES {
-                    return Err("The pasted image exceeds the 32 MiB limit.".into());
-                }
-                if !bytes.is_empty() {
-                    let normalized_mime = if mime == "image/jpg" { "image/jpeg" } else { mime };
-                    let filename = format!(
-                        "pasted-image-{}.{ext}",
-                        chrono::Local::now().format("%Y%m%d-%H%M%S")
-                    );
-                    let staged = stage_encoded_image_bytes(filename, normalized_mime.to_string(), bytes)?;
-                    return Ok(vec![staged]);
-                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                // `wl-paste` is not installed; allow X11/XWayland arboard fallback.
+                try_arboard = true;
+            }
+            Err(_) => {
+                // `wl-paste` ran and returned empty/non-zero or timed out; do not touch XWayland.
+                try_arboard = false;
             }
         }
     }
 
-    // X11 / XWayland fallback via arboard.
+    if !try_arboard {
+        return Ok(Vec::new());
+    }
+
+    // X11 / XWayland fallback via arboard (only when WAYLAND_DISPLAY is unset or wl-paste is NotFound).
     if let Ok(mut clipboard) = arboard::Clipboard::new()
         && let Ok(img) = clipboard.get_image()
         && img.width > 0
@@ -496,44 +589,49 @@ mod tests {
         let shift = KeyModifiers { shift: true, ..Default::default() };
         let alt_ctrl = KeyModifiers { control: true, alt: true, ..Default::default() };
 
-        // Non-Apple (Linux/Windows): Ctrl+V and Super+V both trigger paste.
+        // Non-Apple Linux: Ctrl+V and Super+V both trigger paste.
         assert_eq!(
-            classify_paste_keystroke_for_platform(&key_event(KeyCode::KeyV, ctrl), false),
+            classify_paste_keystroke_for_platform(&key_event(KeyCode::KeyV, ctrl), false, false),
             Some(true)
         );
         assert_eq!(
-            classify_paste_keystroke_for_platform(&key_event(KeyCode::KeyV, logo), false),
+            classify_paste_keystroke_for_platform(&key_event(KeyCode::KeyV, logo), false, false),
             Some(true)
         );
 
         // Apple (macOS): Cmd+V triggers paste, but Emacs Ctrl+V does NOT.
         assert_eq!(
-            classify_paste_keystroke_for_platform(&key_event(KeyCode::KeyV, logo), true),
+            classify_paste_keystroke_for_platform(&key_event(KeyCode::KeyV, logo), true, false),
             Some(true)
         );
         assert_eq!(
-            classify_paste_keystroke_for_platform(&key_event(KeyCode::KeyV, ctrl), true),
+            classify_paste_keystroke_for_platform(&key_event(KeyCode::KeyV, ctrl), true, false),
             None
         );
 
-        // Shift+Insert works on both and indicates HAL does not emit TextInput.
+        // Shift+Insert: Wayland/macOS HAL does NOT emit TextInput (`Some(false)`),
+        // while Win32 HAL DOES emit TextInput (`Some(true)`).
         assert_eq!(
-            classify_paste_keystroke_for_platform(&key_event(KeyCode::Insert, shift), false),
+            classify_paste_keystroke_for_platform(&key_event(KeyCode::Insert, shift), false, false),
             Some(false)
         );
         assert_eq!(
-            classify_paste_keystroke_for_platform(&key_event(KeyCode::Insert, shift), true),
+            classify_paste_keystroke_for_platform(&key_event(KeyCode::Insert, shift), true, false),
             Some(false)
+        );
+        assert_eq!(
+            classify_paste_keystroke_for_platform(&key_event(KeyCode::Insert, shift), false, true),
+            Some(true)
         );
 
         // Alt modifier or key repeat is ignored.
         assert_eq!(
-            classify_paste_keystroke_for_platform(&key_event(KeyCode::KeyV, alt_ctrl), false),
+            classify_paste_keystroke_for_platform(&key_event(KeyCode::KeyV, alt_ctrl), false, false),
             None
         );
         let mut repeat = key_event(KeyCode::KeyV, ctrl);
         repeat.is_repeat = true;
-        assert_eq!(classify_paste_keystroke_for_platform(&repeat, false), None);
+        assert_eq!(classify_paste_keystroke_for_platform(&repeat, false, false), None);
     }
 
     #[test]

@@ -565,7 +565,7 @@ impl AppSettings {
                 Self::update_auto_download_images_description(cx, &self.view, enabled);
                 app_state.app_prefs.on_auto_download_images_changed(cx);
                 enqueue_popup_notification(
-                    "Updated automatic image download setting.",
+                    crate::i18n::tr("Updated automatic image download setting."),
                     PopupKind::Success,
                     Some(3.0),
                 );

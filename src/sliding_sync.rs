@@ -691,6 +691,9 @@ fn robrix_timeline_event_filter(
 pub enum ComposerSendOutcome {
     Queued,
     Failed,
+    /// Batch send failed after `usize` staged attachments had already been sent/queued;
+    /// the composer should drop those already-sent attachments before offering draft restore.
+    FailedAfterUploads(usize),
 }
 
 /// Wakes the UI even if the request is discarded before its worker runs.
@@ -716,7 +719,6 @@ impl Drop for ComposerSendCompletion {
 
 /// Trailing text message queued sequentially after staged attachments in [`MatrixRequest::SendComposerBatch`].
 pub struct TrailingTextMessage {
-    pub completion: ComposerSendCompletion,
     pub routing: Option<serde_json::Map<String, serde_json::Value>>,
     pub message: RoomMessageEventContent,
     pub replied_to: Option<Reply>,
@@ -1009,6 +1011,7 @@ pub enum MatrixRequest {
     /// Sequentially sends staged composer attachments (awaiting `SentEvent` per upload)
     /// and then an optional trailing text message (preserving `@Agent` turn ordering).
     SendComposerBatch {
+        completion: ComposerSendCompletion,
         timeline_kind: TimelineKind,
         uploads: Vec<(FileUploadAttemptId, AttachmentUpload)>,
         trailing_message: Option<TrailingTextMessage>,
@@ -2953,11 +2956,12 @@ async fn matrix_worker_task(
                 };
 
                 let _send_attachment_task = crate::account_session::spawn(async move {
-                    let _ = send_single_attachment(&timeline, &sender, upload_id, upload).await;
+                    let _ = send_single_attachment(&timeline, &sender, upload_id, upload, false).await;
                 });
             }
 
             MatrixRequest::SendComposerBatch {
+                completion,
                 timeline_kind,
                 uploads,
                 trailing_message,
@@ -2969,9 +2973,7 @@ async fn matrix_worker_task(
                         PopupKind::Error,
                         None,
                     );
-                    if let Some(tm) = trailing_message {
-                        tm.completion.finish(ComposerSendOutcome::Failed);
-                    }
+                    completion.finish(ComposerSendOutcome::FailedAfterUploads(0));
                     SignalToUI::set_ui_signal();
                     continue;
                 };
@@ -2987,9 +2989,7 @@ async fn matrix_worker_task(
                             PopupKind::Error,
                             None,
                         );
-                        if let Some(tm) = trailing_message.take() {
-                            tm.completion.finish(ComposerSendOutcome::Failed);
-                        }
+                        completion.finish(ComposerSendOutcome::FailedAfterUploads(0));
                         SignalToUI::set_ui_signal();
                         return;
                     }
@@ -3017,9 +3017,7 @@ async fn matrix_worker_task(
                                             PopupKind::Error,
                                             None,
                                         );
-                                        if let Some(tm) = trailing_message.take() {
-                                            tm.completion.finish(ComposerSendOutcome::Failed);
-                                        }
+                                        completion.finish(ComposerSendOutcome::FailedAfterUploads(0));
                                         SignalToUI::set_ui_signal();
                                         return;
                                     }
@@ -3031,9 +3029,7 @@ async fn matrix_worker_task(
                                         PopupKind::Error,
                                         None,
                                     );
-                                    if let Some(tm) = trailing_message.take() {
-                                        tm.completion.finish(ComposerSendOutcome::Failed);
-                                    }
+                                    completion.finish(ComposerSendOutcome::FailedAfterUploads(0));
                                     SignalToUI::set_ui_signal();
                                     return;
                                 }
@@ -3047,9 +3043,7 @@ async fn matrix_worker_task(
                                 PopupKind::Error,
                                 None,
                             );
-                            if let Some(tm) = trailing_message.take() {
-                                tm.completion.finish(ComposerSendOutcome::Failed);
-                            }
+                            completion.finish(ComposerSendOutcome::FailedAfterUploads(0));
                             SignalToUI::set_ui_signal();
                             return;
                         }
@@ -3057,14 +3051,14 @@ async fn matrix_worker_task(
 
                     // Send each staged attachment sequentially, awaiting `SentEvent` before
                     // moving on to the next attachment or the trailing text turn.
+                    let mut sent_uploads = 0usize;
                     for (upload_id, upload) in uploads {
-                        if !send_single_attachment(&timeline, &sender, upload_id, upload).await {
-                            if let Some(tm) = trailing_message.take() {
-                                tm.completion.finish(ComposerSendOutcome::Failed);
-                                SignalToUI::set_ui_signal();
-                            }
+                        if !send_single_attachment(&timeline, &sender, upload_id, upload, true).await {
+                            completion.finish(ComposerSendOutcome::FailedAfterUploads(sent_uploads));
+                            SignalToUI::set_ui_signal();
                             return;
                         }
+                        sent_uploads += 1;
                     }
 
                     // Only after every attachment is committed (or queued offline) do we send the trailing text.
@@ -3085,7 +3079,7 @@ async fn matrix_worker_task(
                                         PopupKind::Error,
                                         None,
                                     );
-                                    tm.completion.finish(ComposerSendOutcome::Failed);
+                                    completion.finish(ComposerSendOutcome::FailedAfterUploads(sent_uploads));
                                     SignalToUI::set_ui_signal();
                                     return;
                                 }
@@ -3095,7 +3089,7 @@ async fn matrix_worker_task(
                         };
                         match timeline.send_with_extra_content(content, tm.routing).await {
                             Ok(_send_handle) => {
-                                tm.completion.finish(ComposerSendOutcome::Queued);
+                                completion.finish(ComposerSendOutcome::Queued);
                                 log!("Queued trailing {r_or_m} for {timeline_kind}.");
                             }
                             Err(e) => {
@@ -3105,9 +3099,12 @@ async fn matrix_worker_task(
                                     PopupKind::Error,
                                     None,
                                 );
-                                tm.completion.finish(ComposerSendOutcome::Failed);
+                                completion.finish(ComposerSendOutcome::FailedAfterUploads(sent_uploads));
                             }
                         }
+                        SignalToUI::set_ui_signal();
+                    } else {
+                        completion.finish(ComposerSendOutcome::Queued);
                         SignalToUI::set_ui_signal();
                     }
                 });
@@ -6726,21 +6723,38 @@ async fn send_single_attachment(
     sender: &crate::timeline_updates::Sender,
     upload_id: FileUploadAttemptId,
     upload: AttachmentUpload,
+    in_batch: bool,
 ) -> bool {
     use matrix_sdk::attachment::{
         AttachmentInfo, BaseAudioInfo, BaseFileInfo, BaseImageInfo, BaseVideoInfo,
     };
     use matrix_sdk_ui::timeline::AttachmentConfig as TimelineAttachmentConfig;
 
+    let report_upload_error = |error: String, retryable_upload: Option<AttachmentUpload>| {
+        if in_batch {
+            enqueue_popup_notification(
+                format!("Failed to upload {}: {error}", upload.file_data.file_name()),
+                PopupKind::Error,
+                Some(6.0),
+            );
+            let _ = sender.send(TimelineUpdate::FileUploadComplete { upload_id });
+        } else {
+            let _ = sender.send(TimelineUpdate::FileUploadError {
+                upload_id,
+                error,
+                retryable_upload,
+            });
+        }
+        SignalToUI::set_ui_signal();
+    };
+
     let timeline_kind = upload.timeline_kind.clone();
     #[cfg(feature = "tsp")]
     if upload.sign_with_tsp {
-        let _ = sender.send(TimelineUpdate::FileUploadError {
-            upload_id,
-            error: "TSP-signed attachment uploads are not supported yet.".to_string(),
-            retryable_upload: None,
-        });
-        SignalToUI::set_ui_signal();
+        report_upload_error(
+            "TSP-signed attachment uploads are not supported yet.".to_string(),
+            None,
+        );
         return false;
     }
 
@@ -6768,23 +6782,16 @@ async fn send_single_attachment(
                 utils::format_decimal_file_size(upload.file_data.size),
                 utils::format_decimal_file_size(max_size),
             );
-            let _ = sender.send(TimelineUpdate::FileUploadError {
-                upload_id,
-                error,
-                retryable_upload: None,
-            });
-            SignalToUI::set_ui_signal();
+            report_upload_error(error, None);
             return false;
         }
 
         if let Err(e) = crate::room_encryption::confirmed_state(timeline.room()).await {
             error!("Could not check the encryption of {timeline_kind} before an upload: {e:?}");
-            let _ = sender.send(TimelineUpdate::FileUploadError {
-                upload_id,
-                error: format!("couldn't check whether this room is encrypted: {e}"),
-                retryable_upload: Some(upload.clone()),
-            });
-            SignalToUI::set_ui_signal();
+            report_upload_error(
+                format!("couldn't check whether this room is encrypted: {e}"),
+                Some(upload.clone()),
+            );
             return false;
         }
 
@@ -6795,12 +6802,7 @@ async fn send_single_attachment(
                     "Failed to read attachment {:?} for {timeline_kind}: {e:?}",
                     upload.file_data.path()
                 );
-                let _ = sender.send(TimelineUpdate::FileUploadError {
-                    upload_id,
-                    error: format!("couldn't read the file: {e}"),
-                    retryable_upload: Some(upload.clone()),
-                });
-                SignalToUI::set_ui_signal();
+                report_upload_error(format!("couldn't read the file: {e}"), Some(upload.clone()));
                 return false;
             }
         };
@@ -6873,12 +6875,7 @@ async fn send_single_attachment(
             .await
         {
             error!("Failed to send attachment to {timeline_kind}: {e:?}");
-            let _ = sender.send(TimelineUpdate::FileUploadError {
-                upload_id,
-                error: format!("{e}"),
-                retryable_upload: Some(upload.clone()),
-            });
-            SignalToUI::set_ui_signal();
+            report_upload_error(format!("{e}"), Some(upload.clone()));
             return false;
         }
         true
@@ -6889,6 +6886,10 @@ async fn send_single_attachment(
         Ok(false) => return false,
         Err(_) => {
             log!("Attachment upload task {upload_id:?} for {timeline_kind} was aborted.");
+            if in_batch {
+                let _ = sender.send(TimelineUpdate::FileUploadComplete { upload_id });
+                SignalToUI::set_ui_signal();
+            }
             return false;
         }
     }
