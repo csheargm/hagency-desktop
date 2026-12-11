@@ -104,7 +104,7 @@ futures-util = "0.3"
 hashbrown = { version = "0.16", features = ["raw-entry"] }
 htmlize = { version = "1.0.5", features = ["unescape"] }
 indexmap = "2.6.0"
-image = { version = "0.25.9", default-features = false, features = ["png", "jpeg"] }
+image = { version = "0.25.9", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
 pulldown-cmark = "0.13.0"
 libc = "0.2"
 mime = "0.3"

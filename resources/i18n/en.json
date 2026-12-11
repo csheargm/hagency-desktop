@@ -3502,5 +3502,20 @@
   "Untitled": "Untitled",
   "No rooms or spaces found.": "No rooms or spaces found.",
   "No matching rooms or spaces.": "No matching rooms or spaces.",
-  "Agents, resource pools and pending actions.": "Agents, resource pools and pending actions."
+  "Agents, resource pools and pending actions.": "Agents, resource pools and pending actions.",
+  "Reading image…": "Reading image…",
+  "You can attach up to {max} images per message.": "You can attach up to {max} images per message.",
+  "Send or remove your staged images before running a slash command.": "Send or remove your staged images before running a slash command.",
+  "Images & Media": "Images & Media",
+  "Automatically download images in chats": "Automatically download images in chats",
+  "Updated automatic image download setting.": "Updated automatic image download setting.",
+  "<ul><li>Currently: incoming images load automatically as compact thumbnails.</li></ul>": "<ul><li>Currently: incoming images load automatically as compact thumbnails.</li></ul>",
+  "<ul><li>Currently: incoming images wait until you click to load them. Cached images and your own uploads still appear automatically.</li></ul>": "<ul><li>Currently: incoming images wait until you click to load them. Cached images and your own uploads still appear automatically.</li></ul>",
+  "Small (84 pixels)": "Small (84 pixels)",
+  "Compact (112 pixels, default)": "Compact (112 pixels, default)",
+  "Large (220 pixels)": "Large (220 pixels)",
+  "Click to load image": "Click to load image",
+  "{size} • Click to load image": "{size} • Click to load image",
+  "Loading image…": "Loading image…",
+  "Image is too large to preview ({size})": "Image is too large to preview ({size})"
 }

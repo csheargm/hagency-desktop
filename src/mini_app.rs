@@ -382,7 +382,7 @@ impl MiniAppCardRef {
                         if loaded { inner.cover_key = key; }
                     }
                     MediaCacheEntry::Requested => fully_drawn = false,
-                    MediaCacheEntry::Failed(_) => {}
+                    MediaCacheEntry::NotCached | MediaCacheEntry::Failed(_) => {}
                 }
             }
         }

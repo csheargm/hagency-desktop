@@ -18,17 +18,23 @@
 //!
 
 use crate::theme::Snapshot as ThemeSnapshot;
-use crate::sliding_sync::{ComposerSendCompletion, ComposerSendOutcome};
+use crate::sliding_sync::{ComposerSendCompletion, ComposerSendOutcome, TrailingTextMessage};
 use std::{collections::VecDeque, sync::Arc};
 use makepad_widgets::*;
 use robius_speech::{NativeSpeechEvent, NativeSpeechSession, Replacement, SpeechErrorKind};
+use super::draft_attachment::{
+    DraftAttachmentAction, MAX_STAGED_ATTACHMENTS, StagedAttachment, classify_paste_keystroke,
+    extract_clipboard_image_sources, spawn_stage_clipboard_source,
+};
+#[cfg(target_os = "linux")]
+use super::draft_attachment::spawn_stage_linux_clipboard_fallback;
 use super::speech_input::{SpeechInput, SpeechPhase};
 use matrix_sdk::room::RoomMember;
 use matrix_sdk::room::reply::{EnforceThread, Reply};
 use ruma::events::room::message::AddMentions;
 use matrix_sdk_ui::timeline::{EmbeddedEvent, EventTimelineItem, TimelineEventItemId};
 use ruma::{events::room::message::{LocationMessageEventContent, MessageType, ReplyWithinThread, RoomMessageEventContent}, OwnedEventId, OwnedRoomId, OwnedTransactionId};
-use crate::{block_user_modal::{BlockUserModalAction, BlockUserRequest}, home::{editing_pane::{EditingPaneState, EditingPaneWidgetExt, EditingPaneWidgetRefExt}, location_preview::{LocationPreviewWidgetExt, LocationPreviewWidgetRefExt}, room_screen::{MessageAction, populate_preview_of_timeline_item}, rooms_list::RoomsListRef, tombstone_footer::{SuccessorRoomDetails, TombstoneFooterWidgetExt}, upload_progress::{UploadProgressViewWidgetRefExt, UploadState}}, join_leave_room_modal::{JoinLeaveModalKind, JoinLeaveRoomModalAction}, location::init_location_subscriber, profile::user_profile::{ShowUserProfileAction, UserProfile, UserProfileAndRoomId}, room::BasicRoomDetails, settings::app_preferences::{AppPreferencesAction, AppPreferencesGlobal}, shared::{avatar::{AvatarState, AvatarWidgetRefExt}, file_upload_modal::{AttachmentUpload, FileUploadAttemptId, PendingUpload, handle_picked_file, handle_picker_launch_errors, handle_pasted_image}, html_or_plaintext::HtmlOrPlaintextWidgetRefExt, mentionable_text_input::{MentionableTextInputWidgetExt, MentionableTextInputWidgetRefExt, MentionableTextInputState}, popup_list::{PopupKind, enqueue_popup_notification}, room_input_popup_menu::RoomInputPopupMenuAction, slash_commands::{SlashCommandAction, SlashCommandOutcome}}, sliding_sync::{MatrixRequest, TimelineKind, UserPowerLevels, submit_async_request}, utils};
+use crate::{block_user_modal::{BlockUserModalAction, BlockUserRequest}, home::{editing_pane::{EditingPaneState, EditingPaneWidgetExt, EditingPaneWidgetRefExt}, location_preview::{LocationPreviewWidgetExt, LocationPreviewWidgetRefExt}, room_screen::{MessageAction, populate_preview_of_timeline_item}, rooms_list::RoomsListRef, tombstone_footer::{SuccessorRoomDetails, TombstoneFooterWidgetExt}, upload_progress::{UploadProgressViewWidgetRefExt, UploadState}}, join_leave_room_modal::{JoinLeaveModalKind, JoinLeaveRoomModalAction}, location::init_location_subscriber, profile::user_profile::{ShowUserProfileAction, UserProfile, UserProfileAndRoomId}, room::BasicRoomDetails, settings::app_preferences::{AppPreferencesAction, AppPreferencesGlobal}, shared::{avatar::{AvatarState, AvatarWidgetRefExt}, file_upload_modal::{AttachmentUpload, FilePreview, FileUploadAttemptId, FileUploadMetadata, PendingUpload, handle_picked_file, handle_picker_launch_errors, next_file_upload_attempt_id}, html_or_plaintext::HtmlOrPlaintextWidgetRefExt, image_viewer::{ImageViewerAction, ImageViewerMetaData, LoadState}, mentionable_text_input::{MentionableTextInputWidgetExt, MentionableTextInputWidgetRefExt, MentionableTextInputState}, popup_list::{PopupKind, enqueue_popup_notification}, room_input_popup_menu::RoomInputPopupMenuAction, slash_commands::{SlashCommandAction, SlashCommandOutcome}}, sliding_sync::{MatrixRequest, TimelineKind, UserPowerLevels, submit_async_request}, utils};
 use crate::room::reply_preview::CollapsiblePreviewWidgetRefExt;
 use crate::home::editing_pane::EditingPaneRef;
 use crate::shared::mentionable_text_input::MentionableTextInputRef;
@@ -110,6 +116,56 @@ script_mod! {
             border_size: 1.0
             border_color: (RBX_STROKE_SOFT)
             border_radius: (RBX_RADIUS_SM)
+        }
+    }
+
+    // A single thumbnail chip in the inline draft attachment strip above the composer input.
+    mod.widgets.DraftAttachmentChip = RoundedView {
+        visible: false,
+        width: 60, height: 60,
+        flow: Overlay,
+        show_bg: true,
+        draw_bg +: {
+            color: (RBX_BG_HOVER)
+            border_radius: 6.0
+            border_size: 1.0
+            border_color: (RBX_STROKE_SOFT)
+        }
+
+        thumb_button := View {
+            width: Fill, height: Fill
+            padding: 2
+            cursor: MouseCursor.Hand
+            align: Align{x: 0.5, y: 0.5}
+
+            thumb := Image {
+                width: Fill, height: Fill
+                fit: ImageFit.Smallest
+                draw_bg +: { border_radius: 4.0 }
+            }
+        }
+
+        remove_overlay := View {
+            width: Fill, height: Fill
+            align: Align{x: 1.0, y: 0.0}
+            padding: 2
+
+            remove_button := RobrixIconButton {
+                width: 18, height: 18
+                padding: 0, spacing: 0
+                grab_key_focus: false
+                align: Align{x: 0.5, y: 0.5}
+                icon_walk: Walk{width: 10, height: 10}
+                text: ""
+                draw_icon +: { svg: (ICON_CLOSE), color: #fff }
+                draw_bg +: {
+                    color: #000000a8
+                    color_hover: #d93025e0
+                    color_down: #b3261ee0
+                    border_radius: 9.0
+                    border_size: 0.0
+                }
+            }
         }
     }
 
@@ -230,6 +286,39 @@ script_mod! {
                     emoji_party_button := mod.widgets.ComposerEmojiButton { text: "🎉" }
                     emoji_think_button := mod.widgets.ComposerEmojiButton { text: "🤔" }
                     emoji_clap_button := mod.widgets.ComposerEmojiButton { text: "👏" }
+                }
+
+                draft_attachment_strip := View {
+                    visible: false
+                    width: Fill, height: Fit
+                    flow: Flow.Right{wrap: true}
+                    align: Align{x: 0.0, y: 0.5}
+                    margin: Inset{left: 6, right: 6, top: 4, bottom: 2}
+                    spacing: 8
+
+                    draft_chip_0 := mod.widgets.DraftAttachmentChip {}
+                    draft_chip_1 := mod.widgets.DraftAttachmentChip {}
+                    draft_chip_2 := mod.widgets.DraftAttachmentChip {}
+                    draft_chip_3 := mod.widgets.DraftAttachmentChip {}
+                    draft_chip_4 := mod.widgets.DraftAttachmentChip {}
+                    draft_chip_5 := mod.widgets.DraftAttachmentChip {}
+                    draft_chip_6 := mod.widgets.DraftAttachmentChip {}
+                    draft_chip_7 := mod.widgets.DraftAttachmentChip {}
+
+                    draft_staging_spinner := View {
+                        visible: false
+                        width: Fit, height: 60
+                        flow: Right, align: Align{y: 0.5}, spacing: 6, padding: Inset{left: 4, right: 4}
+                        LoadingSpinner { width: 16, height: 16, draw_bg.color: (RBX_FG_SECONDARY) }
+                        Label {
+                            width: Fit, height: Fit
+                            draw_text +: {
+                                color: (RBX_FG_SECONDARY),
+                                text_style: REGULAR_TEXT { font_size: (11 * mod.widgets.RINX_TEXT_SCALE) }
+                            }
+                            text: #(crate::i18n::tr("Reading image…")) i18n_text: "Reading image…"
+                        }
+                    }
                 }
 
                 // Bottom row: message input (fill) + send button (right). This is the
@@ -467,8 +556,25 @@ pub struct RoomInputBar {
     #[rust] is_emoji_picker_expanded: bool,
     /// Children used on each input event or draw.
     #[rust] child_refs: Option<InputBarChildRefs>,
-    /// The clipboard read asked for by the latest paste keystroke in the composer.
-    #[rust] paste_request: Option<u64>,
+    /// Images pasted into this composer waiting to be sent alongside (or without) text.
+    #[rust] staged_attachments: Vec<StagedAttachment>,
+    /// Count of background clipboard-image staging jobs currently running.
+    #[rust] staging_in_flight: usize,
+    /// Monotonic paste sequence ID for correlating async clipboard staging results.
+    #[rust] next_paste_id: u64,
+    /// Pending clipboard read initiated by a paste keystroke in the composer.
+    #[rust] pending_paste: Option<PendingPaste>,
+    /// When an image paste arrived before the HAL's accompanying `Event::TextInput { was_paste: true }`,
+    /// swallow that single trailing text paste so file-path garbage does not pollute the draft.
+    #[rust] suppress_next_hal_text_paste: bool,
+}
+
+struct PendingPaste {
+    request: u64,
+    paste_id: u64,
+    hal_pastes_text: bool,
+    saw_hal_text_paste: bool,
+    saved_input_state: MentionableTextInputState,
 }
 
 struct PendingComposerSend {
@@ -481,6 +587,7 @@ struct ComposerDraft {
     sign_with_tsp: bool,
     input: MentionableTextInputState,
     replying_to: Option<(EventTimelineItem, EmbeddedEvent)>,
+    staged_attachments: Vec<StagedAttachment>,
 }
 
 #[derive(Clone)]
@@ -525,6 +632,7 @@ impl ScriptHook for RoomInputBar {
         }
         if apply.is_script_reapply() {
             vm.with_cx_mut(|cx| {
+                self.sync_draft_attachment_strip(cx);
                 self.enable_send_message_button(cx, self.is_send_enabled);
                 self.update_send_status(cx);
             });
@@ -591,27 +699,88 @@ impl Widget for RoomInputBar {
             _ => {}
         }
 
+        // Handle clicks on staged draft attachment chip thumbnails to open ImageViewer preview.
+        for idx in 0..self.staged_attachments.len().min(MAX_STAGED_ATTACHMENTS) {
+            let thumb_area = self.view.view(cx, draft_chip_thumb_button_ids(idx)).area();
+            let remove_rect = self.view.button(cx, draft_chip_remove_button_ids(idx)).area().rect(cx);
+            match event.hits(cx, thumb_area) {
+                Hit::FingerUp(fe)
+                    if fe.is_over
+                        && fe.is_primary_hit()
+                        && fe.was_tap()
+                        && !remove_rect.contains(fe.abs) =>
+                {
+                    if let Some(att) = self.staged_attachments.get(idx) {
+                        cx.action(ImageViewerAction::Show(LoadState::Loading(
+                            None,
+                            Some(ImageViewerMetaData {
+                                avatar_parameter: None,
+                                timestamp: None,
+                                image_name: att.filename.clone(),
+                                image_file_size: att.size,
+                                downloadable: None,
+                            }),
+                        )));
+                        cx.action(ImageViewerAction::Show(LoadState::Loaded(Arc::clone(
+                            &att.preview_bytes,
+                        ))));
+                    }
+                    break;
+                }
+                _ => {}
+            }
+        }
+
         if let Event::Actions(actions) = event {
             self.handle_actions(cx, actions);
         }
 
-        // A paste keystroke in the composer. Pasted text is the text input's own
-        // business; here we also ask what else the clipboard holds, so that an
-        // image (a screen capture, say) can be attached.
-        if let Event::KeyDown(KeyEvent { key_code: KeyCode::KeyV, modifiers, is_repeat: false, .. }) = event
-            && modifiers.is_primary()
-            && !modifiers.alt
-        {
-            let input = self.child_refs(cx).mentionable_text_input.text_input_ref();
-            if cx.has_key_focus(input.area()) {
-                self.paste_request = Some(cx.read_clipboard());
+        // Composer paste handling: capture paste shortcuts (Ctrl+V, Cmd+V, Linux Super+V,
+        // Shift+Insert), snapshot input state before HAL text paste arrives, and handle
+        // rollback/suppression when the clipboard contains an image alongside file-path text.
+        match event {
+            Event::KeyDown(ke) => {
+                if let Some(hal_pastes_text) = classify_paste_keystroke(ke) {
+                    let refs = self.child_refs(cx).clone();
+                    let input = refs.mentionable_text_input.text_input_ref();
+                    if cx.has_key_focus(input.area())
+                        && refs.input_bar.visible()
+                        && !refs.editing_pane.is_currently_shown(cx)
+                    {
+                        self.suppress_next_hal_text_paste = false;
+                        self.next_paste_id = self.next_paste_id.saturating_add(1);
+                        let saved_input_state = refs.mentionable_text_input.save_state();
+                        self.pending_paste = Some(PendingPaste {
+                            request: cx.read_clipboard(),
+                            paste_id: self.next_paste_id,
+                            hal_pastes_text,
+                            saw_hal_text_paste: false,
+                            saved_input_state,
+                        });
+                    }
+                } else {
+                    self.suppress_next_hal_text_paste = false;
+                }
             }
-        }
-        if let Event::Clipboard(reply) = event
-            && self.paste_request == Some(reply.request)
-        {
-            self.paste_request = None;
-            self.attach_pasted_image(cx, &reply.content);
+            Event::MouseDown(_) => {
+                self.suppress_next_hal_text_paste = false;
+            }
+            Event::TextInput(te) if te.was_paste => {
+                if self.suppress_next_hal_text_paste {
+                    self.suppress_next_hal_text_paste = false;
+                    return;
+                }
+                if let Some(pending) = self.pending_paste.as_mut() {
+                    pending.saw_hal_text_paste = true;
+                }
+            }
+            Event::Clipboard(reply)
+                if self.pending_paste.as_ref().map(|p| p.request) == Some(reply.request) =>
+            {
+                let pending = self.pending_paste.take().unwrap();
+                self.handle_clipboard_reply(cx, pending, &reply.content);
+            }
+            _ => {}
         }
 
         self.view.handle_event(cx, event, scope);
@@ -927,15 +1096,74 @@ impl RoomInputBar {
                 text_input.set_submit_on_enter(*v);
                 continue;
             }
+            // Handle off-thread clipboard image staging results for this composer instance.
+            if let Some(DraftAttachmentAction::Staged {
+                epoch,
+                bar_uid,
+                paste_id: _,
+                result,
+            }) = action.downcast_ref()
+                && *epoch == crate::account_session::epoch()
+                && *bar_uid == self.widget_uid()
+            {
+                self.staging_in_flight = self.staging_in_flight.saturating_sub(1);
+                match result {
+                    Ok(items) => {
+                        let mut overflowed = false;
+                        for item in items {
+                            if self.staged_attachments.len() < MAX_STAGED_ATTACHMENTS {
+                                self.staged_attachments.push(item.clone());
+                            } else {
+                                overflowed = true;
+                            }
+                        }
+                        if overflowed {
+                            enqueue_popup_notification(
+                                crate::i18n::format(
+                                    "You can attach up to {max} images per message.",
+                                    &[("max", MAX_STAGED_ATTACHMENTS.to_string())],
+                                ),
+                                PopupKind::Warning,
+                                Some(4.0),
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        enqueue_popup_notification(err.clone(), PopupKind::Error, Some(5.0));
+                    }
+                }
+                self.sync_draft_attachment_strip(cx);
+                self.refresh_send_button_enabled(cx);
+                text_input.set_key_focus(cx);
+            }
         }
 
-        // Clear the replying-to preview pane if the "cancel reply" button was clicked
-        // or if the `Escape` key was pressed within the message input box.
-        if refs.cancel_reply_button.clicked(actions)
-            || text_input.escaped(actions)
-        {
+        // Handle remove ("×") clicks on staged draft attachment chips.
+        for idx in 0..self.staged_attachments.len().min(MAX_STAGED_ATTACHMENTS) {
+            if self.view.button(cx, draft_chip_remove_button_ids(idx)).clicked(actions) {
+                self.staged_attachments.remove(idx);
+                self.sync_draft_attachment_strip(cx);
+                self.refresh_send_button_enabled(cx);
+                text_input.set_key_focus(cx);
+                break;
+            }
+        }
+
+        // Clear the replying-to preview pane if the "cancel reply" button was clicked,
+        // or on `Escape`: clear reply first, else clear staged draft attachments.
+        if refs.cancel_reply_button.clicked(actions) {
             self.clear_replying_to(cx);
             self.redraw(cx);
+        } else if text_input.escaped(actions) {
+            if self.replying_to.is_some() {
+                self.clear_replying_to(cx);
+                self.redraw(cx);
+            } else if !self.staged_attachments.is_empty() {
+                self.staged_attachments.clear();
+                self.sync_draft_attachment_strip(cx);
+                self.refresh_send_button_enabled(cx);
+                self.redraw(cx);
+            }
         }
 
         // Everything below here requires the current room/thread kind.
@@ -1059,13 +1287,27 @@ impl RoomInputBar {
 
         // Handle the send message button being clicked, or a `Returned` action
         // from the message text input, which already respects the user's app setting.
-        if can_post && (
-            refs.send_message_button.clicked(actions)
-            || text_input.returned(actions).is_some()
-        ) {
+        let send_on_enter = cx.global::<AppPreferencesGlobal>().0.send_on_enter;
+        let returned = text_input.returned(actions).is_some()
+            || text_input.key_down_unhandled(actions).is_some_and(|ke| {
+                matches!(ke.key_code, KeyCode::ReturnKey | KeyCode::NumpadEnter)
+                    && !ke.modifiers.alt
+                    && if send_on_enter {
+                        !ke.modifiers.shift && !ke.modifiers.control && !ke.modifiers.logo
+                    } else {
+                        ke.modifiers.is_primary() && !ke.modifiers.shift
+                    }
+            });
+
+        if can_post
+            && self.staging_in_flight == 0
+            && (refs.send_message_button.clicked(actions) || returned)
+        {
             self.cancel_dictation(cx);
             let entered_text = mentionable_text_input.text().trim().to_string();
-            if !entered_text.is_empty() {
+            let has_staged = !self.staged_attachments.is_empty();
+
+            if !entered_text.is_empty() && !has_staged {
                 match mentionable_text_input.parse_input(&entered_text) {
                     SlashCommandOutcome::Message(message) => {
                         let settings = crate::agent_access::current();
@@ -1073,28 +1315,7 @@ impl RoomInputBar {
                             Ok(routing) => routing,
                             Err(error) => {enqueue_popup_notification(error, PopupKind::Error, Some(5.0)); return;}
                         };
-                        let replied_to = self.replying_to.as_ref().and_then(|(event_tl_item, _emb)|
-                            event_tl_item.event_id().map(|event_id| {
-                                let enforce_thread = if timeline_kind.thread_root_event_id().is_some() {
-                                    EnforceThread::Threaded(ReplyWithinThread::Yes)
-                                } else {
-                                    EnforceThread::MaybeThreaded
-                                };
-                                Reply {
-                                    event_id: event_id.to_owned(),
-                                    enforce_thread,
-                                    add_mentions: AddMentions::Yes,
-                                }
-                            })
-                        ).or_else(||
-                            timeline_kind.thread_root_event_id().map(|thread_root_event_id|
-                                Reply {
-                                    event_id: thread_root_event_id.clone(),
-                                    enforce_thread: EnforceThread::Threaded(ReplyWithinThread::No),
-                                    add_mentions: AddMentions::No,
-                                }
-                            )
-                        );
+                        let replied_to = self.build_reply_metadata(&timeline_kind);
                         let completion = self.track_composer_send(cx, &mentionable_text_input);
                         submit_async_request(MatrixRequest::SendMessage {
                             completion: Some(completion),
@@ -1120,6 +1341,134 @@ impl RoomInputBar {
                         enqueue_popup_notification(error, PopupKind::Error, Some(8.0));
                     }
                 }
+            } else if entered_text.is_empty() && has_staged {
+                if !self.check_if_upload_in_progress() {
+                    #[cfg(feature = "tsp")]
+                    let sign_with_tsp = self.is_tsp_signing_enabled(cx);
+                    #[cfg(feature = "tsp")]
+                    if sign_with_tsp {
+                        enqueue_popup_notification(
+                            "TSP-signed attachment uploads are not supported yet.",
+                            PopupKind::Warning,
+                            Some(5.0),
+                        );
+                        return;
+                    }
+                    let first_in_reply_to = self
+                        .replying_to
+                        .as_ref()
+                        .and_then(|(event_tl_item, _)| event_tl_item.event_id().map(ToOwned::to_owned));
+                    let staged = std::mem::take(&mut self.staged_attachments);
+                    let uploads = staged
+                        .into_iter()
+                        .enumerate()
+                        .map(|(idx, att)| {
+                            let upload_id = next_file_upload_attempt_id();
+                            let upload = AttachmentUpload {
+                                timeline_kind: timeline_kind.clone(),
+                                file_data: FileUploadMetadata {
+                                    source: att.source,
+                                    caption: None,
+                                    mime_type: att.mime_type,
+                                    preview: FilePreview::None,
+                                    size: att.size,
+                                },
+                                in_reply_to: if idx == 0 { first_in_reply_to.clone() } else { None },
+                                #[cfg(feature = "tsp")]
+                                sign_with_tsp: false,
+                            };
+                            (upload_id, upload)
+                        })
+                        .collect();
+
+                    self.clear_replying_to(cx);
+                    self.sync_draft_attachment_strip(cx);
+                    self.enable_send_message_button(cx, false);
+                    text_input.set_key_focus(cx);
+                    submit_async_request(MatrixRequest::SendComposerBatch {
+                        timeline_kind: timeline_kind.clone(),
+                        uploads,
+                        trailing_message: None,
+                    });
+                }
+            } else if !entered_text.is_empty() && has_staged {
+                match mentionable_text_input.parse_input(&entered_text) {
+                    SlashCommandOutcome::Message(message) => {
+                        if self.check_if_upload_in_progress() {
+                            return;
+                        }
+                        let settings = crate::agent_access::current();
+                        let routing = match crate::agent_access::routing::directives(
+                            &settings,
+                            crate::sliding_sync::current_user_id().as_deref(),
+                            timeline_kind.room_id(),
+                            cx.get_global::<RoomsListRef>()
+                                .is_direct_room(timeline_kind.room_id())
+                                .unwrap_or(false),
+                            &message,
+                            self.replying_to.as_ref().map(|(event, _)| event.sender()),
+                        ) {
+                            Ok(routing) => routing,
+                            Err(error) => {
+                                enqueue_popup_notification(error, PopupKind::Error, Some(5.0));
+                                return;
+                            }
+                        };
+                        let replied_to = self.build_reply_metadata(&timeline_kind);
+                        #[cfg(feature = "tsp")]
+                        let sign_with_tsp = self.is_tsp_signing_enabled(cx);
+                        let completion = self.track_composer_send(cx, &mentionable_text_input);
+                        let staged = std::mem::take(&mut self.staged_attachments);
+                        let uploads = staged
+                            .into_iter()
+                            .map(|att| {
+                                let upload_id = next_file_upload_attempt_id();
+                                let upload = AttachmentUpload {
+                                    timeline_kind: timeline_kind.clone(),
+                                    file_data: FileUploadMetadata {
+                                        source: att.source,
+                                        caption: None,
+                                        mime_type: att.mime_type,
+                                        preview: FilePreview::None,
+                                        size: att.size,
+                                    },
+                                    in_reply_to: None,
+                                    #[cfg(feature = "tsp")]
+                                    sign_with_tsp: false,
+                                };
+                                (upload_id, upload)
+                            })
+                            .collect();
+
+                        self.clear_replying_to(cx);
+                        mentionable_text_input.set_text(cx, "");
+                        self.sync_draft_attachment_strip(cx);
+                        self.enable_send_message_button(cx, false);
+                        text_input.set_key_focus(cx);
+                        submit_async_request(MatrixRequest::SendComposerBatch {
+                            timeline_kind: timeline_kind.clone(),
+                            uploads,
+                            trailing_message: Some(TrailingTextMessage {
+                                completion,
+                                routing,
+                                message,
+                                replied_to,
+                                #[cfg(feature = "tsp")]
+                                sign_with_tsp,
+                            }),
+                        });
+                    }
+                    SlashCommandOutcome::Action(_) => {
+                        enqueue_popup_notification(
+                            crate::i18n::tr("Send or remove your staged images before running a slash command."),
+                            PopupKind::Warning,
+                            Some(5.0),
+                        );
+                    }
+                    SlashCommandOutcome::Error(error) => {
+                        enqueue_popup_notification(error, PopupKind::Error, Some(8.0));
+                    }
+                }
             }
         }
 
@@ -1133,14 +1482,15 @@ impl RoomInputBar {
         }
         // Only restyle the button when its enabled state actually changes,
         // not on every actions pass.
-        let should_enable = !is_text_input_empty;
+        let has_staged_attachments = !self.staged_attachments.is_empty();
+        let should_enable = (!is_text_input_empty || has_staged_attachments) && self.staging_in_flight == 0;
         if should_enable != self.is_send_enabled {
             self.enable_send_message_button(cx, should_enable);
         }
 
         // Handle the user pressing the up arrow in an empty message input box
         // to edit their latest sent message.
-        if can_post && is_text_input_empty {
+        if can_post && is_text_input_empty && self.staged_attachments.is_empty() {
             if let Some(KeyEvent {
                 key_code: KeyCode::ArrowUp,
                 modifiers: KeyModifiers { shift: false, control: false, alt: false, logo: false },
@@ -1298,6 +1648,32 @@ impl RoomInputBar {
         self.redraw(cx);
     }
 
+    fn build_reply_metadata(&self, timeline_kind: &TimelineKind) -> Option<Reply> {
+        self.replying_to
+            .as_ref()
+            .and_then(|(event_tl_item, _emb)| {
+                event_tl_item.event_id().map(|event_id| {
+                    let enforce_thread = if timeline_kind.thread_root_event_id().is_some() {
+                        EnforceThread::Threaded(ReplyWithinThread::Yes)
+                    } else {
+                        EnforceThread::MaybeThreaded
+                    };
+                    Reply {
+                        event_id: event_id.to_owned(),
+                        enforce_thread,
+                        add_mentions: AddMentions::Yes,
+                    }
+                })
+            })
+            .or_else(|| {
+                timeline_kind.thread_root_event_id().map(|thread_root_event_id| Reply {
+                    event_id: thread_root_event_id.clone(),
+                    enforce_thread: EnforceThread::Threaded(ReplyWithinThread::No),
+                    add_mentions: AddMentions::No,
+                })
+            })
+    }
+
     fn track_composer_send(
         &mut self,
         cx: &mut Cx,
@@ -1313,6 +1689,7 @@ impl RoomInputBar {
                 sign_with_tsp,
                 input: input.save_state(),
                 replying_to: self.replying_to.take(),
+                staged_attachments: self.staged_attachments.clone(),
             },
         });
         self.view.label(cx, ids!(pending_send_notice)).set_visible(cx, true);
@@ -1351,7 +1728,7 @@ impl RoomInputBar {
 
     fn restore_next_draft(&mut self, cx: &mut Cx, kind: &TimelineKind) {
         let input = self.mentionable_text_input(cx, ids!(mentionable_text_input));
-        if !input.text().is_empty() || self.replying_to.is_some() {
+        if !input.text().is_empty() || self.replying_to.is_some() || !self.staged_attachments.is_empty() {
             enqueue_popup_notification(crate::i18n::tr("Finish or clear your current draft before restoring another."),
                 PopupKind::Info, Some(5.0));
             return;
@@ -1363,7 +1740,9 @@ impl RoomInputBar {
             if let Some(reply) = draft.replying_to {
                 self.show_replying_to(cx, reply, kind, true);
             }
-            self.enable_send_message_button(cx, true);
+            self.staged_attachments = draft.staged_attachments;
+            self.sync_draft_attachment_strip(cx);
+            self.refresh_send_button_enabled(cx);
             self.update_send_status(cx);
             self.redraw(cx);
         }
@@ -1511,6 +1890,9 @@ impl RoomInputBar {
             self.editing_pane(cx, ids!(editing_pane)).force_reset_hide(cx);
             self.was_replying_preview_visible = false;
             self.clear_replying_to(cx);
+            self.staged_attachments.clear();
+            self.staging_in_flight = 0;
+            self.sync_draft_attachment_strip(cx);
             self.view.location_preview(cx, ids!(location_preview)).clear();
         }
 
@@ -1634,44 +2016,135 @@ impl RoomInputBar {
         );
     }
 
-    /// Offers an image pasted into the composer as an attachment, through the
-    /// same confirmation modal a picked file gets.
+    /// Updates visibility and textures of the inline `draft_attachment_strip` chips and spinner.
+    fn sync_draft_attachment_strip(&mut self, cx: &mut Cx) {
+        let show_strip = !self.staged_attachments.is_empty() || self.staging_in_flight > 0;
+        self.view.view(cx, ids!(draft_attachment_strip)).set_visible(cx, show_strip);
+        self.view
+            .view(cx, ids!(draft_attachment_strip.draft_staging_spinner))
+            .set_visible(cx, self.staging_in_flight > 0);
+
+        for idx in 0..MAX_STAGED_ATTACHMENTS {
+            let chip = self.view.view(cx, draft_chip_ids(idx));
+            let thumb = self.view.image(cx, draft_chip_thumb_ids(idx));
+            if let Some(att) = self.staged_attachments.get(idx) {
+                chip.set_visible(cx, true);
+                let cache_key = format!("draft-chip-{}", att.id);
+                let _ = utils::load_image_with_cache_key(
+                    &thumb,
+                    cx,
+                    std::path::Path::new(&cache_key),
+                    Arc::clone(&att.thumb_png),
+                );
+            } else {
+                chip.set_visible(cx, false);
+                crate::memory_budget::release_image(cx, &thumb);
+            }
+        }
+        self.redraw(cx);
+    }
+
+    fn refresh_send_button_enabled(&mut self, cx: &mut Cx) {
+        let is_text_empty = self
+            .child_refs(cx)
+            .mentionable_text_input
+            .text_input_ref()
+            .text()
+            .is_empty();
+        let should_enable =
+            (!is_text_empty || !self.staged_attachments.is_empty()) && self.staging_in_flight == 0;
+        if should_enable != self.is_send_enabled {
+            self.enable_send_message_button(cx, should_enable);
+        }
+    }
+
+    /// Processes a completed `Event::Clipboard` read for a pending composer paste.
     ///
-    /// Does nothing when the clipboard also holds text: that paste already went
-    /// into the text input, and one keystroke should not do two things.
-    fn attach_pasted_image(
+    /// Prioritizes images (`content.image`, image paths in `content.files`, `file://` image URIs
+    /// in `content.text`, and Linux non-PNG fallback) and rolls back/suppresses accompanying
+    /// file-path text without breaking ordinary pure-text paste.
+    fn handle_clipboard_reply(
         &mut self,
         cx: &mut Cx,
+        pending: PendingPaste,
         content: &makepad_widgets::makepad_platform::clipboard_read::ClipboardContent,
     ) {
-        if content.text.as_deref().is_some_and(|text| !text.is_empty()) {
-            return;
-        }
-        let Some(image) = content.image.clone() else { return };
-        let Some(timeline_kind) = self.timeline_kind.clone() else { return };
         let refs = self.child_refs(cx).clone();
-        if !refs.input_bar.visible() || refs.editing_pane.is_currently_shown(cx) {
+        let mentionable_text_input = refs.mentionable_text_input;
+        let text_input = mentionable_text_input.text_input_ref();
+
+        if let Some(source) = extract_clipboard_image_sources(content) {
+            if !refs.input_bar.visible()
+                || refs.editing_pane.is_currently_shown(cx)
+                || self.timeline_kind.is_none()
+            {
+                return;
+            }
+            // Roll back or suppress any accompanying file path/URI pasted by the HAL.
+            if pending.saw_hal_text_paste {
+                mentionable_text_input.restore_state(cx, pending.saved_input_state);
+            } else if pending.hal_pastes_text
+                && content.text.as_deref().is_some_and(|t| !t.is_empty())
+            {
+                self.suppress_next_hal_text_paste = true;
+            }
+
+            let remaining = MAX_STAGED_ATTACHMENTS.saturating_sub(self.staged_attachments.len());
+            if remaining == 0 {
+                enqueue_popup_notification(
+                    crate::i18n::format(
+                        "You can attach up to {max} images per message.",
+                        &[("max", MAX_STAGED_ATTACHMENTS.to_string())],
+                    ),
+                    PopupKind::Warning,
+                    Some(4.0),
+                );
+                text_input.set_key_focus(cx);
+                return;
+            }
+
+            self.staging_in_flight = self.staging_in_flight.saturating_add(1);
+            self.sync_draft_attachment_strip(cx);
+            self.refresh_send_button_enabled(cx);
+            spawn_stage_clipboard_source(
+                crate::account_session::epoch(),
+                self.widget_uid(),
+                pending.paste_id,
+                source,
+                remaining,
+            );
+            text_input.set_key_focus(cx);
             return;
         }
-        if self.check_if_upload_in_progress() {
+
+        // Linux non-PNG fallback (Wayland `wl-paste` / X11 `arboard`) when Makepad's PNG-only
+        // clipboard read returned no image and no text.
+        #[cfg(target_os = "linux")]
+        if content.text.is_none()
+            && refs.input_bar.visible()
+            && !refs.editing_pane.is_currently_shown(cx)
+            && self.timeline_kind.is_some()
+        {
+            self.staging_in_flight = self.staging_in_flight.saturating_add(1);
+            self.sync_draft_attachment_strip(cx);
+            self.refresh_send_button_enabled(cx);
+            spawn_stage_linux_clipboard_fallback(
+                crate::account_session::epoch(),
+                self.widget_uid(),
+                pending.paste_id,
+            );
+            text_input.set_key_focus(cx);
             return;
         }
-        let in_reply_to = self.replying_to
-            .as_ref()
-            .and_then(|(event_tl_item, _embedded_event)| event_tl_item.event_id().map(ToOwned::to_owned));
-        #[cfg(feature = "tsp")]
-        let sign_with_tsp = self.is_tsp_signing_enabled(cx);
-        let epoch = crate::account_session::epoch();
-        // Encoding and writing the image must stay off the UI thread.
-        std::thread::spawn(move || handle_pasted_image(epoch, image, move |file_data| {
-            Ok(PendingUpload::Attachment(AttachmentUpload {
-                timeline_kind,
-                file_data,
-                in_reply_to,
-                #[cfg(feature = "tsp")]
-                sign_with_tsp,
-            }))
-        }));
+
+        // Pure text paste via Shift+Insert (where Wayland HAL does not emit Event::TextInput).
+        if !pending.saw_hal_text_paste
+            && !pending.hal_pastes_text
+            && let Some(text) = content.text.as_deref().filter(|t| !t.is_empty())
+        {
+            mentionable_text_input.insert_at_cursor(cx, text);
+            self.refresh_send_button_enabled(cx);
+        }
     }
 
     fn upload_picker_callback(
@@ -1832,12 +2305,16 @@ impl RoomInputBarRef {
         let saved = RoomInputBarState {
             pending_sends: std::mem::take(&mut inner.pending_sends),
             unsent_drafts: std::mem::take(&mut inner.unsent_drafts),
+            staged_attachments: std::mem::take(&mut inner.staged_attachments),
             was_replying_preview_visible: inner.was_replying_preview_visible,
             replying_to: inner.replying_to.clone(),
             editing_pane_state: inner.child_by_path(ids!(editing_pane)).as_editing_pane().save_state(),
             mentionable_input_state: inner.child_by_path(ids!(input_bar.mentionable_text_input)).as_mentionable_text_input().save_state(),
             upload: inner.child_by_path(ids!(upload_progress_view)).as_upload_progress_view().save_state(),
         };
+        inner.staging_in_flight = 0;
+        inner.pending_paste = None;
+        inner.suppress_next_hal_text_paste = false;
         if let Some(speech) = &inner.speech {
             speech.cancel();
         }
@@ -1862,6 +2339,7 @@ impl RoomInputBarRef {
         let RoomInputBarState {
             pending_sends,
             unsent_drafts,
+            staged_attachments,
             was_replying_preview_visible,
             mentionable_input_state,
             replying_to,
@@ -1870,6 +2348,10 @@ impl RoomInputBarRef {
         } = saved_state;
         inner.pending_sends = pending_sends;
         inner.unsent_drafts = unsent_drafts;
+        inner.staged_attachments = staged_attachments;
+        inner.staging_in_flight = 0;
+        inner.pending_paste = None;
+        inner.suppress_next_hal_text_paste = false;
         inner.update_send_status(cx);
 
         // Note: we do *not* restore the location preview state here; see `save_state()`.
@@ -1908,6 +2390,8 @@ impl RoomInputBarRef {
 
         // 5. Apply this room's tombstone state and the user's power levels.
         inner.update_room_state(cx, timeline_kind.room_id(), tombstone_info, user_power_levels);
+        inner.sync_draft_attachment_strip(cx);
+        inner.refresh_send_button_enabled(cx);
         inner.poll_pending_sends(cx);
     }
 
@@ -2010,6 +2494,7 @@ impl RoomInputBarRef {
 pub struct RoomInputBarState {
     unsent_drafts: VecDeque<ComposerDraft>,
     pending_sends: VecDeque<PendingComposerSend>,
+    staged_attachments: Vec<StagedAttachment>,
     /// Whether or not the `replying_preview` widget was shown.
     was_replying_preview_visible: bool,
     /// The state of the MentionableTextInput within this input bar.
@@ -2035,6 +2520,58 @@ enum ShowEditingPaneBehavior {
     RestoreExisting {
         editing_pane_state: EditingPaneState,
     },
+}
+
+fn draft_chip_ids(idx: usize) -> &'static [LiveId] {
+    match idx {
+        0 => ids!(draft_attachment_strip.draft_chip_0),
+        1 => ids!(draft_attachment_strip.draft_chip_1),
+        2 => ids!(draft_attachment_strip.draft_chip_2),
+        3 => ids!(draft_attachment_strip.draft_chip_3),
+        4 => ids!(draft_attachment_strip.draft_chip_4),
+        5 => ids!(draft_attachment_strip.draft_chip_5),
+        6 => ids!(draft_attachment_strip.draft_chip_6),
+        _ => ids!(draft_attachment_strip.draft_chip_7),
+    }
+}
+
+fn draft_chip_thumb_ids(idx: usize) -> &'static [LiveId] {
+    match idx {
+        0 => ids!(draft_attachment_strip.draft_chip_0.thumb_button.thumb),
+        1 => ids!(draft_attachment_strip.draft_chip_1.thumb_button.thumb),
+        2 => ids!(draft_attachment_strip.draft_chip_2.thumb_button.thumb),
+        3 => ids!(draft_attachment_strip.draft_chip_3.thumb_button.thumb),
+        4 => ids!(draft_attachment_strip.draft_chip_4.thumb_button.thumb),
+        5 => ids!(draft_attachment_strip.draft_chip_5.thumb_button.thumb),
+        6 => ids!(draft_attachment_strip.draft_chip_6.thumb_button.thumb),
+        _ => ids!(draft_attachment_strip.draft_chip_7.thumb_button.thumb),
+    }
+}
+
+fn draft_chip_thumb_button_ids(idx: usize) -> &'static [LiveId] {
+    match idx {
+        0 => ids!(draft_attachment_strip.draft_chip_0.thumb_button),
+        1 => ids!(draft_attachment_strip.draft_chip_1.thumb_button),
+        2 => ids!(draft_attachment_strip.draft_chip_2.thumb_button),
+        3 => ids!(draft_attachment_strip.draft_chip_3.thumb_button),
+        4 => ids!(draft_attachment_strip.draft_chip_4.thumb_button),
+        5 => ids!(draft_attachment_strip.draft_chip_5.thumb_button),
+        6 => ids!(draft_attachment_strip.draft_chip_6.thumb_button),
+        _ => ids!(draft_attachment_strip.draft_chip_7.thumb_button),
+    }
+}
+
+fn draft_chip_remove_button_ids(idx: usize) -> &'static [LiveId] {
+    match idx {
+        0 => ids!(draft_attachment_strip.draft_chip_0.remove_overlay.remove_button),
+        1 => ids!(draft_attachment_strip.draft_chip_1.remove_overlay.remove_button),
+        2 => ids!(draft_attachment_strip.draft_chip_2.remove_overlay.remove_button),
+        3 => ids!(draft_attachment_strip.draft_chip_3.remove_overlay.remove_button),
+        4 => ids!(draft_attachment_strip.draft_chip_4.remove_overlay.remove_button),
+        5 => ids!(draft_attachment_strip.draft_chip_5.remove_overlay.remove_button),
+        6 => ids!(draft_attachment_strip.draft_chip_6.remove_overlay.remove_button),
+        _ => ids!(draft_attachment_strip.draft_chip_7.remove_overlay.remove_button),
+    }
 }
 
 #[cfg(test)]
@@ -2118,5 +2655,182 @@ mod composer_send_tests {
         composer.restore_next_draft(&mut cx, &room);
         assert_eq!(input.text(), "/me second");
         assert!(composer.unsent_drafts.is_empty());
+    }
+
+    fn sample_png_bytes() -> Vec<u8> {
+        let img = ::image::RgbaImage::from_pixel(16, 16, ::image::Rgba([80, 160, 240, 255]));
+        let mut buf = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut buf, ::image::ImageFormat::Png).unwrap();
+        buf.into_inner()
+    }
+
+    fn new_test_input_bar(cx: &mut Cx) -> (RoomInputBarRef, TimelineKind) {
+        let bar = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+            vm.bx.captured_errors = Some(Vec::new());
+            let value = script_eval!(vm, { mod.widgets.RoomInputBar {} });
+            let widget = WidgetRef::script_from_value(vm, value);
+            let errors = vm.take_errors();
+            assert!(errors.is_empty(), "RoomInputBar script errors: {errors:?}");
+            widget.as_room_input_bar()
+        });
+        let room = TimelineKind::MainRoom {
+            room_id: ruma::room_id!("!paste-test:example.org").to_owned(),
+        };
+        bar.set_room_context(cx, WidgetUid(999), room.clone(), None);
+        bar.update_room_state(cx, room.room_id(), None, UserPowerLevels::all());
+        (bar, room)
+    }
+
+    #[test]
+    fn pasting_image_with_hal_text_paste_rolls_back_garbage_path_while_preserving_existing_mentions() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let (bar, _room) = new_test_input_bar(&mut cx);
+        let png = sample_png_bytes();
+
+        // Populate draft text with an @mention and focus the text input.
+        let (bar_uid, req_id, paste_id) = {
+            let mut composer = bar.borrow_mut().unwrap();
+            let refs = composer.child_refs(&mut cx).clone();
+            refs.mentionable_text_input.set_text(&mut cx, "@agent check this ");
+            let input = refs.mentionable_text_input.text_input_ref();
+            input.set_key_focus(&mut cx);
+
+            // Simulate Ctrl+V (or Cmd+V on macOS) keydown -> PendingPaste snapshots the draft.
+            let modifiers = if cfg!(target_vendor = "apple") {
+                KeyModifiers { logo: true, ..Default::default() }
+            } else {
+                KeyModifiers { control: true, ..Default::default() }
+            };
+            let key_down = Event::KeyDown(KeyEvent {
+                key_code: KeyCode::KeyV,
+                is_repeat: false,
+                modifiers,
+                time: 0.0,
+            });
+            composer.handle_event(&mut cx, &key_down, &mut Scope::empty());
+            let pending = composer.pending_paste.as_ref().expect("pending_paste should be set");
+            let req = pending.request;
+            let pid = pending.paste_id;
+
+            // Simulate the platform HAL pasting the unwanted file path text into TextInput.
+            // (In a headless Cx without a GPU draw pass, TextInput's area is Area::Empty so
+            // Event::TextInput alone won't hit TextInput; mirror the text mutation here while
+            // still routing Event::TextInput through RoomInputBar so saw_hal_text_paste flips.)
+            let text_paste = Event::TextInput(TextInputEvent {
+                input: "/tmp/shot.png".into(),
+                replace_last: false,
+                was_paste: true,
+                composition: None,
+                full_state_sync: None,
+                replace_range: None,
+            });
+            composer.handle_event(&mut cx, &text_paste, &mut Scope::empty());
+            refs.mentionable_text_input.insert_at_cursor(&mut cx, "/tmp/shot.png");
+            // Verify HAL pasted text landed before clipboard reply arrived.
+            assert!(refs.mentionable_text_input.text().contains("/tmp/shot.png"));
+
+            // Now deliver Event::Clipboard containing BOTH the PNG image and the file path text.
+            let clip_event = Event::Clipboard(
+                makepad_widgets::makepad_platform::clipboard_read::ClipboardEvent {
+                    request: req,
+                    content: Arc::new(
+                        makepad_widgets::makepad_platform::clipboard_read::ClipboardContent {
+                            supported: true,
+                            text: Some("/tmp/shot.png".into()),
+                            image: Some(
+                                makepad_widgets::makepad_platform::clipboard_read::ClipboardImage::Png(
+                                    Arc::new(png.clone()),
+                                ),
+                            ),
+                            files: Vec::new(),
+                        },
+                    ),
+                },
+            );
+            composer.handle_event(&mut cx, &clip_event, &mut Scope::empty());
+
+            // Garbage path must already be rolled back, keeping only the prior @mention text!
+            assert_eq!(refs.mentionable_text_input.text(), "@agent check this ");
+            assert_eq!(composer.staging_in_flight, 1);
+            (composer.widget_uid(), req, pid)
+        };
+        let _ = req_id;
+
+        // Deliver the staged attachment result back to RoomInputBar.
+        let staged = crate::room::draft_attachment::stage_encoded_image_bytes(
+            "shot.png".into(),
+            "image/png".into(),
+            png,
+        )
+        .unwrap();
+        let actions = cx.capture_actions(|cx| {
+            cx.action(DraftAttachmentAction::Staged {
+                epoch: crate::account_session::epoch(),
+                bar_uid,
+                paste_id,
+                result: Ok(vec![staged]),
+            });
+        });
+        {
+            let mut composer = bar.borrow_mut().unwrap();
+            composer.handle_actions(&mut cx, &actions);
+            let refs = composer.child_refs(&mut cx).clone();
+            assert_eq!(refs.mentionable_text_input.text(), "@agent check this ");
+            assert_eq!(composer.staged_attachments.len(), 1);
+            assert_eq!(composer.staging_in_flight, 0);
+            assert!(composer.is_send_enabled);
+            assert!(composer.view.view(&mut cx, ids!(draft_attachment_strip)).visible());
+            assert!(composer.view.view(&mut cx, draft_chip_ids(0)).visible());
+        }
+    }
+
+    #[test]
+    fn empty_text_with_staged_image_enables_send_and_submits_on_enter() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let (bar, _room) = new_test_input_bar(&mut cx);
+        let staged = crate::room::draft_attachment::stage_encoded_image_bytes(
+            "clip.png".into(),
+            "image/png".into(),
+            sample_png_bytes(),
+        )
+        .unwrap();
+
+        let text_input_uid = {
+            let mut composer = bar.borrow_mut().unwrap();
+            let bar_uid = composer.widget_uid();
+            composer.staging_in_flight = 1;
+            let actions = cx.capture_actions(|cx| {
+                cx.action(DraftAttachmentAction::Staged {
+                    epoch: crate::account_session::epoch(),
+                    bar_uid,
+                    paste_id: 1,
+                    result: Ok(vec![staged]),
+                });
+            });
+            composer.handle_actions(&mut cx, &actions);
+
+            let refs = composer.child_refs(&mut cx).clone();
+            assert!(refs.mentionable_text_input.text().is_empty());
+            assert_eq!(composer.staged_attachments.len(), 1);
+            assert!(composer.is_send_enabled);
+            refs.mentionable_text_input.text_input_ref().widget_uid()
+        };
+
+        // Simulate Enter (`TextInputAction::Returned("", ...)`) with empty text!
+        let return_actions = cx.capture_actions(|cx| {
+            cx.widget_action(
+                text_input_uid,
+                TextInputAction::Returned(String::new(), KeyModifiers::default()),
+            );
+        });
+        {
+            let mut composer = bar.borrow_mut().unwrap();
+            composer.handle_actions(&mut cx, &return_actions);
+            assert!(composer.staged_attachments.is_empty());
+            assert!(!composer.is_send_enabled);
+            assert!(!composer.view.view(&mut cx, ids!(draft_attachment_strip)).visible());
+        }
     }
 }

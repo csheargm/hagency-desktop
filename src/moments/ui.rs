@@ -858,7 +858,7 @@ impl MomentsPanel {
                 }
             }
             (MediaCacheEntry::Requested, _) => widget.show_text(cx, crate::i18n::tr("Loading photo…")),
-            (MediaCacheEntry::Failed(_), _) => {
+            (MediaCacheEntry::NotCached | MediaCacheEntry::Failed(_), _) => {
                 widget.show_text(cx, crate::i18n::tr("Photo unavailable · reopen to retry"))
             }
         }

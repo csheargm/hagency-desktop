@@ -817,7 +817,7 @@ impl Widget for RoomHistoryPanel {
                             }).is_err() {preview.show_text(cx, crate::i18n::tr("Preview unavailable. Download the image to view it."));}
                         }
                         (MediaCacheEntry::Requested, _) => preview.show_text(cx, crate::i18n::tr("Loading original photo…")),
-                        (MediaCacheEntry::Failed(_), _) => preview.show_text(cx, crate::i18n::tr("Could not load the photo. Download it or reopen to retry.")),
+                        (MediaCacheEntry::NotCached | MediaCacheEntry::Failed(_), _) => preview.show_text(cx, crate::i18n::tr("Could not load the photo. Download it or reopen to retry.")),
                     }
                 }
             }

@@ -18,6 +18,8 @@ pub struct MediaCacheValue {
 pub enum MediaCacheEntry {
     /// A request has been issued and we're waiting for it to complete.
     Requested,
+    /// Probed local cache only (`auto_download_images == false`) and not present on disk.
+    NotCached,
     /// The media has been successfully loaded from the server.
     Loaded(Arc<[u8]>),
     /// The media failed to load from the server with reqwest status code.
@@ -79,13 +81,8 @@ impl MediaCache {
     /// Tries to get the media from the cache, or submits an async request to fetch it.
     ///
     /// This method *does not* block or wait for the media to be fetched,
-    /// and will return `MediaCache::Requested` while the async request is in flight.
+    /// and will return `MediaCacheEntry::Requested` while the async request is in flight.
     /// If a request is already in flight, this will not issue a new redundant request.
-    ///
-    /// * If the `media_format` is requesting a thumbnail that is not yet in the cache,
-    ///   this function will fetch the thumbnail, and return the full-size image (if it exists).
-    /// * If the `media_format` is requesting a full-size image that is not yet in the cache,
-    ///   this function will fetch the full-size image, and return a thumbnail (if it exists).
     ///
     /// Returns a tuple of the media cache entry and the media format of that cached entry.
     pub fn try_get_media_or_fetch(
@@ -93,6 +90,22 @@ impl MediaCache {
         source: &MediaSource,
         requested_format: MediaFormat,
     ) -> (MediaCacheEntry, MediaFormat) {
+        self.try_get_media_or_fetch_with_policy(source, requested_format, true)
+    }
+
+    /// Policy-aware cache lookup/fetch.
+    ///
+    /// When `allow_network` is `false`, only local RAM and the SDK SQLite cache are probed
+    /// (zero HTTP requests). Missing entries settle as `MediaCacheEntry::NotCached`.
+    /// When `allow_network` is `true`, an existing `NotCached` entry is upgraded in-place to
+    /// `Requested` and fetched over the network.
+    pub fn try_get_media_or_fetch_with_policy(
+        &mut self,
+        source: &MediaSource,
+        requested_format: MediaFormat,
+        allow_network: bool,
+    ) -> (MediaCacheEntry, MediaFormat) {
+        let requested_format = crate::media_transport::canonical_format(source, &requested_format);
         let mxc_uri = media_source_mxc(source);
         self.clock = self.clock.saturating_add(1);
         if let Some(value) = self.cache.get_mut(mxc_uri) {
@@ -103,7 +116,11 @@ impl MediaCache {
         let entry_ref_to_fetch: MediaCacheEntryRef;
 
         if !self.cache.contains_key(mxc_uri) && self.cache.len() >= 128 {
-            return post_request_retval;
+            return if allow_network {
+                post_request_retval
+            } else {
+                (MediaCacheEntry::NotCached, requested_format)
+            };
         }
         let entry = self.cache.raw_entry_mut().from_key(mxc_uri);
 
@@ -112,38 +129,52 @@ impl MediaCache {
                 let value = occupied.get_mut();
                 match requested_format {
                     MediaFormat::Thumbnail(ref requested_mts) => {
+                        // If the full-size file is already loaded or in flight, reuse it directly
+                        // without issuing a redundant thumbnail fetch.
+                        if let Some(existing_file) = value.full_file.as_ref() {
+                            let state = existing_file.lock().unwrap().deref().clone();
+                            match state {
+                                MediaCacheEntry::Loaded(d) => {
+                                    return (MediaCacheEntry::Loaded(d), MediaFormat::File);
+                                }
+                                MediaCacheEntry::Requested => {
+                                    return (MediaCacheEntry::Requested, MediaFormat::File);
+                                }
+                                MediaCacheEntry::NotCached | MediaCacheEntry::Failed(_) => {}
+                            }
+                        }
                         if let Some((entry_ref, existing_mts)) = value.thumbnail.as_ref() {
-                            return (
-                                entry_ref.lock().unwrap().deref().clone(),
-                                MediaFormat::Thumbnail(existing_mts.clone()),
-                            );
+                            let mut guard = entry_ref.lock().unwrap();
+                            if allow_network && matches!(*guard, MediaCacheEntry::NotCached) {
+                                *guard = MediaCacheEntry::Requested;
+                                drop(guard);
+                                entry_ref_to_fetch = Arc::clone(entry_ref);
+                            } else {
+                                return (
+                                    guard.deref().clone(),
+                                    MediaFormat::Thumbnail(existing_mts.clone()),
+                                );
+                            }
                         } else {
-                            // Here, a thumbnail was requested but not found, so fetch it.
                             let entry_ref = Arc::new(Mutex::new(MediaCacheEntry::Requested));
                             value.thumbnail = Some((Arc::clone(&entry_ref), requested_mts.clone()));
-                            // If a full-size image is already loaded, return it.
-                            if let Some(existing_file) = value.full_file.as_ref() {
-                                if let MediaCacheEntry::Loaded(d) = existing_file.lock().unwrap().deref() {
-                                    post_request_retval = (
-                                        MediaCacheEntry::Loaded(Arc::clone(d)),
-                                        MediaFormat::File,
-                                    );
-                                }
-                            }
                             entry_ref_to_fetch = entry_ref;
                         }
                     }
                     MediaFormat::File => {
                         if let Some(entry_ref) = value.full_file.as_ref() {
-                            return (
-                                entry_ref.lock().unwrap().deref().clone(),
-                                MediaFormat::File,
-                            );
+                            let mut guard = entry_ref.lock().unwrap();
+                            if allow_network && matches!(*guard, MediaCacheEntry::NotCached) {
+                                *guard = MediaCacheEntry::Requested;
+                                drop(guard);
+                                entry_ref_to_fetch = Arc::clone(entry_ref);
+                            } else {
+                                return (guard.deref().clone(), MediaFormat::File);
+                            }
                         } else {
-                            // Here, a full-size image was requested but not found, so fetch it.
                             let entry_ref = Arc::new(Mutex::new(MediaCacheEntry::Requested));
                             value.full_file = Some(entry_ref.clone());
-                            // If a thumbnail is already loaded, return it.
+                            // If a thumbnail is already loaded, return it while the full file fetches.
                             if let Some((existing_thumbnail, existing_mts)) = value.thumbnail.as_ref() {
                                 if let MediaCacheEntry::Loaded(d) = existing_thumbnail.lock().unwrap().deref() {
                                     post_request_retval = (
@@ -176,16 +207,111 @@ impl MediaCache {
             }
         }
 
+        if allow_network {
+            sliding_sync::submit_async_request(MatrixRequest::FetchMedia {
+                media_request: MediaRequestParameters {
+                    source: source.clone(),
+                    format: requested_format,
+                },
+                on_fetched: insert_into_cache,
+                destination: entry_ref_to_fetch,
+                update_sender: self.timeline_update_sender.clone(),
+            });
+            post_request_retval
+        } else {
+            let media_request = MediaRequestParameters {
+                source: source.clone(),
+                format: requested_format.clone(),
+            };
+            let destination = entry_ref_to_fetch;
+            let update_sender = self.timeline_update_sender.clone();
+            let scope = MediaFetchScope::capture();
+            if let Some(client) = sliding_sync::get_client() {
+                crate::account_session::spawn(async move {
+                    let result =
+                        crate::media_transport::fetch_cache_only(&client, &media_request).await;
+                    insert_into_cache(&destination, media_request, result, update_sender, scope);
+                });
+                post_request_retval
+            } else {
+                *destination.lock().unwrap() = MediaCacheEntry::NotCached;
+                (MediaCacheEntry::NotCached, requested_format)
+            }
+        }
+    }
+
+    /// Explicitly fetches the full file (`MediaFormat::File`) over the network/cache,
+    /// upgrading any `NotCached` or `Failed` entry in-place. No-ops if already `Loaded` or `Requested`.
+    pub fn force_fetch_full_file(&mut self, source: &MediaSource) {
+        let mxc_uri = media_source_mxc(source);
+        self.clock = self.clock.saturating_add(1);
+        if let Some(value) = self.cache.get_mut(mxc_uri) {
+            value.last_used = self.clock;
+        }
+        self.trim(Some(mxc_uri));
+
+        let entry_ref_to_fetch = match self.cache.raw_entry_mut().from_key(mxc_uri) {
+            RawEntryMut::Occupied(mut occupied) => {
+                let value = occupied.get_mut();
+                if let Some(existing) = value.full_file.as_ref() {
+                    let mut guard = existing.lock().unwrap();
+                    if matches!(*guard, MediaCacheEntry::Loaded(_) | MediaCacheEntry::Requested) {
+                        return;
+                    }
+                    *guard = MediaCacheEntry::Requested;
+                    drop(guard);
+                    Arc::clone(existing)
+                } else {
+                    let entry_ref = Arc::new(Mutex::new(MediaCacheEntry::Requested));
+                    value.full_file = Some(Arc::clone(&entry_ref));
+                    entry_ref
+                }
+            }
+            RawEntryMut::Vacant(vacant) => {
+                let entry_ref = Arc::new(Mutex::new(MediaCacheEntry::Requested));
+                vacant.insert(
+                    mxc_uri.clone(),
+                    MediaCacheValue {
+                        full_file: Some(Arc::clone(&entry_ref)),
+                        thumbnail: None,
+                        last_used: self.clock,
+                    },
+                );
+                entry_ref
+            }
+        };
+
         sliding_sync::submit_async_request(MatrixRequest::FetchMedia {
             media_request: MediaRequestParameters {
                 source: source.clone(),
-                format: requested_format,
+                format: MediaFormat::File,
             },
             on_fetched: insert_into_cache,
             destination: entry_ref_to_fetch,
             update_sender: self.timeline_update_sender.clone(),
         });
-        post_request_retval
+    }
+
+    /// Returns the already-loaded full-file bytes in RAM for `source`, if available.
+    pub fn get_loaded_file(&self, source: &MediaSource) -> Option<Arc<[u8]>> {
+        let mxc_uri = media_source_mxc(source);
+        let value = self.cache.get(mxc_uri)?;
+        let entry_ref = value.full_file.as_ref()?;
+        match entry_ref.lock().unwrap().deref() {
+            MediaCacheEntry::Loaded(bytes) => Some(Arc::clone(bytes)),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` if fetching `source` as `MediaFormat::File` failed with `413 PAYLOAD_TOO_LARGE`.
+    pub fn is_failed_too_large(&self, source: &MediaSource) -> bool {
+        let mxc_uri = media_source_mxc(source);
+        let Some(value) = self.cache.get(mxc_uri) else { return false };
+        let Some(entry_ref) = value.full_file.as_ref() else { return false };
+        matches!(
+            *entry_ref.lock().unwrap(),
+            MediaCacheEntry::Failed(StatusCode::PAYLOAD_TOO_LARGE)
+        )
     }
 
     /// Removes all `Requested` and `Failed` entries from the media cache,
@@ -196,14 +322,20 @@ impl MediaCache {
     /// failed, leaving stale entries that permanently block re-fetching.
     pub fn clear_all_pending_and_failed_requests(&mut self) {
         self.cache.retain(|_, value| {
-            // Remove `Requested`/`Failed` sub-entries, keeping `Loaded` ones.
+            // Remove `Requested`/`Failed` sub-entries, keeping `Loaded` and `NotCached` ones.
             if let Some(ref entry_ref) = value.full_file {
-                if !matches!(*entry_ref.lock().unwrap(), MediaCacheEntry::Loaded(_)) {
+                if matches!(
+                    *entry_ref.lock().unwrap(),
+                    MediaCacheEntry::Requested | MediaCacheEntry::Failed(_)
+                ) {
                     value.full_file = None;
                 }
             }
             if let Some((ref entry_ref, _)) = value.thumbnail {
-                if !matches!(*entry_ref.lock().unwrap(), MediaCacheEntry::Loaded(_)) {
+                if matches!(
+                    *entry_ref.lock().unwrap(),
+                    MediaCacheEntry::Requested | MediaCacheEntry::Failed(_)
+                ) {
                     value.thumbnail = None;
                 }
             }
@@ -226,7 +358,7 @@ impl MediaCache {
                 match &*entry.lock().unwrap() {
                     MediaCacheEntry::Loaded(data) => size = size.saturating_add(data.len()),
                     MediaCacheEntry::Requested => pending = true,
-                    MediaCacheEntry::Failed(_) => {},
+                    MediaCacheEntry::NotCached | MediaCacheEntry::Failed(_) => {},
                 }
             }
             bytes = bytes.saturating_add(size);
@@ -272,8 +404,15 @@ pub(crate) fn error_to_media_cache_entry(error: Error, _request: &MediaRequestPa
                 }
             }
         }
-        Error::UnknownError(error) if error.is::<crate::media_transport::PreviewLimit>() => MediaCacheEntry::Failed(
-            if matches!(error.downcast_ref(),Some(crate::media_transport::PreviewLimit::TooLarge)) {StatusCode::PAYLOAD_TOO_LARGE} else {StatusCode::SERVICE_UNAVAILABLE}),
+        Error::UnknownError(error) if error.is::<crate::media_transport::PreviewLimit>() => {
+            match error.downcast_ref::<crate::media_transport::PreviewLimit>() {
+                Some(crate::media_transport::PreviewLimit::NotCached) => MediaCacheEntry::NotCached,
+                Some(crate::media_transport::PreviewLimit::TooLarge) => {
+                    MediaCacheEntry::Failed(StatusCode::PAYLOAD_TOO_LARGE)
+                }
+                _ => MediaCacheEntry::Failed(StatusCode::SERVICE_UNAVAILABLE),
+            }
+        }
         Error::InsufficientData => MediaCacheEntry::Failed(StatusCode::PARTIAL_CONTENT),
         Error::AuthenticationRequired => MediaCacheEntry::Failed(StatusCode::UNAUTHORIZED),
         _ => MediaCacheEntry::Failed(StatusCode::INTERNAL_SERVER_ERROR)
@@ -335,6 +474,40 @@ mod tests {
         assert!(Arc::ptr_eq(cache.cache[&uri(200)].full_file.as_ref().unwrap(), &pending));
         let source = MediaSource::Plain(uri(200));
         assert!(matches!(cache.try_get_media_or_fetch(&source, MediaFormat::File).0, MediaCacheEntry::Requested));
+    }
+
+    #[test]
+    fn loaded_full_file_satisfies_thumbnail_lookup_and_viewer_cache_without_refetch() {
+        let mut cache = MediaCache::new(None);
+        let mxc = uri(300);
+        let payload: Arc<[u8]> = vec![1, 2, 3, 4].into();
+        cache.cache.insert(
+            mxc.clone(),
+            MediaCacheValue {
+                full_file: Some(Arc::new(Mutex::new(MediaCacheEntry::Loaded(Arc::clone(&payload))))),
+                thumbnail: None,
+                last_used: 1,
+            },
+        );
+        let source = MediaSource::Plain(mxc);
+        let thumb_fmt = MediaFormat::Thumbnail(MediaThumbnailSettings::new(
+            matrix_sdk::ruma::uint!(400),
+            matrix_sdk::ruma::uint!(400),
+        ));
+        let (entry, format) = cache.try_get_media_or_fetch_with_policy(&source, thumb_fmt, true);
+        assert!(matches!(entry, MediaCacheEntry::Loaded(ref d) if d.as_ref() == payload.as_ref()));
+        assert!(matches!(format, MediaFormat::File));
+        assert!(cache.cache[media_source_mxc(&source)].thumbnail.is_none());
+        assert_eq!(cache.get_loaded_file(&source).as_deref(), Some(payload.as_ref()));
+    }
+
+    #[test]
+    fn not_cached_entry_returned_without_client_and_upgraded_on_force_fetch() {
+        let mut cache = MediaCache::new(None);
+        let source = MediaSource::Plain(uri(301));
+        let (entry, _) = cache.try_get_media_or_fetch_with_policy(&source, MediaFormat::File, false);
+        assert!(matches!(entry, MediaCacheEntry::NotCached));
+        assert!(cache.get_loaded_file(&source).is_none());
     }
 }
 

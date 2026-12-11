@@ -22,6 +22,68 @@ pub enum PreviewLimit {
     TooLarge,
     #[error("Image previews are busy")]
     Busy,
+    #[error("Image is not in local cache")]
+    NotCached,
+}
+
+/// Canonicalizes a media format for both SQLite cache reads/writes and RAM cache keys.
+///
+/// Encrypted media (`MediaSource::Encrypted`) and pending local echoes (`send-queue.localhost`)
+/// cannot use server-side thumbnails and are always fetched/stored as `MediaFormat::File`.
+pub fn canonical_format(source: &MediaSource, requested: &MediaFormat) -> MediaFormat {
+    let uri = crate::shared::attachment_download::media_source_mxc(source);
+    let local = uri
+        .server_name()
+        .is_ok_and(|name| name == "send-queue.localhost");
+    match (source, requested) {
+        (MediaSource::Plain(_), MediaFormat::Thumbnail(s)) if !local => {
+            MediaFormat::Thumbnail(s.clone())
+        }
+        _ => MediaFormat::File,
+    }
+}
+
+/// Probes only the local SDK SQLite media cache without issuing any HTTP/network request.
+///
+/// Returns `Ok(bytes)` if present within `IMAGE_FILE_BYTES`, or `Err(PreviewLimit::NotCached)`.
+pub async fn fetch_cache_only(
+    client: &Client,
+    request: &MediaRequestParameters,
+) -> matrix_sdk::Result<Vec<u8>> {
+    fetch_cache_only_with_current(client, request, crate::media_cache_reader::scope(client)).await
+}
+
+async fn fetch_cache_only_with_current(
+    client: &Client,
+    request: &MediaRequestParameters,
+    current: crate::media_cache_reader::Current,
+) -> matrix_sdk::Result<Vec<u8>> {
+    if !current() {
+        return Err(cache_error("Matrix session changed".into()));
+    }
+    let max = crate::memory_budget::IMAGE_FILE_BYTES;
+    let cached_request = MediaRequestParameters {
+        source: request.source.clone(),
+        format: canonical_format(&request.source, &request.format),
+    };
+    if let Ok(Some(bytes)) =
+        crate::media_cache_reader::read(client.clone(), cached_request.clone(), max, current.clone())
+            .await
+    {
+        return Ok(bytes);
+    }
+    if matches!(cached_request.format, MediaFormat::Thumbnail(_)) {
+        let full_request = MediaRequestParameters {
+            source: request.source.clone(),
+            format: MediaFormat::File,
+        };
+        if let Ok(Some(bytes)) =
+            crate::media_cache_reader::read(client.clone(), full_request, max, current).await
+        {
+            return Ok(bytes);
+        }
+    }
+    Err(Error::UnknownError(Box::new(PreviewLimit::NotCached)))
 }
 fn limit() -> Error {
     Error::UnknownError(Box::new(PreviewLimit::TooLarge))
@@ -86,22 +148,36 @@ async fn fetch_inner(
     let local = uri
         .server_name()
         .is_ok_and(|name| name == "send-queue.localhost");
-    let cached_request = if local {
-        MediaRequestParameters {
-            source: request.source.clone(),
-            format: MediaFormat::File,
-        }
-    } else {
-        request.clone()
+    let cached_request = MediaRequestParameters {
+        source: request.source.clone(),
+        format: canonical_format(&request.source, &request.format),
     };
-    let cached =
-        crate::media_cache_reader::read(client.clone(), cached_request, max, current.clone()).await;
+    let cached = crate::media_cache_reader::read(
+        client.clone(),
+        cached_request.clone(),
+        max,
+        current.clone(),
+    )
+    .await;
     if local {
         if let Some(bytes) = cached.map_err(cache_error)? {
             return Ok(bytes);
         }
     } else if let Ok(Some(bytes)) = cached {
         return Ok(bytes);
+    } else if matches!(cached_request.format, MediaFormat::Thumbnail(_)) {
+        // If a thumbnail missed SQLite, check whether the full file is already cached locally
+        // before hitting the network.
+        let full_request = MediaRequestParameters {
+            source: request.source.clone(),
+            format: MediaFormat::File,
+        };
+        if let Ok(Some(bytes)) =
+            crate::media_cache_reader::read(client.clone(), full_request, max, current.clone())
+                .await
+        {
+            return Ok(bytes);
+        }
     }
     // Remote cache reads are optional: an unknown/large SDK store is bypassed
     // before allocating its payload. The authenticated network path stays bounded.
@@ -225,7 +301,7 @@ async fn fetch_inner(
     if !current() {
         return Err(cache_error("Matrix session changed".into()));
     }
-    crate::media_cache_reader::write(client.clone(), request.clone(), &content, current.clone())
+    crate::media_cache_reader::write(client.clone(), cached_request, &content, current.clone())
         .await
         .map_err(cache_error)?;
     if !current() {

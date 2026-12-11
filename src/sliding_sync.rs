@@ -714,6 +714,16 @@ impl Drop for ComposerSendCompletion {
     }
 }
 
+/// Trailing text message queued sequentially after staged attachments in [`MatrixRequest::SendComposerBatch`].
+pub struct TrailingTextMessage {
+    pub completion: ComposerSendCompletion,
+    pub routing: Option<serde_json::Map<String, serde_json::Value>>,
+    pub message: RoomMessageEventContent,
+    pub replied_to: Option<Reply>,
+    #[cfg(feature = "tsp")]
+    pub sign_with_tsp: bool,
+}
+
 /// The set of requests for async work that can be made to the worker thread.
 #[allow(clippy::large_enum_variant)]
 pub enum MatrixRequest {
@@ -995,6 +1005,13 @@ pub enum MatrixRequest {
     SendAttachment {
         upload_id: FileUploadAttemptId,
         upload: AttachmentUpload,
+    },
+    /// Sequentially sends staged composer attachments (awaiting `SentEvent` per upload)
+    /// and then an optional trailing text message (preserving `@Agent` turn ordering).
+    SendComposerBatch {
+        timeline_kind: TimelineKind,
+        uploads: Vec<(FileUploadAttemptId, AttachmentUpload)>,
+        trailing_message: Option<TrailingTextMessage>,
     },
     /// Sends a notice to the given room that the current user is or is not typing.
     ///
@@ -2935,222 +2952,161 @@ async fn matrix_worker_task(
                     continue;
                 };
 
-                #[cfg(feature = "tsp")]
-                if upload.sign_with_tsp {
-                    let _ = sender.send(TimelineUpdate::FileUploadError {
-                        upload_id,
-                        error: "TSP-signed attachment uploads are not supported yet.".to_string(),
-                        retryable_upload: None,
-                    });
+                let _send_attachment_task = crate::account_session::spawn(async move {
+                    let _ = send_single_attachment(&timeline, &sender, upload_id, upload).await;
+                });
+            }
+
+            MatrixRequest::SendComposerBatch {
+                timeline_kind,
+                uploads,
+                trailing_message,
+            } => {
+                let Some((timeline, sender)) = get_timeline_and_sender(&timeline_kind).await else {
+                    log!("BUG: {timeline_kind} not found for send composer batch request");
+                    enqueue_popup_notification(
+                        "Cannot upload file: timeline not available.",
+                        PopupKind::Error,
+                        None,
+                    );
+                    if let Some(tm) = trailing_message {
+                        tm.completion.finish(ComposerSendOutcome::Failed);
+                    }
                     SignalToUI::set_ui_signal();
                     continue;
-                }
+                };
 
-                let sender_clone = sender.clone();
-                let (abort_handle, abort_registration) = futures_util::future::AbortHandle::new_pair();
-                // Spawn a new async task to send the attachment.
-                let _send_attachment_task = crate::account_session::spawn(async move {
-                    use matrix_sdk::attachment::{
-                        AttachmentInfo,
-                        BaseFileInfo, BaseImageInfo, BaseVideoInfo, BaseAudioInfo,
-                    };
-                    use matrix_sdk_ui::timeline::AttachmentConfig as TimelineAttachmentConfig;
+                let _send_batch_task = crate::account_session::spawn(async move {
+                    let mut trailing_message = trailing_message;
 
-                    // Create a new transaction ID for this so we can track it through the send queue.
-                    let txn_id = TransactionId::new();
-                    let queue_updates = timeline.room().send_queue().subscribe().await
-                        .map(|(_local_echoes, receiver)| receiver);
-
-                    // WE allow the upload to be cancelled up until the point where
-                    // the messages has reached the send queue.
-                    let queue_future = async {
-                        let _ = sender_clone.send(TimelineUpdate::FileUploadStarted {
-                            upload_id,
-                            file_name: upload.file_data.file_name(),
-                            in_reply_to: upload.in_reply_to.clone(),
-                            abort_handle,
-                        });
-                        SignalToUI::set_ui_signal();
-
-                        if let Some(max_size) = exceeds_upload_limit(upload.file_data.size, &timeline_kind).await {
-                            let error = format!(
-                                "file size of ({}) exceeds the homeserver's {} limit.",
-                                utils::format_decimal_file_size(upload.file_data.size),
-                                utils::format_decimal_file_size(max_size),
-                            );
-                            let _ = sender_clone.send(TimelineUpdate::FileUploadError {
-                                upload_id,
-                                error,
-                                retryable_upload: None,
-                            });
-                            SignalToUI::set_ui_signal();
-                            return false;
-                        }
-
-                        if let Err(e) = crate::room_encryption::confirmed_state(timeline.room()).await {
-                            error!("Could not check the encryption of {timeline_kind} before an upload: {e:?}");
-                            let _ = sender_clone.send(TimelineUpdate::FileUploadError {
-                                upload_id,
-                                error: format!("couldn't check whether this room is encrypted: {e}"),
-                                retryable_upload: Some(upload.clone()),
-                            });
-                            SignalToUI::set_ui_signal();
-                            return false;
-                        }
-
-                        let bytes = match tokio::fs::read(upload.file_data.path()).await {
-                            Ok(bytes) => bytes,
-                            Err(e) => {
-                                error!("Failed to read attachment {:?} for {timeline_kind}: {e:?}", upload.file_data.path());
-                                let _ = sender_clone.send(TimelineUpdate::FileUploadError {
-                                    upload_id,
-                                    error: format!("couldn't read the file: {e}"),
-                                    retryable_upload: Some(upload.clone()),
-                                });
-                                SignalToUI::set_ui_signal();
-                                return false;
-                            }
-                        };
-
-                        let file_data = &upload.file_data;
-                        log!(
-                            "Sending attachment to {timeline_kind}: {} ({} bytes)...",
-                            file_data.file_name(),
-                            file_data.size,
+                    // Verify room encryption state up front before starting any upload.
+                    if let Err(error) = crate::room_encryption::confirmed_state(timeline.room()).await {
+                        error!("Could not check the encryption of {timeline_kind} before sending batch: {error:?}");
+                        enqueue_popup_notification(
+                            crate::i18n::tr(crate::room_encryption::UNCONFIRMED).to_string(),
+                            PopupKind::Error,
+                            None,
                         );
-
-                        // Parse MIME type, falling back to octet-stream for unknown types
-                        let content_type: Mime = file_data.mime_type.parse()
-                            .unwrap_or(mime::APPLICATION_OCTET_STREAM);
-
-                        let image_dimensions: Option<(u32, u32)> = if content_type.type_() == mime::IMAGE {
-                            image_size_by_data(&bytes, file_data.path()).ok()
-                                .map(|(w, h)| (w as u32, h as u32))
-                        } else {
-                            None
-                        };
-                        let matrix_file_size = || matrix_sdk::ruma::UInt::try_from(file_data.size).ok();
-
-                        // Create AttachmentInfo based on the MIME type
-                        let info = match content_type.type_() {
-                            mime::IMAGE => AttachmentInfo::Image(BaseImageInfo {
-                                width: image_dimensions.map(|(width, _height)| width.into()),
-                                height: image_dimensions.map(|(_width, height)| height.into()),
-                                size: matrix_file_size(),
-                                blurhash: None,
-                                is_animated: None,
-                            }),
-                            mime::VIDEO => AttachmentInfo::Video(BaseVideoInfo {
-                                // TODO: Extract actual dimensions and duration from video
-                                width: None,
-                                height: None,
-                                duration: None,
-                                size: matrix_file_size(),
-                                blurhash: None,
-                            }),
-                            mime::AUDIO => AttachmentInfo::Audio(BaseAudioInfo {
-                                // TODO: Extract actual duration from audio
-                                duration: None,
-                                size: matrix_file_size(),
-                                waveform: None,
-                            }),
-                            _ => AttachmentInfo::File(BaseFileInfo {
-                                size: matrix_file_size(),
-                            }),
-                        };
-
-                        if let Err(e) = timeline.send_attachment(
-                            AttachmentSource::Data { bytes, filename: file_data.file_name() },
-                            content_type,
-                            TimelineAttachmentConfig {
-                                txn_id: Some(txn_id.clone()),
-                                info: Some(info),
-                                caption: file_data.caption.as_ref().map(TextMessageEventContent::plain),
-                                in_reply_to: upload.in_reply_to.clone(),
-                                ..Default::default()
-                            },
-                        ).use_send_queue().await {
-                            error!("Failed to send attachment to {timeline_kind}: {e:?}");
-                            let _ = sender_clone.send(TimelineUpdate::FileUploadError {
-                                upload_id,
-                                error: format!("{e}"),
-                                retryable_upload: Some(upload.clone()),
-                            });
-                            SignalToUI::set_ui_signal();
-                            return false;
+                        if let Some(tm) = trailing_message.take() {
+                            tm.completion.finish(ComposerSendOutcome::Failed);
                         }
-                        true
-                    };
-                    match Abortable::new(queue_future, abort_registration).await {
-                        // Note: a cancel that lands in the brief window after this future has
-                        // queued the message can't stop it, so the message still gets sent.
-                        Ok(true) => { }
-                        Ok(false) => return,
-                        Err(_) => {
-                            log!("Attachment upload task {upload_id:?} for {timeline_kind} was aborted.");
-                            return;
-                        }
-                    }
-                    log!("Successfully queued attachment to send to {timeline_kind}.");
-                    // If the user cancels at this point, we have to discard the message via the send queue.
-                    let _ = sender_clone.send(TimelineUpdate::FileUploadQueuing {
-                        upload_id,
-                        transaction_id: txn_id.clone(),
-                    });
-                    SignalToUI::set_ui_signal();
-
-                    // If we're offline we ought to notify the upload modal so the user knows that
-                    // nothing will happen until we're back online.
-                    if is_offline() {
-                        let _ = sender_clone.send(TimelineUpdate::FileUploadComplete { upload_id });
                         SignalToUI::set_ui_signal();
                         return;
                     }
 
-                    let mut queue_updates = match queue_updates {
-                        Ok(receiver) => receiver,
-                        Err(_e) => {
-                            error!("Couldn't watch the send queue for {timeline_kind}: {_e:?}");
-                            let _ = sender_clone.send(TimelineUpdate::FileUploadComplete { upload_id });
+                    // Validate TSP signing and agent E2EE readiness BEFORE uploading any image
+                    // so we never leave orphaned image uploads behind a rejected message.
+                    if let Some(ref mut tm) = trailing_message {
+                        #[cfg(feature = "tsp")]
+                        if tm.sign_with_tsp {
+                            match serde_json::to_vec(&tm.message) {
+                                Ok(message_bytes) => match crate::tsp::sign_anycast_with_default_vid(&message_bytes) {
+                                    Ok(signed_msg) => {
+                                        use matrix_sdk::ruma::serde::Base64;
+                                        tm.routing.get_or_insert_default().insert(
+                                            "org.robius.tsp_signature".into(),
+                                            serde_json::Value::String(
+                                                Base64::<ruma::serde::base64::Standard>::new(signed_msg).encode(),
+                                            ),
+                                        );
+                                    }
+                                    Err(e) => {
+                                        error!("Failed to sign message with TSP: {e:?}");
+                                        enqueue_popup_notification(
+                                            format!("Failed to sign message with TSP: {e}"),
+                                            PopupKind::Error,
+                                            None,
+                                        );
+                                        if let Some(tm) = trailing_message.take() {
+                                            tm.completion.finish(ComposerSendOutcome::Failed);
+                                        }
+                                        SignalToUI::set_ui_signal();
+                                        return;
+                                    }
+                                },
+                                Err(e) => {
+                                    error!("Failed to serialize message to bytes for TSP signing: {e:?}");
+                                    enqueue_popup_notification(
+                                        format!("Failed to serialize message for TSP signing: {e}"),
+                                        PopupKind::Error,
+                                        None,
+                                    );
+                                    if let Some(tm) = trailing_message.take() {
+                                        tm.completion.finish(ComposerSendOutcome::Failed);
+                                    }
+                                    SignalToUI::set_ui_signal();
+                                    return;
+                                }
+                            }
+                        }
+
+                        #[cfg(feature = "agent_chat")]
+                        if let Err(error) = crate::agent_chat::encrypted_send::ensure_ready(timeline.room(), &tm.message).await {
+                            enqueue_popup_notification(
+                                crate::i18n::tr(error).to_string(),
+                                PopupKind::Error,
+                                None,
+                            );
+                            if let Some(tm) = trailing_message.take() {
+                                tm.completion.finish(ComposerSendOutcome::Failed);
+                            }
                             SignalToUI::set_ui_signal();
                             return;
                         }
-                    };
-                    // Track the progress of this upload until it's sent, cancelled, or gives up,
-                    // since we want to show its progress in the room input bar with as much detail as possible.
-                    let mut last_percent = None;
-                    loop {
-                        let update = match queue_updates.recv().await {
-                            Ok(update) => update,
-                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                            Err(broadcast::error::RecvError::Closed) => break,
-                        };
-                        match update {
-                            RoomSendQueueUpdate::MediaUpload { related_to, progress, .. }
-                                if related_to == txn_id =>
-                            {
-                                let percent = (progress.total > 0)
-                                    .then(|| upload_percent(progress.current, progress.total));
-                                if last_percent == percent { continue }
-                                last_percent = percent;
-                                let _ = sender_clone.send(TimelineUpdate::FileUploadProgress {
-                                    upload_id,
-                                    current_bytes: progress.current,
-                                    total_bytes: progress.total,
-                                });
-                            }
-                            // From here on, the upload modal won't be shown,
-                            // only the send status indicator by the message can show its status.
-                            RoomSendQueueUpdate::SentEvent { transaction_id, .. }
-                            | RoomSendQueueUpdate::CancelledLocalEvent { transaction_id }
-                            | RoomSendQueueUpdate::SendError { transaction_id, .. }
-                                if transaction_id == txn_id =>
-                            {
-                                let _ = sender_clone.send(TimelineUpdate::FileUploadComplete { upload_id });
+                    }
+
+                    // Send each staged attachment sequentially, awaiting `SentEvent` before
+                    // moving on to the next attachment or the trailing text turn.
+                    for (upload_id, upload) in uploads {
+                        if !send_single_attachment(&timeline, &sender, upload_id, upload).await {
+                            if let Some(tm) = trailing_message.take() {
+                                tm.completion.finish(ComposerSendOutcome::Failed);
                                 SignalToUI::set_ui_signal();
-                                break;
                             }
-                            _ => continue,
+                            return;
+                        }
+                    }
+
+                    // Only after every attachment is committed (or queued offline) do we send the trailing text.
+                    if let Some(tm) = trailing_message {
+                        let r_or_m = if tm.replied_to.is_some() { "reply" } else { "message" };
+                        let content: AnyMessageLikeEventContent = if let Some(reply) = &tm.replied_to {
+                            let reply = Reply {
+                                event_id: reply.event_id.clone(),
+                                enforce_thread: reply.enforce_thread,
+                                add_mentions: reply.add_mentions,
+                            };
+                            match timeline.room().make_reply_event(tm.message.clone().into(), reply).await {
+                                Ok(content) => content.into(),
+                                Err(e) => {
+                                    error!("Failed to build reply content to send to {timeline_kind}: {e:?}");
+                                    enqueue_popup_notification(
+                                        format!("Failed to send reply: {e}"),
+                                        PopupKind::Error,
+                                        None,
+                                    );
+                                    tm.completion.finish(ComposerSendOutcome::Failed);
+                                    SignalToUI::set_ui_signal();
+                                    return;
+                                }
+                            }
+                        } else {
+                            tm.message.clone().into()
+                        };
+                        match timeline.send_with_extra_content(content, tm.routing).await {
+                            Ok(_send_handle) => {
+                                tm.completion.finish(ComposerSendOutcome::Queued);
+                                log!("Queued trailing {r_or_m} for {timeline_kind}.");
+                            }
+                            Err(e) => {
+                                error!("Failed to send trailing {r_or_m} to {timeline_kind}: {e:?}");
+                                enqueue_popup_notification(
+                                    format!("Failed to send {r_or_m}: {e}"),
+                                    PopupKind::Error,
+                                    None,
+                                );
+                                tm.completion.finish(ComposerSendOutcome::Failed);
+                            }
                         }
                         SignalToUI::set_ui_signal();
                     }
@@ -6759,6 +6715,250 @@ async fn update_latest_event(room: &Room) {
     }
 }
 
+
+/// Uploads a single attachment through the room's send queue and waits for `SentEvent`
+/// (or returns `true` immediately after queueing when offline).
+///
+/// Returns `true` if the attachment reached `SentEvent` (or was queued offline), or `false`
+/// if it failed, was aborted, or was cancelled.
+async fn send_single_attachment(
+    timeline: &Arc<Timeline>,
+    sender: &crate::timeline_updates::Sender,
+    upload_id: FileUploadAttemptId,
+    upload: AttachmentUpload,
+) -> bool {
+    use matrix_sdk::attachment::{
+        AttachmentInfo, BaseAudioInfo, BaseFileInfo, BaseImageInfo, BaseVideoInfo,
+    };
+    use matrix_sdk_ui::timeline::AttachmentConfig as TimelineAttachmentConfig;
+
+    let timeline_kind = upload.timeline_kind.clone();
+    #[cfg(feature = "tsp")]
+    if upload.sign_with_tsp {
+        let _ = sender.send(TimelineUpdate::FileUploadError {
+            upload_id,
+            error: "TSP-signed attachment uploads are not supported yet.".to_string(),
+            retryable_upload: None,
+        });
+        SignalToUI::set_ui_signal();
+        return false;
+    }
+
+    let (abort_handle, abort_registration) = futures_util::future::AbortHandle::new_pair();
+    let txn_id = TransactionId::new();
+    let queue_updates = timeline
+        .room()
+        .send_queue()
+        .subscribe()
+        .await
+        .map(|(_local_echoes, receiver)| receiver);
+
+    let queue_future = async {
+        let _ = sender.send(TimelineUpdate::FileUploadStarted {
+            upload_id,
+            file_name: upload.file_data.file_name(),
+            in_reply_to: upload.in_reply_to.clone(),
+            abort_handle,
+        });
+        SignalToUI::set_ui_signal();
+
+        if let Some(max_size) = exceeds_upload_limit(upload.file_data.size, &timeline_kind).await {
+            let error = format!(
+                "file size of ({}) exceeds the homeserver's {} limit.",
+                utils::format_decimal_file_size(upload.file_data.size),
+                utils::format_decimal_file_size(max_size),
+            );
+            let _ = sender.send(TimelineUpdate::FileUploadError {
+                upload_id,
+                error,
+                retryable_upload: None,
+            });
+            SignalToUI::set_ui_signal();
+            return false;
+        }
+
+        if let Err(e) = crate::room_encryption::confirmed_state(timeline.room()).await {
+            error!("Could not check the encryption of {timeline_kind} before an upload: {e:?}");
+            let _ = sender.send(TimelineUpdate::FileUploadError {
+                upload_id,
+                error: format!("couldn't check whether this room is encrypted: {e}"),
+                retryable_upload: Some(upload.clone()),
+            });
+            SignalToUI::set_ui_signal();
+            return false;
+        }
+
+        let bytes = match tokio::fs::read(upload.file_data.path()).await {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                error!(
+                    "Failed to read attachment {:?} for {timeline_kind}: {e:?}",
+                    upload.file_data.path()
+                );
+                let _ = sender.send(TimelineUpdate::FileUploadError {
+                    upload_id,
+                    error: format!("couldn't read the file: {e}"),
+                    retryable_upload: Some(upload.clone()),
+                });
+                SignalToUI::set_ui_signal();
+                return false;
+            }
+        };
+
+        let file_data = &upload.file_data;
+        log!(
+            "Sending attachment to {timeline_kind}: {} ({} bytes)...",
+            file_data.file_name(),
+            file_data.size,
+        );
+
+        let content_type: Mime = file_data
+            .mime_type
+            .parse()
+            .unwrap_or(mime::APPLICATION_OCTET_STREAM);
+
+        let image_dimensions: Option<(u32, u32)> = if content_type.type_() == mime::IMAGE {
+            image_size_by_data(&bytes, file_data.path())
+                .ok()
+                .map(|(w, h)| (w as u32, h as u32))
+        } else {
+            None
+        };
+        let matrix_file_size = || matrix_sdk::ruma::UInt::try_from(file_data.size).ok();
+
+        let info = match content_type.type_() {
+            mime::IMAGE => AttachmentInfo::Image(BaseImageInfo {
+                width: image_dimensions.map(|(width, _height)| width.into()),
+                height: image_dimensions.map(|(_width, height)| height.into()),
+                size: matrix_file_size(),
+                blurhash: None,
+                is_animated: None,
+            }),
+            mime::VIDEO => AttachmentInfo::Video(BaseVideoInfo {
+                width: None,
+                height: None,
+                duration: None,
+                size: matrix_file_size(),
+                blurhash: None,
+            }),
+            mime::AUDIO => AttachmentInfo::Audio(BaseAudioInfo {
+                duration: None,
+                size: matrix_file_size(),
+                waveform: None,
+            }),
+            _ => AttachmentInfo::File(BaseFileInfo {
+                size: matrix_file_size(),
+            }),
+        };
+
+        if let Err(e) = timeline
+            .send_attachment(
+                AttachmentSource::Data {
+                    bytes,
+                    filename: file_data.file_name(),
+                },
+                content_type,
+                TimelineAttachmentConfig {
+                    txn_id: Some(txn_id.clone()),
+                    info: Some(info),
+                    caption: file_data
+                        .caption
+                        .as_ref()
+                        .map(TextMessageEventContent::plain),
+                    in_reply_to: upload.in_reply_to.clone(),
+                    ..Default::default()
+                },
+            )
+            .use_send_queue()
+            .await
+        {
+            error!("Failed to send attachment to {timeline_kind}: {e:?}");
+            let _ = sender.send(TimelineUpdate::FileUploadError {
+                upload_id,
+                error: format!("{e}"),
+                retryable_upload: Some(upload.clone()),
+            });
+            SignalToUI::set_ui_signal();
+            return false;
+        }
+        true
+    };
+
+    match Abortable::new(queue_future, abort_registration).await {
+        Ok(true) => {}
+        Ok(false) => return false,
+        Err(_) => {
+            log!("Attachment upload task {upload_id:?} for {timeline_kind} was aborted.");
+            return false;
+        }
+    }
+
+    log!("Successfully queued attachment to send to {timeline_kind}.");
+    let _ = sender.send(TimelineUpdate::FileUploadQueuing {
+        upload_id,
+        transaction_id: txn_id.clone(),
+    });
+    SignalToUI::set_ui_signal();
+
+    if is_offline() {
+        let _ = sender.send(TimelineUpdate::FileUploadComplete { upload_id });
+        SignalToUI::set_ui_signal();
+        return true;
+    }
+
+    let mut queue_updates = match queue_updates {
+        Ok(receiver) => receiver,
+        Err(e) => {
+            error!("Couldn't watch the send queue for {timeline_kind}: {e:?}");
+            let _ = sender.send(TimelineUpdate::FileUploadComplete { upload_id });
+            SignalToUI::set_ui_signal();
+            return false;
+        }
+    };
+
+    let mut last_percent = None;
+    loop {
+        let update = match queue_updates.recv().await {
+            Ok(update) => update,
+            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(broadcast::error::RecvError::Closed) => return false,
+        };
+        match update {
+            RoomSendQueueUpdate::MediaUpload {
+                related_to,
+                progress,
+                ..
+            } if related_to == txn_id => {
+                let percent = (progress.total > 0)
+                    .then(|| upload_percent(progress.current, progress.total));
+                if last_percent == percent {
+                    continue;
+                }
+                last_percent = percent;
+                let _ = sender.send(TimelineUpdate::FileUploadProgress {
+                    upload_id,
+                    current_bytes: progress.current,
+                    total_bytes: progress.total,
+                });
+            }
+            RoomSendQueueUpdate::SentEvent { transaction_id, .. } if transaction_id == txn_id => {
+                let _ = sender.send(TimelineUpdate::FileUploadComplete { upload_id });
+                SignalToUI::set_ui_signal();
+                return true;
+            }
+            RoomSendQueueUpdate::CancelledLocalEvent { transaction_id }
+            | RoomSendQueueUpdate::SendError { transaction_id, .. }
+                if transaction_id == txn_id =>
+            {
+                let _ = sender.send(TimelineUpdate::FileUploadComplete { upload_id });
+                SignalToUI::set_ui_signal();
+                return false;
+            }
+            _ => continue,
+        }
+        SignalToUI::set_ui_signal();
+    }
+}
 
 /// Returns the homeserver's max upload size if `size` exceeds it.
 ///

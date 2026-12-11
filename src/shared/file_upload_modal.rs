@@ -25,7 +25,7 @@ pub const LARGE_ATTACHMENT_WARNING_THRESHOLD_BYTES: u64 = 10 * 1000 * 1000;
 /// Unique identifier for a single file-upload attempt.
 pub type FileUploadAttemptId = u64;
 
-fn next_file_upload_attempt_id() -> FileUploadAttemptId {
+pub fn next_file_upload_attempt_id() -> FileUploadAttemptId {
     static NEXT_FILE_UPLOAD_ATTEMPT_ID: AtomicU64 = AtomicU64::new(1);
     NEXT_FILE_UPLOAD_ATTEMPT_ID.fetch_add(1, Ordering::Relaxed)
 }
