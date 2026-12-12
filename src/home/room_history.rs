@@ -817,7 +817,7 @@ impl Widget for RoomHistoryPanel {
                                     cx,
                                     std::path::Path::new(&key),
                                     data,
-                                    crate::memory_budget::TIMELINE_THUMBNAIL_MAX_SIDE,
+                                    crate::memory_budget::DETAIL_PREVIEW_MAX_SIDE,
                                 )
                                 .map(|()| img.size_in_pixels(cx).unwrap_or_default())
                             }).is_err() {preview.show_text(cx, crate::i18n::tr("Preview unavailable. Download the image to view it."));}

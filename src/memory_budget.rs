@@ -22,6 +22,8 @@ pub const GPU_TEXTURE_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Maximum pixel dimension for compact timeline thumbnails decoded via `downscale_to_drawn_size`.
 pub const TIMELINE_THUMBNAIL_MAX_SIDE: usize = 512;
+/// Maximum pixel dimension for larger detail previews (e.g. 260pt history/moments previews).
+pub const DETAIL_PREVIEW_MAX_SIDE: usize = 1024;
 /// Maximum pixel dimension when `ImageViewer` downscales huge (>16 MP / 8K) static photos.
 pub const VIEWER_DOWNSCALE_MAX_SIDE: usize = 4096;
 /// Secondary downscale cap when `ImageViewer` opens a large static photo while working memory is busy.
@@ -74,6 +76,17 @@ impl ImagePermit {
             })
             .map_err(|held| too_large(held.saturating_add(bytes), IMAGE_WORKING_BYTES))?;
         Ok(Self(bytes))
+    }
+
+    /// Reconciles this permit against the actual resident texture working cost so
+    /// `IMAGE_WORKING` never drifts when `downscale_to_drawn_size` commits or upgrades a texture.
+    fn reconcile(&mut self, next_bytes: usize) {
+        if next_bytes > self.0 {
+            IMAGE_WORKING.fetch_add(next_bytes - self.0, Ordering::AcqRel);
+        } else if next_bytes < self.0 {
+            IMAGE_WORKING.fetch_sub(self.0 - next_bytes, Ordering::AcqRel);
+        }
+        self.0 = next_bytes;
     }
 }
 impl Drop for ImagePermit {
@@ -189,13 +202,15 @@ struct ImageOwner {
     widget: WidgetWeakRef,
     bound: bool,
     bound_at_frame: Option<u64>,
+    queued_at_frame: u64,
 }
 impl ImageOwner {
-    fn new(widget: &WidgetRef) -> Self {
+    fn new(widget: &WidgetRef, drawing_id: u64) -> Self {
         Self {
             widget: widget.downgrade(),
             bound: false,
             bound_at_frame: None,
+            queued_at_frame: drawing_id,
         }
     }
 }
@@ -216,6 +231,15 @@ impl ImageBudget {
     }
 }
 
+fn is_lease_pending(cx: &mut Cx, key: &Path) -> bool {
+    image_cache::is_decoding_image(cx, key, Some((1, 1)))
+        || (cx.has_global::<ImageCache>()
+            && matches!(
+                cx.get_global::<ImageCache>().map.get(key),
+                Some(ImageCacheEntry::Loading(..))
+            ))
+}
+
 /// Retire only images with no widget readers. Pending decodes keep their charge
 /// until completion, even if the requesting row has disappeared.
 pub fn collect_images(cx: &mut Cx) {
@@ -233,6 +257,7 @@ pub fn collect_images(cx: &mut Cx) {
         if !image.scope.is_current() {
             image.owners.clear();
         }
+        let pending = is_lease_pending(cx, &image.key);
         let texture = image.texture.as_ref();
         let let_go = &mut image.let_go;
         image.owners.retain_mut(|owner| {
@@ -258,8 +283,14 @@ pub fn collect_images(cx: &mut Cx) {
                         } else {
                             !owner.bound && cx.drawing_id() <= frame.saturating_add(1)
                         }
-                    } else {
+                    } else if pending {
                         true
+                    } else {
+                        // `downscale_to_drawn_size: true` widgets defer queueing their
+                        // decode until `draw_walk`, so keep fresh owners alive until
+                        // their draw pass runs, then expire them if never drawn or failed.
+                        cx.drawing_id() <= owner.queued_at_frame.saturating_add(1)
+                            || cx.in_draw_event()
                     }
                 })
             });
@@ -272,13 +303,8 @@ pub fn collect_images(cx: &mut Cx) {
     let mut index = 0;
     while index < budget.images.len() {
         let image = &budget.images[index];
-        let pending = image_cache::is_decoding_image(cx, &image.key, Some((1, 1)))
-            || (cx.has_global::<ImageCache>()
-                && matches!(
-                    cx.get_global::<ImageCache>().map.get(&image.key),
-                    Some(ImageCacheEntry::Loading(..))
-                ));
-        if pending || (image.texture.is_some() && !image.owners.is_empty()) {
+        let pending = is_lease_pending(cx, &image.key);
+        if pending || !image.owners.is_empty() {
             index += 1;
             continue;
         }
@@ -312,12 +338,28 @@ pub fn collect_images(cx: &mut Cx) {
 }
 
 fn refresh_textures(cx: &mut Cx, budget: &mut ImageBudget) {
+    if !cx.has_global::<ImageCache>() {
+        return;
+    }
     for image in &mut budget.images {
-        if image.texture.is_none() && cx.has_global::<ImageCache>() {
-            image.texture = match cx.get_global::<ImageCache>().map.get(&image.key) {
-                Some(ImageCacheEntry::Loaded(texture)) => Some(texture.clone()),
-                _ => None,
-            };
+        let loaded = match cx.get_global::<ImageCache>().map.get(&image.key) {
+            Some(ImageCacheEntry::Loaded(texture)) => Some(texture.clone()),
+            _ => None,
+        };
+        if let Some(texture) = loaded {
+            if image.texture.as_ref() != Some(&texture) {
+                if let Some((w, h)) = texture.get_format(cx).vec_width_height()
+                    && w > 0
+                    && h > 0
+                {
+                    let actual_working = w
+                        .saturating_mul(h)
+                        .saturating_mul(4)
+                        .saturating_mul(6);
+                    image._permit.reconcile(actual_working);
+                }
+                image.texture = Some(texture);
+            }
         }
     }
 }
@@ -347,9 +389,12 @@ pub fn pin_texture(cx: &mut Cx, image: &ImageRef, texture: &Texture) {
         .images
         .iter()
         .position(|entry| entry.texture.as_ref() == Some(texture));
+    let drawing_id = cx.drawing_id();
     budget.detach(image);
     if let Some(index) = index {
-        budget.images[index].owners.push(ImageOwner::new(image));
+        budget.images[index]
+            .owners
+            .push(ImageOwner::new(image, drawing_id));
     }
     *cx.get_global::<ImageBudget>() = budget;
 }
@@ -416,9 +461,12 @@ where
                 return Err(too_large(next, reserved));
             }
         }
+        let drawing_id = cx.drawing_id();
         let budget = cx.get_global::<ImageBudget>();
         budget.detach(img);
-        budget.images[index].owners.push(ImageOwner::new(img));
+        budget.images[index]
+            .owners
+            .push(ImageOwner::new(img, drawing_id));
         return img.load_image_from_data_async(cx, key, data);
     }
     let bytes = cost_fn(&data, key)?;
@@ -436,13 +484,14 @@ where
         cx.get_global::<ImageBudget>().refused += 1;
         return Err(too_large(held.saturating_add(bytes), IMAGE_WORKING_BYTES));
     }
+    let drawing_id = cx.drawing_id();
     let budget = cx.get_global::<ImageBudget>();
     budget.detach(img);
     budget.images.push(ImageLease {
         scope,
         key: key.into(),
         _permit: ImagePermit::reserve(bytes)?,
-        owners: vec![ImageOwner::new(img)],
+        owners: vec![ImageOwner::new(img, drawing_id)],
         texture: None,
         let_go: Vec::new(),
     });
@@ -937,7 +986,7 @@ mod tests {
                 scope: crate::media_cache::MediaFetchScope::capture(),
                 key: key.clone(),
                 _permit: ImagePermit::reserve(24).unwrap(),
-                owners: vec![ImageOwner::new(&image)],
+                owners: vec![ImageOwner::new(&image, cx.drawing_id())],
                 texture: None,
                 let_go: Vec::new(),
             }],
@@ -1085,6 +1134,214 @@ mod tests {
             reserve_viewer_with_downscale(&mut cx, &huge_bomb),
             Err(ImageError::DataTooLarge { .. })
         ));
+    }
+
+    fn fast_solid_png(width: u32, height: u32) -> Arc<[u8]> {
+        use ::image::ImageEncoder;
+        let pixels = vec![0x44u8; (width as usize) * (height as usize) * 4];
+        let mut out = Vec::new();
+        let encoder = ::image::codecs::png::PngEncoder::new_with_quality(
+            &mut out,
+            ::image::codecs::png::CompressionType::Default,
+            ::image::codecs::png::FilterType::NoFilter,
+        );
+        encoder
+            .write_image(&pixels, width, height, ::image::ExtendedColorType::Rgba8)
+            .unwrap();
+        Arc::from(out)
+    }
+
+    #[test]
+    fn downscale_to_drawn_size_leases_survive_sibling_loads_before_draw_and_expire_if_undrawn() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let (img1, img2) = cx.with_vm(|vm| {
+            makepad_widgets::theme_mod(vm);
+            makepad_widgets::widgets_mod(vm);
+            let v1 = script_eval!(vm, { mod.widgets.Image { downscale_to_drawn_size: true } });
+            let v2 = script_eval!(vm, { mod.widgets.Image { downscale_to_drawn_size: true } });
+            (
+                WidgetRef::new_with_inner(Box::new(Image::script_from_value(vm, v1))).as_image(),
+                WidgetRef::new_with_inner(Box::new(Image::script_from_value(vm, v2))).as_image(),
+            )
+        });
+        let before = image_budget_bytes(&mut cx);
+        let png_a: Arc<[u8]> = Arc::from(synthetic_png_header(1200, 800));
+        let png_b: Arc<[u8]> = Arc::from(synthetic_png_header(1600, 900));
+
+        load_thumbnail_image(&img1, &mut cx, Path::new("deferred-a.png"), png_a, TIMELINE_THUMBNAIL_MAX_SIDE)
+            .unwrap();
+        load_thumbnail_image(&img2, &mut cx, Path::new("deferred-b.png"), png_b, TIMELINE_THUMBNAIL_MAX_SIDE)
+            .unwrap();
+
+        assert_eq!(
+            cx.get_global::<ImageBudget>().images.len(),
+            2,
+            "loading a second downscale_to_drawn_size widget must not evict the first before draw"
+        );
+        assert!(image_budget_bytes(&mut cx) > before);
+
+        // If neither widget is ever drawn, both leases expire cleanly after two draw frames.
+        cx.begin_draw_context();
+        cx.begin_draw_context();
+        collect_images(&mut cx);
+        assert!(
+            cx.get_global::<ImageBudget>().images.is_empty(),
+            "undrawn deferred leases must expire cleanly"
+        );
+    }
+
+    #[test]
+    fn refresh_textures_reconciles_permit_when_cached_texture_is_upgraded() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let image = cx.with_vm(|vm| {
+            makepad_widgets::theme_mod(vm);
+            makepad_widgets::widgets_mod(vm);
+            let value = script_eval!(vm, { mod.widgets.Image {} });
+            WidgetRef::new_with_inner(Box::new(Image::script_from_value(vm, value))).as_image()
+        });
+        let key = PathBuf::from("reconcile-upgrade.png");
+        let small = Texture::new_with_format(
+            &mut cx,
+            TextureFormat::VecBGRAu8_32 {
+                width: 10,
+                height: 10,
+                data: Some(vec![0xff112233; 100]),
+                updated: TextureUpdated::Full,
+            },
+        );
+        let large = Texture::new_with_format(
+            &mut cx,
+            TextureFormat::VecBGRAu8_32 {
+                width: 40,
+                height: 20,
+                data: Some(vec![0xff112233; 800]),
+                updated: TextureUpdated::Full,
+            },
+        );
+        let mut cache = ImageCache::new();
+        cache
+            .map
+            .insert(key.clone(), ImageCacheEntry::Loaded(small.clone()));
+        cx.set_global(cache);
+        let initial_bytes = 50 * 50 * 4 * 6;
+        cx.set_global(ImageBudget {
+            images: vec![ImageLease {
+                scope: crate::media_cache::MediaFetchScope::capture(),
+                key: key.clone(),
+                _permit: ImagePermit::reserve(initial_bytes).unwrap(),
+                owners: vec![ImageOwner::new(&image, cx.drawing_id())],
+                texture: None,
+                let_go: Vec::new(),
+            }],
+            ..Default::default()
+        });
+        image.set_texture(&mut cx, Some(small));
+        collect_images(&mut cx);
+        assert_eq!(
+            cx.get_global::<ImageBudget>().images[0]._permit.0,
+            10 * 10 * 4 * 6
+        );
+
+        // Simulate downscale_to_drawn_size replacing the cached texture with a bigger one.
+        cx.get_global::<ImageCache>()
+            .map
+            .insert(key.clone(), ImageCacheEntry::Loaded(large.clone()));
+        image.set_texture(&mut cx, Some(large));
+        collect_images(&mut cx);
+        assert_eq!(
+            cx.get_global::<ImageBudget>().images[0]._permit.0,
+            40 * 20 * 4 * 6
+        );
+
+        release_image(&mut cx, &image);
+        collect_images(&mut cx);
+        assert!(cx.get_global::<ImageBudget>().images.is_empty());
+    }
+
+    #[test]
+    fn load_thumbnail_image_admits_and_draws_hidpi_and_8k_pngs_without_data_too_large() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.set_global(ImageCache::new());
+        let (img_hidpi, img_8k) = cx.with_vm(|vm| {
+            makepad_widgets::theme_mod(vm);
+            makepad_widgets::widgets_mod(vm);
+            let v1 = script_eval!(vm, {
+                mod.widgets.Image {
+                    width: 168.0,
+                    height: 112.0,
+                    fit: mod.widgets.ImageFit.Smallest,
+                    downscale_to_drawn_size: true,
+                }
+            });
+            let v2 = script_eval!(vm, {
+                mod.widgets.Image {
+                    width: 168.0,
+                    height: 112.0,
+                    fit: mod.widgets.ImageFit.Smallest,
+                    downscale_to_drawn_size: true,
+                }
+            });
+            (
+                WidgetRef::new_with_inner(Box::new(Image::script_from_value(vm, v1))).as_image(),
+                WidgetRef::new_with_inner(Box::new(Image::script_from_value(vm, v2))).as_image(),
+            )
+        });
+
+        let hidpi_png = fast_solid_png(2416, 1986);
+        let uhd_8k_png = fast_solid_png(7680, 4320);
+
+        load_thumbnail_image(
+            &img_hidpi,
+            &mut cx,
+            Path::new("jade-horse-2416x1986.png"),
+            hidpi_png,
+            TIMELINE_THUMBNAIL_MAX_SIDE,
+        )
+        .expect("2416x1986 HiDPI PNG must load as thumbnail without DataTooLarge");
+        load_thumbnail_image(
+            &img_8k,
+            &mut cx,
+            Path::new("photo-8k-7680x4320.png"),
+            uhd_8k_png,
+            TIMELINE_THUMBNAIL_MAX_SIDE,
+        )
+        .expect("8K 7680x4320 PNG must load as thumbnail without DataTooLarge");
+
+        assert_eq!(cx.get_global::<ImageBudget>().images.len(), 2);
+
+        // Draw both widgets in a headless pass with a real DrawPass/DrawList2d so
+        // `downscale_to_drawn_size` gets a non-zero rect and triggers
+        // `load_image_from_data_async_at_size`.
+        cx.redraw_all();
+        let size = dvec2(500.0, 300.0);
+        let pass = DrawPass::new(&mut cx);
+        pass.set_size(&mut cx, size);
+        let mut list = DrawList2d::new(&mut cx);
+        let event = DrawEvent::default();
+        let mut draw = makepad_widgets::makepad_draw::cx_draw::CxDraw::new(&mut cx, &event);
+        let mut draw_cx = Cx2d::new(&mut draw);
+        draw_cx.begin_pass(&pass, None);
+        list.begin_always(&mut draw_cx);
+        draw_cx.begin_root_turtle(size, Layout::flow_down());
+        let mut scope = Scope::empty();
+        let _ = img_hidpi.draw_walk(&mut draw_cx, &mut scope, Walk::fixed(168.0, 112.0));
+        let _ = img_8k.draw_walk(&mut draw_cx, &mut scope, Walk::fixed(168.0, 112.0));
+        draw_cx.end_pass_sized_turtle();
+        list.end(&mut draw_cx);
+        draw_cx.end_pass(&pass);
+        drop(draw_cx);
+        drop(draw);
+
+        assert_eq!(
+            cx.get_global::<ImageBudget>().images.len(),
+            2,
+            "both leases remain tracked after draw"
+        );
+        release_image(&mut cx, &img_hidpi);
+        release_image(&mut cx, &img_8k);
+        cx.begin_draw_context();
+        cx.begin_draw_context();
+        collect_images(&mut cx);
     }
 }
 

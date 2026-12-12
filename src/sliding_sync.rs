@@ -6740,7 +6740,27 @@ fn generate_upload_thumbnail(
     bytes: &[u8],
     file_name: &str,
 ) -> Option<matrix_sdk::attachment::Thumbnail> {
-    let img = match ::image::load_from_memory(bytes) {
+    use ::image::ImageDecoder;
+
+    let reader = match ::image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()
+    {
+        Ok(reader) => reader,
+        Err(e) => {
+            warning!("Failed to sniff image format for {file_name} upload thumbnail: {e:?}");
+            return None;
+        }
+    };
+    let mut decoder = match reader.into_decoder() {
+        Ok(decoder) => decoder,
+        Err(e) => {
+            warning!("Failed to open decoder for {file_name} upload thumbnail: {e:?}");
+            return None;
+        }
+    };
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(::image::metadata::Orientation::NoTransforms);
+    let img = match ::image::DynamicImage::from_decoder(decoder) {
         Ok(img) => img,
         Err(e) => {
             warning!("Failed to decode {file_name} for upload thumbnail: {e:?}");
@@ -6750,7 +6770,8 @@ fn generate_upload_thumbnail(
     if img.width() <= UPLOAD_THUMBNAIL_MAX_SIDE && img.height() <= UPLOAD_THUMBNAIL_MAX_SIDE {
         return None;
     }
-    let thumb = img.thumbnail(UPLOAD_THUMBNAIL_MAX_SIDE, UPLOAD_THUMBNAIL_MAX_SIDE);
+    let mut thumb = img.thumbnail(UPLOAD_THUMBNAIL_MAX_SIDE, UPLOAD_THUMBNAIL_MAX_SIDE);
+    thumb.apply_orientation(orientation);
     let (width, height) = (thumb.width(), thumb.height());
     if width == 0 || height == 0 {
         return None;

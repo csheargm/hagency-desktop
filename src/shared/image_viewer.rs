@@ -1278,8 +1278,11 @@ fn decode_viewer_image(data: &[u8], max_side: Option<usize>) -> Result<ImageBuff
 
 fn downscale_image_buffer(src: &ImageBuffer, max_side: usize) -> ImageBuffer {
     let (sw, sh) = (src.width, src.height);
+    if sw == 0 || sh == 0 || max_side == 0 || src.data.len() < sw.saturating_mul(sh) {
+        return src.clone();
+    }
     let (tw, th) = crate::memory_budget::fit_within_max_side(sw, sh, max_side);
-    if (tw, th) == (sw, sh) || src.data.len() < sw.saturating_mul(sh) {
+    if (tw, th) == (sw, sh) {
         return src.clone();
     }
     let mut out = Vec::with_capacity(tw * th);
@@ -1339,6 +1342,31 @@ mod lifetime_tests {
         assert_eq!((resized.width, resized.height), (100, 50));
         assert_eq!(resized.data.len(), 100 * 50);
         assert_eq!(resized.data[0], 0xFF336699);
+
+        let mut wide = ImageBuffer::default();
+        wide.width = 8000;
+        wide.height = 100;
+        wide.data = vec![0xFF112233; 8000 * 100];
+        let resized_wide = downscale_image_buffer(&wide, 4096);
+        assert_eq!((resized_wide.width, resized_wide.height), (4096, 51));
+        let tiny_wide = downscale_image_buffer(&wide, 10);
+        assert_eq!((tiny_wide.width, tiny_wide.height), (10, 1));
+
+        let mut tall = ImageBuffer::default();
+        tall.width = 100;
+        tall.height = 8000;
+        tall.data = vec![0xFF445566; 100 * 8000];
+        let resized_tall = downscale_image_buffer(&tall, 4096);
+        assert_eq!((resized_tall.width, resized_tall.height), (51, 4096));
+        let tiny_tall = downscale_image_buffer(&tall, 10);
+        assert_eq!((tiny_tall.width, tiny_tall.height), (1, 10));
+
+        let zero = ImageBuffer::default();
+        let resized_zero = downscale_image_buffer(&zero, 100);
+        assert_eq!((resized_zero.width, resized_zero.height), (0, 0));
+
+        let zero_limit = downscale_image_buffer(&src, 0);
+        assert_eq!((zero_limit.width, zero_limit.height), (400, 200));
     }
     #[test]
     fn retired_viewer_drops_its_payload_and_closes_before_processing_late_decoder_events() {

@@ -842,6 +842,11 @@ impl MomentsPanel {
         match cache.try_get_media_or_fetch(&source, format) {
             (MediaCacheEntry::Loaded(data), _) => {
                 let key = format!("{}#moments-{full}", media_source_mxc(&source));
+                let max_side = if full {
+                    crate::memory_budget::DETAIL_PREVIEW_MAX_SIDE
+                } else {
+                    crate::memory_budget::TIMELINE_THUMBNAIL_MAX_SIDE
+                };
                 if widget
                     .show_image(cx, Some(source), |cx, img| {
                         crate::memory_budget::load_thumbnail_image(
@@ -849,7 +854,7 @@ impl MomentsPanel {
                             cx,
                             std::path::Path::new(&key),
                             data,
-                            crate::memory_budget::TIMELINE_THUMBNAIL_MAX_SIDE,
+                            max_side,
                         )
                         .map(|()| img.size_in_pixels(cx).unwrap_or_default())
                     })
