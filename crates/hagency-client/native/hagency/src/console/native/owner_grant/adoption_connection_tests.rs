@@ -96,7 +96,7 @@ async fn verify_current_connection_contract(
         .verified_enrollment_with(registry, "fixture_contribution".into(), |_| async {
             panic!("stale generation must be refused before provider observation");
             #[allow(unreachable_code)]
-            Ok(provider_fixture("synthetic-account"))
+            Ok::<VerifiedProviderAccount, NativeError>(provider_fixture("synthetic-account"))
         })
         .await
         .err()

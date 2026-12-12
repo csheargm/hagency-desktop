@@ -5,6 +5,8 @@ use crate::native_owner::{AgentRunMode, ManagementCommand, ManagementPermission 
 pub(super) struct ControlState {
     pub requires_local: bool,
     pub missing_feature: bool,
+    pub encrypted_delivery: Option<bool>,
+    pub automatic_delivery: bool,
     pub fail_readiness: bool,
     pub deny: bool,
     pub lose: bool,
@@ -23,16 +25,23 @@ fn control(s: &ControlState) -> Value {
 pub(super) fn management(path: &str, body: &Value, s: &mut State) -> Option<Value> {
     let c = &mut s.control;
     if path.ends_with("/session") {
-        return Some(
-            json!({"features":if c.missing_feature{vec![]}else{vec!["shared-run-control-v1"]}}),
-        );
+        let features = if c.missing_feature {
+            vec![]
+        } else {
+            vec!["shared-run-control-v1"]
+        };
+        let mut session = json!({"features": features});
+        if let Some(enabled) = c.encrypted_delivery {
+            session["encryptedDeliveryEnabled"] = json!(enabled);
+        }
+        return Some(session);
     }
     if path.ends_with("/readiness") {
         if c.fail_readiness {
             return Some(json!({"fixtureStatus":503,"error":"readiness_unavailable"}));
         }
         return Some(
-            json!({"readiness":{"control":control(c),"canRun":!c.deny,"canStop":!c.deny,"requiresLocalStop":c.requires_local,"runBlockingReason":null,"intakeEnabled":false,"automaticDeliveryEnabled":false},"observedAtMs":now()}),
+            json!({"readiness":{"control":control(c),"canRun":!c.deny,"canStop":!c.deny,"requiresLocalStop":c.requires_local,"runBlockingReason":null,"intakeEnabled":c.automatic_delivery,"automaticDeliveryEnabled":c.automatic_delivery},"observedAtMs":now()}),
         );
     }
     assert!(path.ends_with("/control"));
@@ -175,6 +184,36 @@ async fn native_run_control_pair_readiness_failure_and_wrong_role_have_no_effect
             .await
             .is_err()
     );
+    assert_eq!(f.state.lock().unwrap().control.writes, 0);
+    f.owner.shutdown().await;
+}
+#[tokio::test]
+async fn native_run_control_reports_encrypted_delivery_only_when_both_checks_pass() {
+    let f = Fixture::new().await;
+    let m = manager(&f).await;
+    for (automatic, encrypted, expected) in [
+        (true, None, None),
+        (false, Some(true), Some(false)),
+        (true, Some(false), Some(false)),
+        (true, Some(true), Some(true)),
+    ] {
+        {
+            let mut state = f.state.lock().unwrap();
+            state.control.automatic_delivery = automatic;
+            state.control.encrypted_delivery = encrypted;
+        }
+        let r = m
+            .central(ManagementCommand::AgentRunReadiness {
+                assignment_id: "assignment_control".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(r["readiness"]["automaticDeliveryEnabled"], automatic);
+        assert_eq!(
+            r["readiness"].get("encryptedDeliveryEnabled"),
+            expected.map(Value::Bool).as_ref()
+        );
+    }
     assert_eq!(f.state.lock().unwrap().control.writes, 0);
     f.owner.shutdown().await;
 }

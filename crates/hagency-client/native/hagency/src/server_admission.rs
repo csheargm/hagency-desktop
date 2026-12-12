@@ -2,6 +2,9 @@
 use reqwest::Url;
 use serde_json::Value;
 use std::{fmt, time::Duration};
+
+pub(crate) const SHARED_AGENT_E2EE: &str = "shared-agent-e2ee-v1";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServerMetadata {
     pub product: String,
@@ -91,9 +94,10 @@ pub fn validate_metadata(origin: &str, value: &Value) -> Result<ServerMetadata, 
     if value["product"] != "hagency-server" {
         return Err(AdmissionError::UnsupportedServer);
     }
-    if value["protocolVersion"].as_u64() != Some(3) {
-        return Err(AdmissionError::UnsupportedProtocol);
-    }
+    let protocol_version = value["protocolVersion"]
+        .as_u64()
+        .filter(|&version| version == 3)
+        .ok_or(AdmissionError::UnsupportedProtocol)?;
     let version = value["version"]
         .as_str()
         .filter(|s| {
@@ -149,7 +153,7 @@ pub fn validate_metadata(origin: &str, value: &Value) -> Result<ServerMetadata, 
     Ok(ServerMetadata {
         product: "hagency-server".into(),
         version: version.into(),
-        protocol_version: 2,
+        protocol_version,
         capabilities,
         homeserver: server.to_string(),
         issuer,
@@ -239,17 +243,14 @@ mod tests {
                 Err(AdmissionError::UnsupportedServer)
             );
         }
-        assert_eq!(
-            validate_metadata("https://hagency.test/", &metadata())
-                .unwrap()
-                .version,
-            "0.1.0"
-        );
+        let server = validate_metadata("https://hagency.test/", &metadata()).unwrap();
+        assert_eq!(server.version, "0.1.0");
+        assert_eq!(server.protocol_version, 3);
     }
     #[test]
     fn admission_requires_supported_protocol_capabilities_and_same_origin_issuer() {
         let mut value = metadata();
-        for version in [1, 2] {
+        for version in [1, 2, 4] {
             value["protocolVersion"] = json!(version);
             assert_eq!(
                 validate_metadata("https://hagency.test/", &value),
@@ -306,7 +307,7 @@ mod tests {
             .await
             .expect("standard HTTPS certificate/hostname and Hagency metadata validation");
         assert_eq!(metadata.product, "hagency-server");
-        assert_eq!(metadata.protocol_version, 2);
+        assert_eq!(metadata.protocol_version, 3);
     }
     #[tokio::test]
     async fn public_http_admission_never_follows_redirects_or_reads_credentials_for_matrix() {

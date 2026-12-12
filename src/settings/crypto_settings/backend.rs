@@ -151,7 +151,15 @@ pub(crate) async fn device_signed_on_server(client: &Client) -> Result<bool> {
     let mut request = get_keys::v3::Request::new();
     request.device_keys.insert(user.clone(), Vec::new());
     let response = client.send(request).await?;
-    let Some(signing) = response.self_signing_keys.get(&user) else {
+    device_signed_in_query(&response, &user, &device)
+}
+
+pub(crate) fn device_signed_in_query(
+    response: &get_keys::v3::Response,
+    user: &matrix_sdk::ruma::UserId,
+    device: &matrix_sdk::ruma::DeviceId,
+) -> Result<bool> {
+    let Some(signing) = response.self_signing_keys.get(user) else {
         return Ok(false);
     };
     let signing: serde_json::Value = serde_json::from_str(signing.json().get())?;
@@ -163,13 +171,15 @@ pub(crate) async fn device_signed_on_server(client: &Client) -> Result<bool> {
     };
     let Some(own) = response
         .device_keys
-        .get(&user)
-        .and_then(|devices| devices.get(&device))
+        .get(user)
+        .and_then(|devices| devices.get(device))
     else {
         return Ok(false);
     };
     let own: serde_json::Value = serde_json::from_str(own.json().get())?;
-    Ok(own["signatures"][user.as_str()].get(key).is_some())
+    Ok(own["signatures"][user.as_str()][key]
+        .as_str()
+        .is_some_and(|signature| !signature.is_empty()))
 }
 async fn snapshot(client: &Client, pin: &SessionPin) -> Result<Snapshot> {
     let own = identity(client, pin).await?;

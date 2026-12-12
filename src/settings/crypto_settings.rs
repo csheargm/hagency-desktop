@@ -7,7 +7,7 @@ mod pending;
 #[cfg(test)]
 pub(crate) mod test_support;
 use backend::{Operation, Progress, Snapshot, Update};
-pub(crate) use backend::device_signed_on_server;
+pub(crate) use backend::{device_signed_in_query, device_signed_on_server};
 
 script_mod! {
     use mod.prelude.widgets.*
