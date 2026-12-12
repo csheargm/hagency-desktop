@@ -631,7 +631,13 @@ script_mod! {
             content := MobileImageContent {
                 align: Align{x: 1.0}
                 username_view.visible: false
-                message +: { align: Align{x: 1.0} }
+                message +: {
+                    align: Align{x: 1.0}
+                    image +: {
+                        align: Align{x: 1.0}
+                        image_view +: { align: Align{x: 1.0} }
+                    }
+                }
             }
             profile := MobileMessageProfile {}
         }
@@ -646,7 +652,13 @@ script_mod! {
                 margin: Inset{top: 4.5}
                 align: Align{x: 1.0}
                 username_view.visible: false
-                message +: { align: Align{x: 1.0} }
+                message +: {
+                    align: Align{x: 1.0}
+                    image +: {
+                        align: Align{x: 1.0}
+                        image_view +: { align: Align{x: 1.0} }
+                    }
+                }
             }
             profile := OwnMessageProfile {}
         }

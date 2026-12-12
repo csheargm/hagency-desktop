@@ -232,7 +232,7 @@ script_mod! {
             details_scroll := ScrollYView {width: Fill height: Fill flow: Down padding: 16 spacing: 14
                 detail_author := Body {draw_text.color: mod.widgets.RINX_ACCENT}
                 detail_body := Body {}
-                detail_media := TextOrImage {width: Fill height: 260 visible: false image_view +: {height: Fill image +: {height: Fill fit: ImageFit.Smallest}}}
+                detail_media := TextOrImage {width: Fill height: 260 visible: false image_view +: {height: Fill image +: {width: Fill height: Fill fit: ImageFit.Smallest}}}
                 media_controls := View {width: Fill height: 40 flow: Right spacing: 8 visible: false
                     media_previous := ActionButton {text: #(crate::i18n::tr("Previous")) i18n_text: "Previous"}
                     media_download := ActionButton {text: #(crate::i18n::tr("Download")) i18n_text: "Download"}

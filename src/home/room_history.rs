@@ -327,7 +327,7 @@ script_mod! {
             visible: false width: Fill height: Fill flow: Down padding: 16 spacing: 16
             detail_metadata := Label {width: Fill flow: Flow.Right{wrap: true} draw_text +: {color: mod.widgets.RINX_ACCENT text_style: theme.font_regular {font_size: (11 * mod.widgets.RINX_TEXT_SCALE)}}}
             preview := TextOrImage {visible: false width: Fill height: 260
-                image_view +: {height: Fill image +: {height: Fill fit: ImageFit.Smallest}}
+                image_view +: {height: Fill image +: {width: Fill height: Fill fit: ImageFit.Smallest}}
             }
             detail_body := Label {width: Fill flow: Flow.Right{wrap: true} draw_text +: {color: mod.widgets.RINX_INK text_style: theme.font_regular {font_size: (12 * mod.widgets.RINX_TEXT_SCALE)}}}
             detail_hint := Label {width: Fill flow: Flow.Right{wrap: true} draw_text +: {color: mod.widgets.RINX_MUTED text_style: theme.font_regular {font_size: (10 * mod.widgets.RINX_TEXT_SCALE)}}}

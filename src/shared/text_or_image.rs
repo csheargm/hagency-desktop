@@ -11,7 +11,7 @@ script_mod! {
 
     mod.widgets.TextOrImage = #(TextOrImage::register_widget(vm)) {
 
-        width: Fit, height: Fit,
+        width: Fill, height: Fit,
         flow: Overlay,
 
         text_view := SolidView {
@@ -115,7 +115,7 @@ script_mod! {
         image_view := View {
             visible: false,
             cursor: MouseCursor.Default,
-            width: Fit, height: Fit,
+            width: Fill, height: Fit,
             image := Image {
                 width: Fill{max: 168.0}, height: Fit{max: FitBound.Abs(112.0)},
                 fit: ImageFit.Smallest,
@@ -427,20 +427,78 @@ pub enum TextOrImageAction {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use makepad_widgets::makepad_draw::cx_draw::CxDraw;
+    use std::sync::Arc;
+
+    fn test_cx() -> Cx {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.display_context.screen_size = dvec2(1280.0, 800.0);
+        cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+        });
+        cx
+    }
+
+    fn encode_png(width: u32, height: u32) -> Arc<[u8]> {
+        let img = ::image::RgbaImage::from_pixel(width, height, ::image::Rgba([40, 120, 210, 255]));
+        let mut buf = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut buf, ::image::ImageFormat::Png).unwrap();
+        Arc::from(buf.into_inner())
+    }
+
+    fn draw_widget(cx: &mut Cx, widget: &mut WidgetRef, width: f64, height: f64) {
+        cx.redraw_all();
+        let size = dvec2(width, height);
+        let pass = DrawPass::new(cx);
+        pass.set_size(cx, size);
+        let mut list = DrawList2d::new(cx);
+        let event = DrawEvent::default();
+        let mut draw = CxDraw::new(cx, &event);
+        let mut cx2d = Cx2d::new(&mut draw);
+        cx2d.begin_pass(&pass, None);
+        list.begin_always(&mut cx2d);
+        cx2d.begin_root_turtle(size, Layout::flow_down());
+        widget.draw_all(&mut cx2d, &mut Scope::empty());
+        cx2d.end_pass_sized_turtle();
+        list.end(&mut cx2d);
+        cx2d.end_pass(&pass);
+    }
+
+    fn load_test_image(
+        cx: &mut Cx,
+        widget: &TextOrImageRef,
+        cache_key: &str,
+        width: u32,
+        height: u32,
+    ) {
+        let png = encode_png(width, height);
+        let source = MediaSource::Plain(format!("mxc://example.org/{cache_key}").into());
+        widget
+            .show_image(cx, Some(source), |cx, img| {
+                crate::utils::load_image_with_cache_key(
+                    &img,
+                    cx,
+                    std::path::Path::new(cache_key),
+                    Arc::clone(&png),
+                )
+                .map(|()| img.size_in_pixels(cx).unwrap_or_default())
+            })
+            .expect("show_image should decode and load PNG");
+    }
 
     #[test]
     fn text_or_image_instantiates_without_script_errors() {
-        let mut cx = Cx::new(Box::new(|_, _| {}));
-        let widget = cx.with_vm(|vm| {
-            makepad_widgets::script_mod(vm);
-            crate::app::register_widgets(vm);
+        let mut cx = test_cx();
+        let mut root = cx.with_vm(|vm| {
             vm.bx.captured_errors = Some(Vec::new());
             let value = script_eval!(vm, { mod.widgets.TextOrImage {} });
             let widget = WidgetRef::script_from_value(vm, value);
             let errors = vm.take_errors();
             assert!(errors.is_empty(), "TextOrImage script errors: {errors:?}");
-            widget.as_text_or_image()
+            widget
         });
+        let widget = root.as_text_or_image();
         let source = MediaSource::Plain("mxc://example.org/pic".into());
         widget.show_undownloaded_card::<fn(&mut Cx, ImageRef) -> bool>(
             &mut cx,
@@ -451,5 +509,245 @@ mod tests {
             None,
         );
         assert!(widget.status().is_card());
+
+        draw_widget(&mut cx, &mut root, 500.0, 300.0);
+        let card_rect = root.view(&cx, ids!(card_view)).area().rect(&cx);
+        println!("default card_view rect: {:?}", card_rect);
+        assert!(
+            (card_rect.size.x - 248.0).abs() < 0.5 && (card_rect.size.y - 64.0).abs() < 0.5,
+            "expected card_view size (248, 64), got {:?}",
+            card_rect
+        );
+    }
+
+    #[test]
+    fn text_or_image_draws_landscape_and_portrait_images_nonzero() {
+        let mut cx = test_cx();
+        let mut root = cx.with_vm(|vm| {
+            vm.bx.captured_errors = Some(Vec::new());
+            let value = script_eval!(vm, { mod.widgets.TextOrImage {} });
+            let widget = WidgetRef::script_from_value(vm, value);
+            let errors = vm.take_errors();
+            assert!(errors.is_empty(), "TextOrImage script errors: {errors:?}");
+            widget
+        });
+        let widget = root.as_text_or_image();
+
+        // Landscape 360x220 inside 500px parent: should clamp width to ~168px, height ~102.7px.
+        load_test_image(&mut cx, &widget, "test-landscape-360x220", 360, 220);
+        draw_widget(&mut cx, &mut root, 500.0, 300.0);
+        let landscape_rect = root.image(&cx, ids!(image_view.image)).area().rect(&cx);
+        println!("left landscape 360x220 rect: {:?}", landscape_rect);
+        assert!(
+            landscape_rect.size.x > 40.0 && landscape_rect.size.x <= 168.5,
+            "landscape width out of range: {:?}",
+            landscape_rect
+        );
+        assert!(
+            landscape_rect.size.y > 40.0 && landscape_rect.size.y <= 112.5,
+            "landscape height out of range: {:?}",
+            landscape_rect
+        );
+        assert!(
+            landscape_rect.pos.x < 1.0,
+            "default TextOrImage should be left-aligned: {:?}",
+            landscape_rect
+        );
+
+        // Portrait 200x400 inside 500px parent: should clamp height to ~112px, width ~56px.
+        load_test_image(&mut cx, &widget, "test-portrait-200x400", 200, 400);
+        draw_widget(&mut cx, &mut root, 500.0, 300.0);
+        let portrait_rect = root.image(&cx, ids!(image_view.image)).area().rect(&cx);
+        println!("left portrait 200x400 rect: {:?}", portrait_rect);
+        assert!(
+            portrait_rect.size.x > 40.0 && portrait_rect.size.x <= 168.5,
+            "portrait width out of range: {:?}",
+            portrait_rect
+        );
+        assert!(
+            portrait_rect.size.y > 40.0 && portrait_rect.size.y <= 112.5,
+            "portrait height out of range: {:?}",
+            portrait_rect
+        );
+        assert!(
+            portrait_rect.pos.x < 1.0,
+            "default TextOrImage portrait should be left-aligned: {:?}",
+            portrait_rect
+        );
+    }
+
+    #[test]
+    fn text_or_image_right_aligned_draws_image_and_card_hugging_right_edge() {
+        let mut cx = test_cx();
+        let mut root = cx.with_vm(|vm| {
+            vm.bx.captured_errors = Some(Vec::new());
+            let value = script_eval!(vm, {
+                use mod.prelude.widgets.*
+                mod.widgets.TextOrImage {
+                    align: Align{x: 1.0}
+                    image_view +: { align: Align{x: 1.0} }
+                }
+            });
+            let widget = WidgetRef::script_from_value(vm, value);
+            let errors = vm.take_errors();
+            assert!(errors.is_empty(), "right-aligned TextOrImage script errors: {errors:?}");
+            widget
+        });
+        let widget = root.as_text_or_image();
+
+        // Landscape 360x220 in 500px container -> pos.x ~= 500 - 168 = 332.
+        load_test_image(&mut cx, &widget, "test-own-landscape-360x220", 360, 220);
+        draw_widget(&mut cx, &mut root, 500.0, 300.0);
+        let landscape_rect = root.image(&cx, ids!(image_view.image)).area().rect(&cx);
+        println!("right landscape 360x220 rect: {:?}", landscape_rect);
+        assert!(
+            landscape_rect.size.x > 40.0 && landscape_rect.size.x <= 168.5,
+            "own landscape width out of range: {:?}",
+            landscape_rect
+        );
+        assert!(
+            landscape_rect.size.y > 40.0 && landscape_rect.size.y <= 112.5,
+            "own landscape height out of range: {:?}",
+            landscape_rect
+        );
+        assert!(
+            landscape_rect.pos.x > 300.0,
+            "right-aligned landscape image should hug right edge (pos.x > 300): {:?}",
+            landscape_rect
+        );
+
+        // Portrait 200x400 in 500px container -> pos.x ~= 500 - 56 = 444.
+        load_test_image(&mut cx, &widget, "test-own-portrait-200x400", 200, 400);
+        draw_widget(&mut cx, &mut root, 500.0, 300.0);
+        let portrait_rect = root.image(&cx, ids!(image_view.image)).area().rect(&cx);
+        println!("right portrait 200x400 rect: {:?}", portrait_rect);
+        assert!(
+            portrait_rect.size.x > 40.0 && portrait_rect.size.x <= 168.5,
+            "own portrait width out of range: {:?}",
+            portrait_rect
+        );
+        assert!(
+            portrait_rect.size.y > 40.0 && portrait_rect.size.y <= 112.5,
+            "own portrait height out of range: {:?}",
+            portrait_rect
+        );
+        assert!(
+            portrait_rect.pos.x > 300.0,
+            "right-aligned portrait image should hug right edge (pos.x > 300): {:?}",
+            portrait_rect
+        );
+
+        // Undownloaded card in right-aligned container -> size (248, 64), pos.x ~= 252.
+        let source = MediaSource::Plain("mxc://example.org/own-card".into());
+        widget.show_undownloaded_card::<fn(&mut Cx, ImageRef) -> bool>(
+            &mut cx,
+            source,
+            "own_photo.png",
+            Some(98_000),
+            false,
+            None,
+        );
+        draw_widget(&mut cx, &mut root, 500.0, 300.0);
+        let card_rect = root.view(&cx, ids!(card_view)).area().rect(&cx);
+        println!("right card_view rect: {:?}", card_rect);
+        assert!(
+            (card_rect.size.x - 248.0).abs() < 0.5 && (card_rect.size.y - 64.0).abs() < 0.5,
+            "expected own card_view size (248, 64), got {:?}",
+            card_rect
+        );
+        assert!(
+            card_rect.pos.x > 240.0,
+            "right-aligned card_view should hug right edge: {:?}",
+            card_rect
+        );
+    }
+
+    #[test]
+    fn own_and_incoming_image_messages_draw_expected_rects() {
+        let mut cx = test_cx();
+        let (mut own_msg, mut incoming_msg, mut mobile_own_msg) = cx.with_vm(|vm| {
+            vm.bx.captured_errors = Some(Vec::new());
+            let own_val = script_eval!(vm, { mod.widgets.OwnImageMessage {} });
+            let own = WidgetRef::script_from_value(vm, own_val);
+            let inc_val = script_eval!(vm, { mod.widgets.ImageMessage {} });
+            let inc = WidgetRef::script_from_value(vm, inc_val);
+            let mob_val = script_eval!(vm, { mod.widgets.MobileOwnImageMessage {} });
+            let mob = WidgetRef::script_from_value(vm, mob_val);
+            let errors = vm.take_errors();
+            assert!(errors.is_empty(), "Image message script errors: {errors:?}");
+            (own, inc, mob)
+        });
+
+        let own_toi = own_msg.text_or_image(&cx, ids!(body.content.message.image));
+        load_test_image(&mut cx, &own_toi, "test-own-msg-360x220", 360, 220);
+        draw_widget(&mut cx, &mut own_msg, 600.0, 300.0);
+        let own_rect = own_msg
+            .image(&cx, ids!(body.content.message.image.image_view.image))
+            .area()
+            .rect(&cx);
+        println!("OwnImageMessage 360x220 in 600px rect: {:?}", own_rect);
+        assert!(
+            own_rect.size.x > 40.0 && own_rect.size.x <= 168.5,
+            "OwnImageMessage image width out of range: {:?}",
+            own_rect
+        );
+        assert!(
+            own_rect.size.y > 40.0 && own_rect.size.y <= 112.5,
+            "OwnImageMessage image height out of range: {:?}",
+            own_rect
+        );
+        assert!(
+            own_rect.pos.x > 300.0,
+            "OwnImageMessage image should sit on right side of 600px row: {:?}",
+            own_rect
+        );
+
+        let inc_toi = incoming_msg.text_or_image(&cx, ids!(body.content.message.image));
+        load_test_image(&mut cx, &inc_toi, "test-inc-msg-360x220", 360, 220);
+        draw_widget(&mut cx, &mut incoming_msg, 600.0, 300.0);
+        let inc_rect = incoming_msg
+            .image(&cx, ids!(body.content.message.image.image_view.image))
+            .area()
+            .rect(&cx);
+        println!("ImageMessage 360x220 in 600px rect: {:?}", inc_rect);
+        assert!(
+            inc_rect.size.x > 40.0 && inc_rect.size.x <= 168.5,
+            "ImageMessage image width out of range: {:?}",
+            inc_rect
+        );
+        assert!(
+            inc_rect.size.y > 40.0 && inc_rect.size.y <= 112.5,
+            "ImageMessage image height out of range: {:?}",
+            inc_rect
+        );
+        assert!(
+            inc_rect.pos.x < 120.0,
+            "ImageMessage image should stay left-aligned near sender avatar: {:?}",
+            inc_rect
+        );
+
+        let mob_toi = mobile_own_msg.text_or_image(&cx, ids!(body.content.message.image));
+        load_test_image(&mut cx, &mob_toi, "test-mob-own-200x400", 200, 400);
+        draw_widget(&mut cx, &mut mobile_own_msg, 500.0, 300.0);
+        let mob_rect = mobile_own_msg
+            .image(&cx, ids!(body.content.message.image.image_view.image))
+            .area()
+            .rect(&cx);
+        println!("MobileOwnImageMessage 200x400 in 500px rect: {:?}", mob_rect);
+        assert!(
+            mob_rect.size.x > 40.0 && mob_rect.size.x <= 168.5,
+            "MobileOwnImageMessage image width out of range: {:?}",
+            mob_rect
+        );
+        assert!(
+            mob_rect.size.y > 40.0 && mob_rect.size.y <= 112.5,
+            "MobileOwnImageMessage image height out of range: {:?}",
+            mob_rect
+        );
+        assert!(
+            mob_rect.pos.x > 300.0,
+            "MobileOwnImageMessage portrait image should sit on right side: {:?}",
+            mob_rect
+        );
     }
 }
