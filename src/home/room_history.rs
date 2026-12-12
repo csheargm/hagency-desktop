@@ -812,8 +812,14 @@ impl Widget for RoomHistoryPanel {
                             let variant = if matches!(format, MediaFormat::File) {"full"} else {"thumb"};
                             let key = format!("{}#history-{variant}", media_source_mxc(&image.source));
                             if preview.show_image(cx, Some(image.source.clone()), |cx, img| {
-                                crate::utils::load_image_with_cache_key(&img, cx, std::path::Path::new(&key), data)
-                                    .map(|()| img.size_in_pixels(cx).unwrap_or_default())
+                                crate::memory_budget::load_thumbnail_image(
+                                    &img,
+                                    cx,
+                                    std::path::Path::new(&key),
+                                    data,
+                                    crate::memory_budget::TIMELINE_THUMBNAIL_MAX_SIDE,
+                                )
+                                .map(|()| img.size_in_pixels(cx).unwrap_or_default())
                             }).is_err() {preview.show_text(cx, crate::i18n::tr("Preview unavailable. Download the image to view it."));}
                         }
                         (MediaCacheEntry::Requested, _) => preview.show_text(cx, crate::i18n::tr("Loading original photo…")),

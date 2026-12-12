@@ -6713,6 +6713,70 @@ async fn update_latest_event(room: &Room) {
 }
 
 
+const UPLOAD_THUMBNAIL_MAX_SIDE: u32 = 512;
+const UPLOAD_THUMBNAIL_MAX_SOURCE_PIXELS: u64 = 64 * 1024 * 1024;
+
+fn should_generate_upload_thumbnail(
+    mime_str: &str,
+    bytes: &[u8],
+    image_dimensions: Option<(u32, u32)>,
+) -> bool {
+    if !utils::is_supported_raster_image_mimetype(mime_str) {
+        return false;
+    }
+    if mime_str.eq_ignore_ascii_case("image/apng")
+        || makepad_widgets::makepad_draw::image_cache::is_animated_image(bytes)
+    {
+        return false;
+    }
+    let Some((w, h)) = image_dimensions else {
+        return false;
+    };
+    (w > UPLOAD_THUMBNAIL_MAX_SIDE || h > UPLOAD_THUMBNAIL_MAX_SIDE)
+        && u64::from(w).saturating_mul(u64::from(h)) <= UPLOAD_THUMBNAIL_MAX_SOURCE_PIXELS
+}
+
+fn generate_upload_thumbnail(
+    bytes: &[u8],
+    file_name: &str,
+) -> Option<matrix_sdk::attachment::Thumbnail> {
+    let img = match ::image::load_from_memory(bytes) {
+        Ok(img) => img,
+        Err(e) => {
+            warning!("Failed to decode {file_name} for upload thumbnail: {e:?}");
+            return None;
+        }
+    };
+    if img.width() <= UPLOAD_THUMBNAIL_MAX_SIDE && img.height() <= UPLOAD_THUMBNAIL_MAX_SIDE {
+        return None;
+    }
+    let thumb = img.thumbnail(UPLOAD_THUMBNAIL_MAX_SIDE, UPLOAD_THUMBNAIL_MAX_SIDE);
+    let (width, height) = (thumb.width(), thumb.height());
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let mut data = Vec::new();
+    if let Err(e) = thumb.write_to(&mut std::io::Cursor::new(&mut data), ::image::ImageFormat::Png)
+    {
+        warning!("Failed to encode PNG upload thumbnail for {file_name}: {e:?}");
+        return None;
+    }
+    let size = match matrix_sdk::ruma::UInt::try_from(data.len()) {
+        Ok(size) => size,
+        Err(e) => {
+            warning!("Upload thumbnail size overflow for {file_name}: {e:?}");
+            return None;
+        }
+    };
+    Some(matrix_sdk::attachment::Thumbnail {
+        data,
+        content_type: mime::IMAGE_PNG,
+        width: width.into(),
+        height: height.into(),
+        size,
+    })
+}
+
 /// Uploads a single attachment through the room's send queue and waits for `SentEvent`
 /// (or returns `true` immediately after queueing when offline).
 ///
@@ -6853,6 +6917,32 @@ async fn send_single_attachment(
             }),
         };
 
+        let (bytes, thumbnail) =
+            if should_generate_upload_thumbnail(content_type.essence_str(), &bytes, image_dimensions)
+            {
+                let shared_bytes = Arc::new(bytes);
+                let bytes_for_thumb = Arc::clone(&shared_bytes);
+                let file_name_for_log = file_data.file_name();
+                let thumb = match tokio::task::spawn_blocking(move || {
+                    generate_upload_thumbnail(&bytes_for_thumb, &file_name_for_log)
+                })
+                .await
+                {
+                    Ok(thumb) => thumb,
+                    Err(e) => {
+                        warning!(
+                            "Upload thumbnail task failed for {}: {e:?}",
+                            file_data.file_name()
+                        );
+                        None
+                    }
+                };
+                let bytes = Arc::try_unwrap(shared_bytes).unwrap_or_else(|arc| (*arc).clone());
+                (bytes, thumb)
+            } else {
+                (bytes, None)
+            };
+
         if let Err(e) = timeline
             .send_attachment(
                 AttachmentSource::Data {
@@ -6863,6 +6953,7 @@ async fn send_single_attachment(
                 TimelineAttachmentConfig {
                     txn_id: Some(txn_id.clone()),
                     info: Some(info),
+                    thumbnail,
                     caption: file_data
                         .caption
                         .as_ref()

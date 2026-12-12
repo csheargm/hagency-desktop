@@ -844,11 +844,12 @@ impl MomentsPanel {
                 let key = format!("{}#moments-{full}", media_source_mxc(&source));
                 if widget
                     .show_image(cx, Some(source), |cx, img| {
-                        crate::utils::load_image_with_cache_key(
+                        crate::memory_budget::load_thumbnail_image(
                             &img,
                             cx,
                             std::path::Path::new(&key),
                             data,
+                            crate::memory_budget::TIMELINE_THUMBNAIL_MAX_SIDE,
                         )
                         .map(|()| img.size_in_pixels(cx).unwrap_or_default())
                     })

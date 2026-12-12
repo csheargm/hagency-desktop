@@ -14,11 +14,21 @@ use makepad_widgets::{
     *,
 };
 
-pub const ENCODED_BYTES: usize = 64 * 1024 * 1024;
-pub const IMAGE_FILE_BYTES: usize = 8 * 1024 * 1024;
-pub const IMAGE_PIXELS_BYTES: usize = 16 * 1024 * 1024;
-pub const IMAGE_WORKING_BYTES: usize = 128 * 1024 * 1024;
-pub const GPU_TEXTURE_BYTES: u64 = 256 * 1024 * 1024;
+pub const ENCODED_BYTES: usize = 128 * 1024 * 1024;
+pub const IMAGE_FILE_BYTES: usize = 32 * 1024 * 1024;
+pub const IMAGE_PIXELS_BYTES: usize = 64 * 1024 * 1024;
+pub const IMAGE_WORKING_BYTES: usize = 384 * 1024 * 1024;
+pub const GPU_TEXTURE_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Maximum pixel dimension for compact timeline thumbnails decoded via `downscale_to_drawn_size`.
+pub const TIMELINE_THUMBNAIL_MAX_SIDE: usize = 512;
+/// Maximum pixel dimension when `ImageViewer` downscales huge (>16 MP / 8K) static photos.
+pub const VIEWER_DOWNSCALE_MAX_SIDE: usize = 4096;
+/// Secondary downscale cap when `ImageViewer` opens a large static photo while working memory is busy.
+const VIEWER_BUSY_DOWNSCALE_MAX_SIDE: usize = 2048;
+/// Hard source pixel ceiling (64 MP) for static images that will be downscaled to a bounded texture,
+/// admitting 4K/5K/8K/50MP photos while still rejecting decompression bombs.
+const MAX_DOWNSCALED_SOURCE_PIXELS: usize = 64 * 1024 * 1024;
 
 #[derive(Default)]
 struct EncodedLedger(Vec<Weak<[u8]>>);
@@ -72,6 +82,32 @@ impl Drop for ImagePermit {
     }
 }
 
+/// Admission decision for [`crate::shared::image_viewer::ImageViewer`].
+///
+/// When `max_side` is `Some(limit)`, the background decoder must downscale the decoded
+/// static raster image so its longest side is at most `limit` pixels to stay within the
+/// reserved [`ImagePermit`].
+#[derive(Debug)]
+pub struct ViewerDecodePlan {
+    pub permit: ImagePermit,
+    pub max_side: Option<usize>,
+}
+
+/// Scales `(width, height)` proportionally so `max(width, height) <= max_side`.
+pub(crate) fn fit_within_max_side(width: usize, height: usize, max_side: usize) -> (usize, usize) {
+    if width == 0 || height == 0 || max_side == 0 {
+        return (width.max(1), height.max(1));
+    }
+    let longest = width.max(height);
+    if longest <= max_side {
+        return (width, height);
+    }
+    let scale = max_side as f64 / longest as f64;
+    let tw = ((width as f64 * scale).round() as usize).clamp(1, max_side);
+    let th = ((height as f64 * scale).round() as usize).clamp(1, max_side);
+    (tw, th)
+}
+
 pub fn reserve_viewer(cx: &mut Cx, data: &[u8]) -> Result<ImagePermit, ImageError> {
     let bytes = image_cost(data, Path::new(""))?;
     if !gpu_image_fits(
@@ -82,6 +118,52 @@ pub fn reserve_viewer(cx: &mut Cx, data: &[u8]) -> Result<ImagePermit, ImageErro
         return Err(too_large(bytes, IMAGE_WORKING_BYTES));
     }
     ImagePermit::reserve(bytes)
+}
+
+/// Reserves working memory for `ImageViewer`, falling back to bounded downscaling
+/// (`<= 4096px`, or `<= 2048px` if working memory is busy) for huge static raster images
+/// (>16 MP / 8K) instead of failing with `DataTooLarge`.
+pub fn reserve_viewer_with_downscale(
+    cx: &mut Cx,
+    data: &[u8],
+) -> Result<ViewerDecodePlan, ImageError> {
+    match reserve_viewer(cx, data) {
+        Ok(permit) => return Ok(ViewerDecodePlan { permit, max_side: None }),
+        Err(ImageError::DataTooLarge { .. }) => {}
+        Err(err) => return Err(err),
+    }
+
+    let (w, h) = static_downscale_dimensions(data, Path::new(""))?;
+    let allocated = cached_texture_bytes(cx);
+    for cap in [VIEWER_DOWNSCALE_MAX_SIDE, VIEWER_BUSY_DOWNSCALE_MAX_SIDE] {
+        if w <= cap && h <= cap {
+            continue;
+        }
+        let (tw, th) = fit_within_max_side(w, h, cap);
+        let Some(pixels_bytes) = tw.checked_mul(th).and_then(|p| p.checked_mul(4)) else {
+            continue;
+        };
+        if pixels_bytes > IMAGE_PIXELS_BYTES {
+            continue;
+        }
+        let Some(working_bytes) = pixels_bytes.checked_mul(6) else {
+            continue;
+        };
+        if !gpu_image_fits(allocated, IMAGE_WORKING.load(Ordering::Acquire), working_bytes) {
+            continue;
+        }
+        if let Ok(permit) = ImagePermit::reserve(working_bytes) {
+            return Ok(ViewerDecodePlan {
+                permit,
+                max_side: Some(cap),
+            });
+        }
+    }
+
+    Err(too_large(
+        w.saturating_mul(h).saturating_mul(4),
+        IMAGE_PIXELS_BYTES,
+    ))
 }
 
 fn gpu_image_fits(allocated: u64, held: usize, next: usize) -> bool {
@@ -278,6 +360,34 @@ pub fn load_image(
     key: &Path,
     data: Arc<[u8]>,
 ) -> Result<(), ImageError> {
+    load_image_with_cost(img, cx, key, data, image_cost)
+}
+
+/// Loads an image into a widget whose `Image` downscales to its drawn thumbnail size
+/// (`downscale_to_drawn_size: true`), bounding its working-set admission to `max_side`
+/// for static raster images so large 4K/5K/8K photos never fail with `DataTooLarge`.
+pub fn load_thumbnail_image(
+    img: &ImageRef,
+    cx: &mut Cx,
+    key: &Path,
+    data: Arc<[u8]>,
+    max_side: usize,
+) -> Result<(), ImageError> {
+    load_image_with_cost(img, cx, key, data, |bytes, path| {
+        thumbnail_image_cost(bytes, path, max_side)
+    })
+}
+
+fn load_image_with_cost<F>(
+    img: &ImageRef,
+    cx: &mut Cx,
+    key: &Path,
+    data: Arc<[u8]>,
+    cost_fn: F,
+) -> Result<(), ImageError>
+where
+    F: Fn(&[u8], &Path) -> Result<usize, ImageError>,
+{
     if !cx.has_global::<ImageBudget>() {
         cx.set_global(ImageBudget::default());
     }
@@ -300,7 +410,7 @@ pub fn load_image(
         if !cached {
             // Failed/externally evicted keys may decode again. Recheck their
             // headers so a changed response cannot reuse a smaller old lease.
-            let next = image_cost(&data, key)?;
+            let next = cost_fn(&data, key)?;
             let reserved = cx.get_global::<ImageBudget>().images[index]._permit.0;
             if next > reserved {
                 return Err(too_large(next, reserved));
@@ -311,7 +421,7 @@ pub fn load_image(
         budget.images[index].owners.push(ImageOwner::new(img));
         return img.load_image_from_data_async(cx, key, data);
     }
-    let bytes = image_cost(&data, key)?;
+    let bytes = cost_fn(&data, key)?;
     if !admit_encoded(&data) {
         return Err(too_large(data.len(), ENCODED_BYTES));
     }
@@ -393,6 +503,79 @@ pub fn image_cost(data: &[u8], key: &Path) -> Result<usize, ImageError> {
     }
     // Include decoder scratch/composition, final pixels and mips. This is an
     // admission estimate, not a claim about allocator/driver RSS accounting.
+    bytes
+        .checked_mul(6)
+        .ok_or_else(|| too_large(usize::MAX, IMAGE_WORKING_BYTES))
+}
+
+/// Validates a static raster image header for bounded downscaling, returning its
+/// `(width, height)` if it is a static raster image within [`IMAGE_FILE_BYTES`] and
+/// [`MAX_DOWNSCALED_SOURCE_PIXELS`]. Animated images and >64 MP bombs are rejected.
+fn static_downscale_dimensions(data: &[u8], key: &Path) -> Result<(usize, usize), ImageError> {
+    if data.len() > IMAGE_FILE_BYTES {
+        return Err(too_large(data.len(), IMAGE_FILE_BYTES));
+    }
+    if image_cache::looks_like_svg(data) {
+        return Err(ImageError::UnsupportedFormat);
+    }
+    if data.starts_with(&[0, 0, 1, 0]) {
+        validate_ico(data)?;
+    }
+    let (w, h) = image_cache::image_size_by_data(data, key)?;
+    let frames = animation_frames(data).ok_or(ImageError::UnsupportedFormat)?;
+    let animated_png =
+        data.starts_with(b"\x89PNG\r\n\x1a\n") && png_animation_frames(data)?.is_some();
+    if frames > 1 || animated_png {
+        return Err(too_large(
+            w.saturating_mul(h).saturating_mul(4),
+            IMAGE_PIXELS_BYTES,
+        ));
+    }
+    let pixels = w
+        .checked_mul(h)
+        .ok_or_else(|| too_large(usize::MAX, MAX_DOWNSCALED_SOURCE_PIXELS * 4))?;
+    if pixels > MAX_DOWNSCALED_SOURCE_PIXELS {
+        return Err(too_large(
+            pixels.saturating_mul(4),
+            MAX_DOWNSCALED_SOURCE_PIXELS * 4,
+        ));
+    }
+    Ok((w, h))
+}
+
+/// Admission cost for a thumbnail image whose widget downscales static rasters to `max_side`.
+/// Animated images and images already `<= max_side` use [`image_cost`] directly.
+pub fn thumbnail_image_cost(data: &[u8], key: &Path, max_side: usize) -> Result<usize, ImageError> {
+    if data.len() > IMAGE_FILE_BYTES {
+        return Err(too_large(data.len(), IMAGE_FILE_BYTES));
+    }
+    if image_cache::looks_like_svg(data) {
+        return Err(ImageError::UnsupportedFormat);
+    }
+    if data.starts_with(&[0, 0, 1, 0]) {
+        validate_ico(data)?;
+    }
+    let (w, h) = image_cache::image_size_by_data(data, key)?;
+    let frames = animation_frames(data).ok_or(ImageError::UnsupportedFormat)?;
+    let animated_png =
+        data.starts_with(b"\x89PNG\r\n\x1a\n") && png_animation_frames(data)?.is_some();
+    if frames > 1 || animated_png || (w <= max_side && h <= max_side) {
+        return image_cost(data, key);
+    }
+    let pixels = w
+        .checked_mul(h)
+        .ok_or_else(|| too_large(usize::MAX, MAX_DOWNSCALED_SOURCE_PIXELS * 4))?;
+    if pixels > MAX_DOWNSCALED_SOURCE_PIXELS {
+        return Err(too_large(
+            pixels.saturating_mul(4),
+            MAX_DOWNSCALED_SOURCE_PIXELS * 4,
+        ));
+    }
+    let (tw, th) = fit_within_max_side(w, h, max_side);
+    let bytes = tw
+        .checked_mul(th)
+        .and_then(|p| p.checked_mul(4))
+        .ok_or_else(|| too_large(usize::MAX, IMAGE_PIXELS_BYTES))?;
     bytes
         .checked_mul(6)
         .ok_or_else(|| too_large(usize::MAX, IMAGE_WORKING_BYTES))
@@ -783,7 +966,7 @@ mod tests {
         assert!(ledger.admit(&data));
         assert!(ledger.admit(&data.clone()));
         let mut held = vec![data];
-        for _ in 1..8 {
+        for _ in 1..(ENCODED_BYTES / IMAGE_FILE_BYTES) {
             let next = vec![0; IMAGE_FILE_BYTES].into();
             assert!(ledger.admit(&next));
             held.push(next);
@@ -809,6 +992,99 @@ mod tests {
         assert_eq!(animation_frames(&png), Some(4096));
         png[18] = 0x20;
         assert_eq!(animation_frames(&png), None);
+    }
+
+    fn png_crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &byte in data {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn synthetic_png_header(width: u32, height: u32) -> Vec<u8> {
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut ihdr = Vec::with_capacity(17);
+        ihdr.extend_from_slice(b"IHDR");
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
+        out.extend_from_slice(&13u32.to_be_bytes());
+        out.extend_from_slice(&ihdr);
+        out.extend_from_slice(&png_crc32(&ihdr).to_be_bytes());
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(b"IEND");
+        out.extend_from_slice(&png_crc32(b"IEND").to_be_bytes());
+        out
+    }
+
+    #[test]
+    fn image_cost_admits_4k_and_rejects_8k_decompression_bomb() {
+        let hidpi = synthetic_png_header(2416, 1986);
+        assert_eq!(
+            image_cost(&hidpi, Path::new("jade-horse.png")).unwrap(),
+            2416 * 1986 * 4 * 6
+        );
+
+        let uhd_4k = synthetic_png_header(3840, 2160);
+        assert_eq!(
+            image_cost(&uhd_4k, Path::new("4k.png")).unwrap(),
+            3840 * 2160 * 4 * 6
+        );
+
+        let uhd_5k = synthetic_png_header(5120, 2880);
+        assert_eq!(
+            image_cost(&uhd_5k, Path::new("5k.png")).unwrap(),
+            5120 * 2880 * 4 * 6
+        );
+
+        let bomb_8k = synthetic_png_header(8192, 4320);
+        assert!(matches!(
+            image_cost(&bomb_8k, Path::new("8k.png")),
+            Err(ImageError::DataTooLarge { bytes, limit })
+                if bytes == 8192 * 4320 * 4 && limit == IMAGE_PIXELS_BYTES
+        ));
+    }
+
+    #[test]
+    fn thumbnail_cost_bounds_large_static_rasters_and_rejects_huge_bombs() {
+        let uhd_4k = synthetic_png_header(3840, 2160);
+        let cost_4k = thumbnail_image_cost(&uhd_4k, Path::new("4k.png"), TIMELINE_THUMBNAIL_MAX_SIDE).unwrap();
+        assert_eq!(cost_4k, 512 * 288 * 4 * 6);
+
+        let uhd_8k = synthetic_png_header(7680, 4320);
+        let cost_8k = thumbnail_image_cost(&uhd_8k, Path::new("8k.png"), TIMELINE_THUMBNAIL_MAX_SIDE).unwrap();
+        assert_eq!(cost_8k, 512 * 288 * 4 * 6);
+
+        let huge_bomb = synthetic_png_header(16384, 16384);
+        assert!(matches!(
+            thumbnail_image_cost(&huge_bomb, Path::new("bomb.png"), TIMELINE_THUMBNAIL_MAX_SIDE),
+            Err(ImageError::DataTooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn viewer_downscale_plan_keeps_4k_native_and_downscales_8k_to_4096() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let uhd_4k = synthetic_png_header(3840, 2160);
+        let plan_4k = reserve_viewer_with_downscale(&mut cx, &uhd_4k).unwrap();
+        assert_eq!(plan_4k.max_side, None);
+        drop(plan_4k);
+
+        let uhd_8k = synthetic_png_header(7680, 4320);
+        let plan_8k = reserve_viewer_with_downscale(&mut cx, &uhd_8k).unwrap();
+        assert_eq!(plan_8k.max_side, Some(VIEWER_DOWNSCALE_MAX_SIDE));
+        drop(plan_8k);
+
+        let huge_bomb = synthetic_png_header(16384, 16384);
+        assert!(matches!(
+            reserve_viewer_with_downscale(&mut cx, &huge_bomb),
+            Err(ImageError::DataTooLarge { .. })
+        ));
     }
 }
 

@@ -73,14 +73,14 @@ impl Server {
                     let _ = write!(
                         socket,
                         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        (8 * 1024 * 1024) + 1
+                        crate::memory_budget::IMAGE_FILE_BYTES + 1
                     );
                 } else if path.contains("/chunked") {
                     let _ = write!(
                         socket,
                         "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
                     );
-                    let chunk = vec![1; (8 * 1024 * 1024) / 2 + 1];
+                    let chunk = vec![1; crate::memory_budget::IMAGE_FILE_BYTES / 2 + 1];
                     for _ in 0..2 {
                         let _ = write!(socket, "{:x}\r\n", chunk.len());
                         let _ = socket.write_all(&chunk);

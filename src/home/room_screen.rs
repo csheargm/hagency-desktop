@@ -7244,8 +7244,14 @@ fn show_loaded_timeline_image(
     let variant = if matches!(media_format, MediaFormat::File) { "full" } else { "thumb" };
     let cache_key = format!("{}#{variant}", media_source_mxc(cache_source));
     let show_image_result = text_or_image_ref.show_image(cx, Some(click_source), |cx, img| {
-        utils::load_image_with_cache_key(&img, cx, std::path::Path::new(&cache_key), Arc::clone(data))
-            .map(|()| img.size_in_pixels(cx).unwrap_or_default())
+        crate::memory_budget::load_thumbnail_image(
+            &img,
+            cx,
+            std::path::Path::new(&cache_key),
+            Arc::clone(data),
+            crate::memory_budget::TIMELINE_THUMBNAIL_MAX_SIDE,
+        )
+        .map(|()| img.size_in_pixels(cx).unwrap_or_default())
     });
     if let Err(e) = show_image_result {
         let err_str = crate::i18n::format(
@@ -7306,7 +7312,7 @@ fn populate_timeline_image_content(
     }
 
     let thumbnail_source = image_info_source.and_then(|info| info.thumbnail_source.as_ref());
-    // Oversized guard (> 8 MiB IMAGE_FILE_BYTES without a separate thumbnail): offer OS Save-As.
+    // Oversized guard (> IMAGE_FILE_BYTES without a separate thumbnail): offer OS Save-As.
     if let Some(sz) = effective_size
         && sz > crate::memory_budget::IMAGE_FILE_BYTES as u64
         && thumbnail_source.is_none()
