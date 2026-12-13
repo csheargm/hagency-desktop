@@ -440,6 +440,12 @@ pub fn effective_is_desktop(cx: &mut Cx) -> bool {
         .unwrap_or(true) // Before the first selection, default to desktop mode
 }
 
+/// Sets the layout [`effective_is_desktop()`] reports, as [`HomeScreen`] does on a selection.
+#[cfg(test)]
+pub(crate) fn set_effective_is_desktop_for_test(cx: &mut Cx, is_desktop: Option<bool>) {
+    cx.global::<MainViewIsDesktop>().0 = is_desktop;
+}
+
 
 #[derive(Script, Widget)]
 pub struct HomeScreen {

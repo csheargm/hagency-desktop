@@ -242,6 +242,12 @@ impl MainDesktopUI {
     /// Updates the room order, current selection, and app state.
     fn select_room(&mut self, cx: &mut Cx, room: Option<SelectedRoom>) {
         self.close_moments(cx);
+        // The tab being left keeps its RoomScreen, hidden, so tell it before it goes.
+        if let Some(previous) = self.most_recently_selected_room.as_ref()
+            && room.as_ref() != Some(previous)
+        {
+            self.flush_room_tab_read_receipts(cx, previous.tab_id());
+        }
         let dock = self.view.dock(cx, ids!(dock));
         if let Some(room) = room {
             dock.select_tab(cx, room.tab_id());
@@ -352,11 +358,16 @@ impl MainDesktopUI {
             self.init_all_visible_tabs(cx);
             return;
         };
+        let is_active_tab = self.most_recently_selected_room.as_ref() == Some(&room_being_closed);
+        // Closing drops the tab's RoomScreen, which can't send anything then, and a thread's
+        // timeline is freed just below. A background tab isn't in view, so has nothing due.
+        if is_active_tab {
+            self.flush_room_tab_read_receipts(cx, tab_id);
+        }
         // If we're closing a thread timeline, free up its resources & bkgd async tasks.
         room_being_closed.close_thread_timeline(cx);
         self.room_order.retain(|sr| sr != &room_being_closed);
 
-        let is_active_tab = self.most_recently_selected_room.as_ref() == Some(&room_being_closed);
         let room_to_select = if is_active_tab {
             self.room_order.last().cloned()
         } else {
@@ -370,6 +381,16 @@ impl MainDesktopUI {
         self.select_room(cx, room_to_select);
 
         self.init_all_visible_tabs(cx);
+    }
+
+    /// Sends the read receipts due for the room shown in the given tab, if it's a timeline.
+    ///
+    /// Tabs closed in bulk (background tabs, all tabs on logout or when app state clears)
+    /// are not in view and send nothing; neither does a RoomScreen when it's dropped.
+    fn flush_room_tab_read_receipts(&self, cx: &mut Cx, tab_id: LiveId) {
+        if matches!(self.open_rooms.get(&tab_id), Some(SelectedRoom::JoinedRoom { .. } | SelectedRoom::Thread { .. })) {
+            self.view.dock(cx, ids!(dock)).item(tab_id).as_room_screen().flush_read_receipts_before_hide(cx);
+        }
     }
 
     /// Closes every room tab except the currently-selected one

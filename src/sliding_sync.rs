@@ -3162,11 +3162,36 @@ async fn matrix_worker_task(
                     continue;
                 };
 
-                // Unread counts get refreshed by the own_user_read_receipts subscriber,
-                // so we don't need to send any updates to the UI here.
+                // The own_user_read_receipts subscriber refreshes unread counts, but only while
+                // the room stays open, so a receipt sent just before switching away refreshes
+                // the rooms list here too.
                 let _send_rr_task = crate::account_session::spawn(async move {
                     match timeline.send_single_receipt(receipt_type.clone(), event_id.clone()).await {
-                        Ok(sent) => log!("{} {receipt_type} read receipt to {timeline_kind} for event {event_id}", if sent { "Sent" } else { "Already sent" }),
+                        Ok(sent) => {
+                            log!("{} {receipt_type} read receipt to {timeline_kind} for event {event_id}", if sent { "Sent" } else { "Already sent" });
+                            if let TimelineKind::MainRoom { room_id } = &timeline_kind
+                                && matches!(receipt_type, ReceiptType::Read | ReceiptType::ReadPrivate)
+                            {
+                                let latest_event_id = timeline.latest_event_id().await;
+                                let unread = unread_counts_after_read_receipt(
+                                    &event_id,
+                                    latest_event_id.as_deref(),
+                                    timeline.room().num_unread_messages(),
+                                    timeline.room().num_unread_mentions(),
+                                );
+                                if sender.send(TimelineUpdate::NewUnreadMessagesCount(UnreadMessageCount::Known(unread.0))).is_ok() {
+                                    SignalToUI::set_ui_signal();
+                                }
+                                // The marked-unread flag is the SetUnreadFlag request's to clear:
+                                // a main-thread receipt leaves the server's flag as it is.
+                                enqueue_rooms_list_update(RoomsListUpdate::UpdateNumUnreadMessages {
+                                    room_id: room_id.clone(),
+                                    is_marked_unread: None,
+                                    unread_messages: UnreadMessageCount::Known(unread.0),
+                                    unread_mentions: unread.1,
+                                });
+                            }
+                        }
                         Err(_e) => {
                             error!("Failed to send {receipt_type} read receipt to {timeline_kind} for event {event_id}; error: {_e:?}");
                             // Tell the RoomScreen to forget that it sent this read receipt so it can retry later.
@@ -4412,6 +4437,41 @@ fn addressed_again(msgtype: MessageType, agents: Vec<OwnedUserId>) -> RoomMessag
     let mut message = RoomMessageEventContent::new(msgtype);
     message.mentions = Some(ruma::events::Mentions::with_user_ids(agents));
     message
+}
+
+/// The unread message and mention counts to show once a main-room read receipt
+/// for `event_id` was sent, given the room's latest event and the SDK's counts.
+///
+/// A receipt for the latest event reads the whole room, even before the server
+/// confirms it; a receipt for an earlier event keeps the SDK's counts.
+/// The main timeline hides thread replies, so a room with unread thread replies also
+/// shows zero until the next sync refreshes its counts: a deliberate trade-off.
+fn unread_counts_after_read_receipt(
+    event_id: &EventId,
+    latest_event_id: Option<&EventId>,
+    unread_messages: u64,
+    unread_mentions: u64,
+) -> (u64, u64) {
+    if latest_event_id == Some(event_id) {
+        (0, 0)
+    } else {
+        (unread_messages, unread_mentions)
+    }
+}
+
+#[cfg(test)]
+mod read_receipt_unread_tests {
+    use super::*;
+
+    #[test]
+    fn a_receipt_for_the_latest_event_clears_the_unread_counts() {
+        let latest = matrix_sdk::ruma::event_id!("$latest");
+        let earlier = matrix_sdk::ruma::event_id!("$earlier");
+        assert_eq!(unread_counts_after_read_receipt(latest, Some(latest), 7, 2), (0, 0));
+        // A receipt within earlier messages keeps the SDK's counts rather than clearing them.
+        assert_eq!(unread_counts_after_read_receipt(earlier, Some(latest), 7, 2), (7, 2));
+        assert_eq!(unread_counts_after_read_receipt(latest, None, 7, 2), (7, 2));
+    }
 }
 
 /// Obtains the lock on `ALL_JOINED_ROOMS` and returns the timeline and timeline update sender for the given timeline kind.
