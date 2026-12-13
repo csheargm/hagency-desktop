@@ -834,9 +834,25 @@ impl HomeScreen {
         let covers = side.prepare(cx, size.x - rail - inset, rooms, desktop, saved_width);
         // Only the desktop page beside the left bar gives way to an overlay;
         // an unswitched Mobile variant this frame is never touched.
-        let page = self.view.widget(cx, ids!(Desktop.home_screen_page_flip));
+        let mut page = self.view.widget(cx, ids!(Desktop.home_screen_page_flip));
         if !page.is_empty() {
             page.set_visible(cx, !covers);
+            // A Fill page is laid out after the fixed-width region beside it, so a
+            // native layer in the region (a web page) would come first in the
+            // window's draw order and the whole chat would draw above it. Give
+            // the page its width up front while docked, so it draws first.
+            let docked = side.docked_width().filter(|_| desktop)
+                .map(|side_width| (size.x - rail - inset - side_width).max(0.0));
+            let width = page.walk(cx).width;
+            match docked {
+                Some(width_now) if width != Size::Fixed(width_now) => {
+                    script_apply_eval!(cx, page, {width: #(width_now)});
+                }
+                None if width != Size::fill() => {
+                    script_apply_eval!(cx, page, {width: mod.prelude.widgets_internal.Fill});
+                }
+                _ => {}
+            }
         } else if desktop {
             // The Desktop layout is created by this frame's draw: lay out again next frame.
             self.view.redraw(cx);
@@ -1383,7 +1399,7 @@ mod mini_apps_side_tests {
     use crate::hagency::ui::HagencyAction;
     use crate::miniapps::{
         MiniAppsAction,
-        side::{MiniAppsSideRegionRef, MiniAppsSideRegionWidgetExt, SideLayout, CHAT_MIN, HANDLE, SIDE_DEFAULT, SIDE_MIN},
+        side::{MiniAppsSideRegionRef, MiniAppsSideRegionWidgetExt, SideLayout, CHAT_MIN, HANDLE, ROOMS_DEFAULT, SIDE_DEFAULT, SIDE_MIN},
         surface::SurfaceKey,
     };
     use crate::shared::navigation_bar_button::NavigationBarButtonAction;
@@ -1787,6 +1803,210 @@ mod mini_apps_side_tests {
         assert!(docked.size.x - HANDLE >= SIDE_MIN && docked.size.x < 560.0, "{docked:?}");
         assert!(dock.size.x - 300.0 >= CHAT_MIN - 0.5, "{dock:?}");
         assert_eq!(state.mini_apps_width, Some(560.0), "the person's choice is kept for wider windows");
+    }
+
+    /// What a frame drew, in draw order: GPU rects and native layers.
+    #[derive(Debug)]
+    enum Drawn {
+        Rect(Rect),
+        NativeLayer,
+    }
+
+    /// Everything drawn under `list` in draw order, sub lists in place.
+    fn draw_order(cx: &Cx, list: DrawListId, out: &mut Vec<Drawn>) {
+        let draw_list = &cx.draw_lists[list];
+        for index in 0..draw_list.draw_items.len() {
+            let item = &draw_list.draw_items[index];
+            match &item.kind {
+                CxDrawKind::NativeLayer {..} => out.push(Drawn::NativeLayer),
+                CxDrawKind::SubList(sub) => draw_order(cx, *sub, out),
+                CxDrawKind::DrawCall(call) => {
+                    let Some(instances) = item.retained_instances.as_ref().map(|v| v.data()).or(item.instances.as_deref()) else { continue };
+                    let mapping = &cx.draw_shaders.shaders[call.draw_shader_id.index].mapping;
+                    let (Some(pos), Some(size)) = (mapping.rect_pos, mapping.rect_size) else { continue };
+                    for instance in instances.chunks_exact(mapping.instances.total_slots) {
+                        out.push(Drawn::Rect(Rect {
+                            pos: dvec2(instance[pos] as f64, instance[pos + 1] as f64),
+                            size: dvec2(instance[size] as f64, instance[size + 1] as f64),
+                        }));
+                    }
+                }
+                CxDrawKind::Empty => {}
+            }
+        }
+    }
+
+    /// One frame drawn as the app draws it: in a window's main pass with an
+    /// overlay, so native layers are recorded (no OS window is created).
+    /// Returns everything the frame drew, in draw order.
+    fn window_frame(cx: &mut Cx, window: &WindowHandle, home: &mut HomeScreen, state: &mut AppState, width: f64) -> Vec<Drawn> {
+        let mut root = None;
+        let emitted = cx.capture_actions(|cx| {
+            cx.redraw_all();
+            let pass = DrawPass::new(cx);
+            pass.set_size(cx, dvec2(width, HEIGHT));
+            window.set_pass(cx, &pass);
+            let mut list = DrawList2d::new(cx);
+            let overlay = cx.with_vm(|vm| Overlay::script_new(vm));
+            let event = DrawEvent::default();
+            let mut draw = CxDraw::new(cx, &event);
+            let mut cx2d = Cx2d::new(&mut draw);
+            cx2d.begin_pass(&pass, None);
+            list.begin_always(&mut cx2d);
+            root = cx2d.get_current_draw_list_id();
+            overlay.begin(&mut cx2d);
+            cx2d.begin_root_turtle(dvec2(width, HEIGHT), Layout::flow_overlay());
+            home.draw_walk_all(&mut cx2d, &mut Scope::with_data(state), Walk {
+                width: Size::Fixed(width),
+                height: Size::Fixed(HEIGHT),
+                ..Walk::default()
+            });
+            cx2d.end_pass_sized_turtle();
+            overlay.end(&mut cx2d);
+            list.end(&mut cx2d);
+            cx2d.end_pass(&pass);
+        });
+        deliver(cx, home, state, emitted);
+        let mut drawn = Vec::new();
+        draw_order(cx, root.expect("the pass has a root list"), &mut drawn);
+        drawn
+    }
+
+    fn docked_home(width: f64) -> (Cx, WindowHandle, HomeScreen, AppState) {
+        let (mut cx, home, state) = home(width);
+        let window = WindowHandle::new(&mut cx);
+        window.cancel_initial_create(&mut cx);
+        (cx, window, home, state)
+    }
+
+    const NATIVE_BROWSER: bool = cfg!(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "windows"));
+
+    /// The chat page sits beside the docked region at full height, keeps the
+    /// rooms list and the chat's minimum, and the left bar, page and region
+    /// add up to the window's width exactly.
+    fn assert_docked_beside_chat(cx: &mut Cx, home: &HomeScreen, width: f64) -> Rect {
+        let page = home.view.widget(cx, ids!(Desktop.home_screen_page_flip));
+        assert!(page.visible(), "the chat page is shown beside the region");
+        let page_rect = page.area().rect(cx);
+        let dock = rect(cx, home, ids!(dock));
+        let docked = rect(cx, home, ids!(mini_apps_side));
+        assert_eq!(side(cx, home).layout(), SideLayout::Docked);
+        let walk = page.walk(cx).width;
+        assert!(matches!(walk, Size::Fixed(fixed) if (fixed - page_rect.size.x).abs() < 0.01),
+            "the page has its width before it draws: {walk:?} {page_rect:?}");
+        // The left bar ends where the page starts.
+        assert!(page_rect.pos.x > 0.0 && (page_rect.pos.x + page_rect.size.x + docked.size.x - width).abs() < 0.01,
+            "the bar, page and region fill the width: {page_rect:?} {docked:?}");
+        assert!((docked.pos.x - (page_rect.pos.x + page_rect.size.x)).abs() < 0.01,
+            "no gap or overlap: {page_rect:?} {docked:?}");
+        assert!(dock.pos.x + dock.size.x <= docked.pos.x + 0.5, "the chat is left of the region: {dock:?} {docked:?}");
+        assert!(dock.size.x >= ROOMS_DEFAULT + CHAT_MIN - 0.5 && dock.size.y > 0.0, "{dock:?}");
+        dock
+    }
+
+    /// Whatever the frame drew inside the chat comes before any native layer;
+    /// returns whether a native layer was drawn.
+    fn assert_chat_drawn_first(drawn: &[Drawn], dock: Rect) -> bool {
+        let inside = |r: &Rect| r.size.x > 0.0 && r.size.y > 0.0
+            && r.pos.x >= dock.pos.x - 0.5 && r.pos.x + r.size.x <= dock.pos.x + dock.size.x + 0.5
+            && r.pos.y >= dock.pos.y - 0.5 && r.pos.y + r.size.y <= dock.pos.y + dock.size.y + 0.5;
+        let chat: Vec<usize> = drawn.iter().enumerate()
+            .filter_map(|(index, item)| matches!(item, Drawn::Rect(r) if inside(r)).then_some(index))
+            .collect();
+        assert!(chat.len() > 10, "the chat was drawn: {} items", chat.len());
+        let native = drawn.iter().position(|item| matches!(item, Drawn::NativeLayer));
+        if let Some(native) = native {
+            let last = *chat.last().unwrap();
+            assert!(last < native, "the chat's item {last} draws after the native layer at {native}: {:?}", &drawn[native..=last]);
+        }
+        native.is_some()
+    }
+
+    #[test]
+    fn docked_web_reader_draws_chat_before_its_native_layer() {
+        use crate::shared::web_browser::WebBrowserAction;
+        let width = 1512.0;
+        let (mut cx, window, mut home, mut state) = docked_home(width);
+        window_frame(&mut cx, &window, &mut home, &mut state, width);
+        window_frame(&mut cx, &window, &mut home, &mut state, width);
+        open_chat(&mut cx, &mut home, &mut state);
+        window_frame(&mut cx, &window, &mut home, &mut state, width);
+        let full_chat = rect(&mut cx, &home, ids!(dock));
+        let region = side(&mut cx, &home);
+        region.web_action(&mut cx, &WebBrowserAction::Open("https://example.org/docs/guide.md".parse().unwrap()));
+        assert_eq!(region.tabs().len(), 1);
+        let mut drawn = Vec::new();
+        for _ in 0..3 {
+            drawn = window_frame(&mut cx, &window, &mut home, &mut state, width);
+        }
+        let dock = assert_docked_beside_chat(&mut cx, &home, width);
+        assert_eq!(assert_chat_drawn_first(&drawn, dock), NATIVE_BROWSER, "the web page is a native layer where one is supported");
+
+        // Dragged as wide as docking allows, the chat keeps its minimum and still draws first.
+        state.mini_apps_width = Some(900.0);
+        for _ in 0..2 {
+            drawn = window_frame(&mut cx, &window, &mut home, &mut state, width);
+        }
+        let dock = assert_docked_beside_chat(&mut cx, &home, width);
+        assert!((dock.size.x - (ROOMS_DEFAULT + CHAT_MIN)).abs() < 0.5, "{dock:?}");
+        assert_eq!(assert_chat_drawn_first(&drawn, dock), NATIVE_BROWSER);
+
+        // Closing the reader gives the chat its full width back.
+        region.web_action(&mut cx, &WebBrowserAction::Close);
+        assert!(region.tabs().is_empty());
+        for _ in 0..2 {
+            window_frame(&mut cx, &window, &mut home, &mut state, width);
+        }
+        assert_eq!(region.layout(), SideLayout::Hidden);
+        let page = home.view.widget(&mut cx, ids!(Desktop.home_screen_page_flip));
+        assert!(page.visible());
+        assert_eq!(page.walk(&mut cx).width, Size::fill());
+        assert_eq!(rect(&mut cx, &home, ids!(dock)).size.x, full_chat.size.x);
+    }
+
+    #[test]
+    fn docked_markdown_reader_keeps_chat_drawn_beside_it() {
+        use crate::shared::web_browser::WebBrowserAction;
+        let width = 1512.0;
+        let (mut cx, window, mut home, mut state) = docked_home(width);
+        window_frame(&mut cx, &window, &mut home, &mut state, width);
+        window_frame(&mut cx, &window, &mut home, &mut state, width);
+        open_chat(&mut cx, &mut home, &mut state);
+        window_frame(&mut cx, &window, &mut home, &mut state, width);
+        // First a Markdown document alone, which draws no native layer; then a
+        // web tab in the same reader, which must still draw after the chat.
+        let region = side(&mut cx, &home);
+        region.web_action(&mut cx, &WebBrowserAction::OpenMarkdown {
+            title: "notes.md".into(),
+            source: "# Heading\n\nBody text.".into(),
+            account: None,
+            attachment: None,
+            save: None,
+        });
+        let mut drawn = Vec::new();
+        for _ in 0..3 {
+            drawn = window_frame(&mut cx, &window, &mut home, &mut state, width);
+        }
+        let dock = assert_docked_beside_chat(&mut cx, &home, width);
+        assert!(!assert_chat_drawn_first(&drawn, dock), "a Markdown document is not a native layer");
+
+        // A web link opened in the same reader becomes its active tab.
+        region.web_action(&mut cx, &WebBrowserAction::Open("https://example.org/docs/guide".parse().unwrap()));
+        let reader = region.reader(&mut cx);
+        assert_eq!(reader.tab_count(), 2);
+        for _ in 0..2 {
+            drawn = window_frame(&mut cx, &window, &mut home, &mut state, width);
+        }
+        let dock = assert_docked_beside_chat(&mut cx, &home, width);
+        assert_eq!(assert_chat_drawn_first(&drawn, dock), NATIVE_BROWSER);
+
+        // Back on the document, the page's native layer is gone and the chat still draws.
+        reader.select_tab(&mut cx, 0);
+        for _ in 0..2 {
+            drawn = window_frame(&mut cx, &window, &mut home, &mut state, width);
+        }
+        let dock = assert_docked_beside_chat(&mut cx, &home, width);
+        assert!(!assert_chat_drawn_first(&drawn, dock));
     }
 
     #[test]

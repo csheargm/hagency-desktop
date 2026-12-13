@@ -959,6 +959,20 @@ impl WebBrowserRef {
     pub fn browser_id(&self) -> Option<SystemBrowserId> {
         self.borrow().and_then(|inner| inner.browser_id())
     }
+
+    /// Shows the reader's tab at `index`, as its tab strip does.
+    #[cfg(test)]
+    pub fn select_tab(&self, cx: &mut Cx, index: usize) {
+        if let Some(mut inner) = self.borrow_mut() {
+            inner.select_tab(cx, index);
+        }
+    }
+
+    /// How many tabs the reader has open, saved or not.
+    #[cfg(test)]
+    pub(crate) fn tab_count(&self) -> usize {
+        self.borrow().map_or(0, |inner| inner.tabs.len())
+    }
 }
 
 fn tab_label(url: &Url) -> String {

@@ -596,7 +596,7 @@ impl MiniAppsSideRegion {
             SideLayout::Overlay => !self.dismissed,
         };
         self.view.walk.width = match mode {
-            SideLayout::Docked => Size::Fixed(self.width.min(self.max_width) + HANDLE),
+            SideLayout::Docked => Size::Fixed(self.docked_width().unwrap_or_default()),
             _ if shown => Size::fill(),
             // Its CachedWidget wrapper reports itself visible, so the row would
             // still give a hidden Fill region half the width: take none.
@@ -611,6 +611,12 @@ impl MiniAppsSideRegion {
             cx.new_next_frame();
         }
         shown && mode == SideLayout::Overlay && desktop
+    }
+
+    /// The width the region takes beside the chat, when the last
+    /// [`Self::prepare`] docked it.
+    fn docked_width(&self) -> Option<f64> {
+        (self.layout_mode == SideLayout::Docked).then(|| self.width.min(self.max_width) + HANDLE)
     }
 
     fn select(&mut self, cx: &mut Cx, id: LiveId) {
@@ -844,6 +850,10 @@ impl MiniAppsSideRegionRef {
     pub fn prepare(&self, cx: &mut Cx, page_width: f64, rooms_width: f64, desktop: bool, saved_width: Option<f64>) -> bool {
         self.borrow_mut()
             .is_some_and(|mut inner| inner.prepare(cx, page_width, rooms_width, desktop, saved_width))
+    }
+    /// See [`MiniAppsSideRegion::docked_width`].
+    pub fn docked_width(&self) -> Option<f64> {
+        self.borrow().and_then(|inner| inner.docked_width())
     }
     pub fn open(&self, cx: &mut Cx, action: &MiniAppsAction) {
         if let Some(mut inner) = self.borrow_mut() {
