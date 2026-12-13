@@ -213,10 +213,12 @@ script_mod! {
     use mod.prelude.widgets.*
     use mod.widgets.*
     mod.widgets.WorkReview = #(WorkReview::register_widget(vm)) {
+        ..mod.widgets.RoundedView
         width: Fill {max: 680} height: Fill {max: 680} flow: Down
         margin: Inset{top: mod.widgets.SAFE_INSET_PAD_TOP + #(CAPTION_PADDING) + 12 left: 20 right: 20 bottom: 20}
         padding: 16 spacing: 12
-        show_bg: true draw_bg.color: mod.widgets.RINX_SURFACE
+        show_bg: true
+        draw_bg +: {color: mod.widgets.RINX_SURFACE border_color: mod.widgets.RINX_BORDER border_size: 1 border_radius: theme.corner_radius}
         View {width: Fill height: Fit flow: Right spacing: 12
             Label {width: Fill height: Fit flow: Flow.Right{wrap:true} text:#(crate::i18n::tr("Review original task records")) i18n_text:"Review original task records" draw_text.color:mod.widgets.RINX_INK}
             close := Button {text:#(crate::i18n::tr("Close")) i18n_text:"Close"}
@@ -593,9 +595,12 @@ mod tests {
         assert!(missing.contains("Do not assume the cost is zero"));
     }
     fn fixture() -> (Cx, WorkReview) {
+        fixture_with(crate::theme::Selection::default())
+    }
+    fn fixture_with(selection: crate::theme::Selection) -> (Cx, WorkReview) {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         let review = cx.with_vm(|vm| {
-            crate::theme::tests::install(vm, crate::theme::Selection::default());
+            crate::theme::tests::install(vm, selection);
             crate::app::register_widgets(vm);
             vm.bx.captured_errors = Some(Vec::new());
             let value = script_eval!(vm,{mod.widgets.WorkReview {}});
@@ -641,5 +646,77 @@ mod tests {
             Some(WorkReviewAction::Close)
         )));
         assert!(view.task.is_none());
+    }
+
+    /// #428: the modal's own background must be painted. With the bare `DrawQuad` that
+    /// `View` starts from, `draws_nothing` is true, the view only records a rect area and
+    /// the review text sits straight on the dimmed chat behind it.
+    #[test]
+    fn the_review_modal_paints_an_opaque_theme_surface_in_light_and_dark() {
+        use crate::theme::{Appearance, Selection};
+        use makepad_widgets::makepad_draw::cx_draw::CxDraw;
+        for appearance in [Appearance::Light, Appearance::Dark] {
+            let (mut cx, mut review) = fixture_with(Selection {
+                appearance,
+                ..Selection::default()
+            });
+            let surface = cx.with_vm(|vm| crate::theme::snapshot_for_vm(vm)).surface;
+            let size = dvec2(680.0, 680.0);
+            cx.redraw_all();
+            let pass = DrawPass::new(&mut cx);
+            pass.set_size(&mut cx, size);
+            let mut list = DrawList2d::new(&mut cx);
+            let event = DrawEvent::default();
+            let mut draw = CxDraw::new(&mut cx, &event);
+            let mut cx2d = Cx2d::new(&mut draw);
+            cx2d.begin_pass(&pass, None);
+            list.begin_always(&mut cx2d);
+            cx2d.begin_root_turtle(size, Layout::flow_down());
+            review.draw_walk_all(&mut cx2d, &mut Scope::empty(), Walk::fill());
+            cx2d.end_pass_sized_turtle();
+            list.end(&mut cx2d);
+            cx2d.end_pass(&pass);
+            assert!(review.view.show_bg, "{appearance:?}");
+            assert!(
+                review.view.draw_bg.draw_vars.draw_shader_id.is_some(),
+                "{appearance:?}"
+            );
+            assert!(
+                !review.view.draw_bg.draws_nothing(&mut cx2d),
+                "{appearance:?}: the background must use a shader that paints"
+            );
+            drop(cx2d);
+            drop(draw);
+            let area = review.view.area();
+            assert!(
+                matches!(area, Area::Instance(_)),
+                "{appearance:?}: the background must be a drawn instance, not a bare rect: {area:?}"
+            );
+            let rect = area.rect(&cx);
+            assert!(
+                rect.size.x > 0.0 && rect.size.y > 0.0,
+                "{appearance:?}: {rect:?}"
+            );
+            let mut color = [0.0f32; 4];
+            assert!(
+                review.view.draw_bg.draw_vars.get_instance_on_area(
+                    &cx,
+                    live_id!(color),
+                    &mut color
+                ),
+                "{appearance:?}: the drawn background has a color input"
+            );
+            let expected = [surface.x, surface.y, surface.z, surface.w];
+            assert_eq!(
+                expected[3], 1.0,
+                "{appearance:?}: the theme surface is opaque"
+            );
+            for (got, want) in color.iter().zip(expected) {
+                assert!(
+                    (got - want).abs() < 1e-3,
+                    "{appearance:?}: {color:?} != {expected:?}"
+                );
+            }
+        }
     }
 }
