@@ -827,27 +827,93 @@ async fn managed_scope_refuses_foreign_owner_before_matrix_request() {
 #[tokio::test]
 async fn pool_agent_room_creation_and_recovery_never_create_a_project() {
     use crate::console::server_login::fixture_device;
-    let mut c=command();c.input=input(Kind::AgentRoom);
-    let body=MatrixOperation::Create(c.input.clone(),c.owner.clone(),"@_hagency_service:example.test".into()).request().unwrap().2;
-    let (login,server)=fixture(vec![discovery(),
-        ("POST /_matrix/client/v3/createRoom",json!({"room_id":"!room:example.test"}),body),
-        ("GET /_matrix/client/v3/rooms/!room:example.test/state",state(&c),None),
-    ]).await;
-    let root=hagency_platform::legacy_writer::test_support::initialized_tempdir().unwrap();
-    let (console,cookie)=console(root.path(),&login).await;
-    console.0.server_login.sessions.lock().await.get_mut(&session_key(&cookie)).unwrap().matrix_source=Some(Arc::new(ChangingSource(Arc::new(std::sync::atomic::AtomicBool::new(false)))));
-    let origin=login.sessions.lock().await[&session_key("cookie")].binding.origin.clone();
-    let (device,_)=fixture_device(&origin,"subject","@owner:example.test");
-    let created=invoke_pool(&console,&cookie,&device,Box::new(||true),c.input.clone()).await.unwrap();
-    assert_eq!(created.creation.phase,Phase::Complete);
-    assert_eq!(created.creation.room_id.as_deref(),Some("!room:example.test"));
-    assert!(created.creation.project.is_none());assert!(created.creation.project_id.is_none());assert!(created.creation.space_id.is_none());
+    let mut c = command();
+    c.input = input(Kind::AgentRoom);
+    let body = MatrixOperation::Create(
+        c.input.clone(),
+        c.owner.clone(),
+        "@_hagency_service:example.test".into(),
+    )
+    .request()
+    .unwrap()
+    .2;
+    let mut unavailable = discovery();
+    unavailable.1["capabilities"] = json!(["agent-e2ee-device-v1"]);
+    let (login, server) = fixture(vec![
+        unavailable,
+        discovery(),
+        (
+            "POST /_matrix/client/v3/createRoom",
+            json!({"room_id":"!room:example.test"}),
+            body,
+        ),
+        (
+            "GET /_matrix/client/v3/rooms/!room:example.test/state",
+            state(&c),
+            None,
+        ),
+    ])
+    .await;
+    let root = hagency_platform::legacy_writer::test_support::initialized_tempdir().unwrap();
+    let (console, cookie) = console(root.path(), &login).await;
+    console
+        .0
+        .server_login
+        .sessions
+        .lock()
+        .await
+        .get_mut(&session_key(&cookie))
+        .unwrap()
+        .matrix_source = Some(Arc::new(ChangingSource(Arc::new(
+        std::sync::atomic::AtomicBool::new(false),
+    ))));
+    let origin = login.sessions.lock().await[&session_key("cookie")]
+        .binding
+        .origin
+        .clone();
+    let (device, _) = fixture_device(&origin, "subject", "@owner:example.test");
+    // Personal encryption alone cannot create a pool room. Retrying the same
+    // command after the server enables shared delivery makes just one room.
+    let attempt = || {
+        invoke_pool(
+            &console,
+            &cookie,
+            &device,
+            Box::new(|| true),
+            c.input.clone(),
+        )
+    };
+    let blocked = attempt().await.unwrap_err();
+    assert_eq!(blocked.status, 409);
+    assert_eq!(blocked.code, "shared_encryption_unavailable");
+    let created = attempt().await.unwrap();
+    assert_eq!(created.creation.phase, Phase::Complete);
+    assert_eq!(
+        created.creation.room_id.as_deref(),
+        Some("!room:example.test")
+    );
+    assert!(created.creation.project.is_none());
+    assert!(created.creation.project_id.is_none());
+    assert!(created.creation.space_id.is_none());
     done(server).await;
     // The server has closed: exact retries must use the journal without another POST.
-    let replay=invoke_pool(&console,&cookie,&device,Box::new(||true),c.input.clone()).await.unwrap();
-    assert_eq!(replay,created);
-    let mut changed=c.input.clone();changed.name="Different".into();
-    assert_eq!(invoke_pool(&console,&cookie,&device,Box::new(||true),changed).await.unwrap_err().code,"creation_command_conflict");
-    assert_eq!(invoke_pool(&console,&cookie,&device,Box::new(||false),c.input).await.unwrap_err().code,"management_scope_changed");
+    let replay = attempt().await.unwrap();
+    assert_eq!(replay, created);
+    let mut changed = c.input.clone();
+    changed.name = "Different".into();
+    assert_eq!(
+        invoke_pool(&console, &cookie, &device, Box::new(|| true), changed)
+            .await
+            .unwrap_err()
+            .code,
+        "creation_command_conflict"
+    );
+    assert_eq!(
+        invoke_pool(&console, &cookie, &device, Box::new(|| false), c.input)
+            .await
+            .unwrap_err()
+            .code,
+        "management_scope_changed"
+    );
     console.retire();
 }

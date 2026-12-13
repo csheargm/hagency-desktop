@@ -3966,6 +3966,21 @@ pub(crate) enum CrossSigningBootstrapOutcome {
     ServerIdentityPresent,
 }
 
+/// A successful signatures upload can still contain a per-key failure.
+/// Only the homeserver's copy tells us what other devices will see.
+async fn repair_device_signature(client: &Client) -> Result<()> {
+    let device = client
+        .encryption()
+        .get_own_device()
+        .await?
+        .ok_or_else(|| anyhow!("Own device is not available for signing"))?;
+    device.verify().await?;
+    if !crate::settings::crypto_settings::device_signed_on_server(client).await? {
+        bail!("The homeserver has not confirmed this device's signature");
+    }
+    Ok(())
+}
+
 /// Bootstraps cross-signing for a new account (or finishes an interrupted local bootstrap) only
 /// after this device's own `device_keys` have been uploaded to the homeserver.
 ///
@@ -3992,27 +4007,23 @@ pub(crate) async fn bootstrap_cross_signing_if_device_uploaded(
     let mut query = matrix_sdk::ruma::api::client::keys::get_keys::v3::Request::new();
     query.device_keys.insert(user.clone(), Vec::new());
     let response = client.send(query).await?;
-    let Some(own_device_raw) = response
+    if !response
         .device_keys
         .get(&user)
-        .and_then(|devices| devices.get(&device))
-    else {
+        .is_some_and(|devices| devices.contains_key(&device))
+    {
         return Ok(CrossSigningBootstrapOutcome::WaitingForDeviceKeys);
-    };
+    }
 
     let server_has_master = response.master_keys.contains_key(&user);
     let server_has_self_signing = response.self_signing_keys.contains_key(&user);
     if !server_has_master && !server_has_self_signing {
-        let _ = client.encryption().request_user_identity(&user).await;
+        client.encryption().request_user_identity(&user).await?;
         client.encryption().bootstrap_cross_signing(None).await?;
-        if !crate::settings::crypto_settings::device_signed_on_server(client)
-            .await
-            .unwrap_or(false)
-            && let Some(own_device) = client.encryption().get_own_device().await?
-        {
-            let _ = own_device.verify().await;
+        if !crate::settings::crypto_settings::device_signed_on_server(client).await? {
+            repair_device_signature(client).await?;
         }
-        let _ = client.encryption().request_user_identity(&user).await;
+        client.encryption().request_user_identity(&user).await?;
         return Ok(CrossSigningBootstrapOutcome::Bootstrapped);
     }
 
@@ -4024,22 +4035,8 @@ pub(crate) async fn bootstrap_cross_signing_if_device_uploaded(
             .await
             .is_some_and(|status| status.is_complete())
     {
-        let signed_on_server = response
-            .self_signing_keys
-            .get(&user)
-            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw.json().get()).ok())
-            .and_then(|val| {
-                val["keys"]
-                    .as_object()
-                    .and_then(|keys| keys.keys().next())
-                    .map(ToOwned::to_owned)
-            })
-            .zip(serde_json::from_str::<serde_json::Value>(own_device_raw.json().get()).ok())
-            .is_some_and(|(self_signing_id, own_val)| {
-                own_val["signatures"][user.as_str()]
-                    .get(&self_signing_id)
-                    .is_some()
-            });
+        let signed_on_server =
+            crate::settings::crypto_settings::device_signed_in_query(&response, &user, &device)?;
         if !signed_on_server {
             let server_master = response
                 .master_keys
@@ -4057,12 +4054,9 @@ pub(crate) async fn bootstrap_cross_signing_if_device_uploaded(
                 .get_user_identity(&user)
                 .await?
                 .and_then(|id| id.master_key().get_first_key().map(|k| k.to_base64()));
-            if server_master.is_some()
-                && server_master == local_master
-                && let Some(own_device) = client.encryption().get_own_device().await?
-            {
-                let _ = own_device.verify().await;
-                let _ = client.encryption().request_user_identity(&user).await;
+            if server_master.is_some() && server_master == local_master {
+                repair_device_signature(client).await?;
+                client.encryption().request_user_identity(&user).await?;
                 return Ok(CrossSigningBootstrapOutcome::DeviceSignatureRepaired);
             }
         }

@@ -17,6 +17,12 @@ use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate, matchers::a
 
 const USER: &str = "@alice:example.org";
 
+#[derive(Clone, Copy)]
+enum SignatureFailure {
+    Http,
+    PerKey,
+}
+
 #[derive(Default)]
 struct StrictHome {
     devices: BTreeMap<String, Value>,
@@ -28,6 +34,7 @@ struct StrictHome {
     rejected_uploads: usize,
     signing_uploads: usize,
     fail_next_signing_upload: usize,
+    signature_failure: Option<SignatureFailure>,
     requests: Vec<String>,
 }
 
@@ -117,6 +124,11 @@ impl Respond for StrictPalpoHomeserver {
             return ok(json!({}));
         }
         if path.ends_with("/keys/signatures/upload") {
+            if matches!(home.signature_failure, Some(SignatureFailure::Http)) {
+                return ResponseTemplate::new(403).set_body_json(json!({
+                    "errcode": "M_FORBIDDEN", "error": "Signature upload refused"
+                }));
+            }
             let mut failures = serde_json::Map::new();
             let entries: Vec<(String, Value)> = body[USER]
                 .as_object()
@@ -128,7 +140,9 @@ impl Respond for StrictPalpoHomeserver {
                 let all_signers_known = signed["signatures"][USER]
                     .as_object()
                     .is_some_and(|sigs| sigs.keys().all(|id| home.has_known_signing_key(id)));
-                if !all_signers_known {
+                if !all_signers_known
+                    || matches!(home.signature_failure, Some(SignatureFailure::PerKey))
+                {
                     failures.insert(
                         target_id,
                         json!({"errcode": "M_INVALID_SIGNATURE", "error": "Unknown signing key"}),
@@ -380,4 +394,72 @@ async fn interrupted_local_cross_signing_identity_finishes_uploading_on_retry() 
             .await
             .unwrap()
     );
+}
+
+#[tokio::test]
+async fn device_signature_repair_retries_until_the_server_confirms_the_signature() {
+    let home = StrictPalpoHomeserver::default();
+    let server = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(home.clone())
+        .mount(&server)
+        .await;
+    let store = tempfile::tempdir().unwrap();
+    let client = build_device(&server, store.path(), "REPAIR").await;
+    client
+        .sync_once(SyncSettings::default().timeout(Duration::ZERO))
+        .await
+        .unwrap();
+
+    // The SDK accepts an HTTP 200 with per-key failures. Neither the original
+    // upload nor the immediate repair reaches the server in this attempt.
+    home.0.lock().unwrap().signature_failure = Some(SignatureFailure::PerKey);
+    assert!(
+        bootstrap_cross_signing_if_device_uploaded(&client)
+            .await
+            .is_err()
+    );
+    let master = home.0.lock().unwrap().master.clone().unwrap();
+    assert!(
+        !crate::settings::crypto_settings::device_signed_on_server(&client)
+            .await
+            .unwrap()
+    );
+
+    // A non-2xx response and a per-key failure both need another attempt
+    // even when the local copy of our device already appears signed.
+    for failure in [SignatureFailure::Http, SignatureFailure::PerKey] {
+        home.0.lock().unwrap().signature_failure = Some(failure);
+        assert!(
+            bootstrap_cross_signing_if_device_uploaded(&client)
+                .await
+                .is_err()
+        );
+        assert!(
+            !crate::settings::crypto_settings::device_signed_on_server(&client)
+                .await
+                .unwrap()
+        );
+    }
+    home.0.lock().unwrap().signature_failure = None;
+    assert_eq!(
+        bootstrap_cross_signing_if_device_uploaded(&client)
+            .await
+            .unwrap(),
+        CrossSigningBootstrapOutcome::DeviceSignatureRepaired
+    );
+    assert!(
+        crate::settings::crypto_settings::device_signed_on_server(&client)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        bootstrap_cross_signing_if_device_uploaded(&client)
+            .await
+            .unwrap(),
+        CrossSigningBootstrapOutcome::ServerIdentityPresent
+    );
+    let state = home.0.lock().unwrap();
+    assert_eq!(state.signing_uploads, 1);
+    assert_eq!(state.master.as_ref(), Some(&master));
 }

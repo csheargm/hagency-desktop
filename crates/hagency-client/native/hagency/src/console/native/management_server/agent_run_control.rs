@@ -256,7 +256,14 @@ async fn execute_remote(
     }
     let review = readiness(m, id, permission).await?;
     let Some((command_id, expected_revision, mode)) = input else {
-        return serde_json::to_value(review).map_err(|_| invalid());
+        // Older servers omit the host setting. An unknown state should not
+        // tell the user that encrypted delivery is disabled.
+        let mut value = serde_json::to_value(&review).map_err(|_| invalid())?;
+        if let Some(enabled) = session["encryptedDeliveryEnabled"].as_bool() {
+            value["readiness"]["encryptedDeliveryEnabled"] =
+                Value::Bool(enabled && review.readiness.automatic_delivery_enabled);
+        }
+        return Ok(value);
     };
     if mode == AgentRunMode::Paused && review.readiness.requires_local_stop {
         #[cfg(feature = "shared-intake")]
