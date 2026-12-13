@@ -4,7 +4,7 @@ use super::*;
 async fn missing_absolute_provider_executable_never_creates_unknown_process_custody() {
     let temp = hagency_platform::legacy_writer::test_support::initialized_tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
-    let paths = super::super::paths(&root.join("state"), "https://server.example/", "https://server.example/auth/", "subject", "@owner:test").unwrap();
+    let paths = super::super::dedicated_fixture_paths(&root.join("state"), "https://server.example/", "https://server.example/auth/", "subject", "@owner:test");
     for executable in [root.join("missing-provider"),root.clone()] {
         let manager=OwnerProvider::default();
         let error=Process::spawn_inner(&paths,&executable,false,&manager.tasks).await.err().unwrap();
@@ -19,7 +19,7 @@ async fn failed_provider_handshake_retains_and_reaps_the_actual_child() {
     use std::os::unix::fs::PermissionsExt;
     let temp = hagency_platform::legacy_writer::test_support::initialized_tempdir().unwrap();
     let root=temp.path().canonicalize().unwrap();
-    let paths=super::super::paths(&root.join("state"),"https://server.example/","https://server.example/auth/","subject","@owner:test").unwrap();
+    let paths=super::super::dedicated_fixture_paths(&root.join("state"),"https://server.example/","https://server.example/auth/","subject","@owner:test");
     let executable=root.join("malformed-provider.py");
     std::fs::write(&executable,"#!/usr/bin/env python3\nimport os,pathlib,time\npathlib.Path(os.environ['CODEX_HOME'],'fixture-child-pid').write_text(str(os.getpid()))\nprint('invalid-json',flush=True)\ntime.sleep(60)\n").unwrap();
     std::fs::set_permissions(&executable,std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -68,14 +68,13 @@ async fn ordinary_provider_stop_retains_entry_during_cancelled_wait() {
     use std::os::unix::fs::PermissionsExt;
     let temp = hagency_platform::legacy_writer::test_support::initialized_tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
-    let paths = super::super::paths(
+    let paths = super::super::dedicated_fixture_paths(
         &root.join("state"),
         "https://server.example/",
         "https://server.example/auth/",
         "subject",
         "@owner:test",
-    )
-    .unwrap();
+    );
     let binary = root.join("provider-fixture");
     std::fs::write(&binary,"#!/usr/bin/env python3\nimport sys,json\nfor line in sys.stdin:\n r=json.loads(line)\n if 'id' in r: print(json.dumps({'id':r['id'],'result':{'userAgent':'fixture/0.167.0'}}),flush=True)\n").unwrap();
     std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
