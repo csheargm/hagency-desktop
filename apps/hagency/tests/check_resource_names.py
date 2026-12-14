@@ -73,7 +73,7 @@ A.acknowledge=fn(id){acks.push(id)}
 A.request=fn(service,args,done){
  reads.push({service:service args:args})
  if service == "hagency.intent.retry" {done({operation:"rename_resource" data:{resourceId:"resource_original" localName:{name:"Old receipt" revision:1}}})}
- else {assert(service == "hagency.resources.get") done({protocol:"hagency-management-v1" resource:{id:"resource_original" model:"Exact model" localName:{name:"Latest actual" revision:4}}})}
+ else {assert(service == "hagency.resources.get") done({protocol:"hagency-management-v1" choices:[] editing:{allowed:false reason:"contribution_history_not_proven"} resource:{id:"resource_original" model:"Exact model" localName:{name:"Latest actual" revision:4}}})}
 }
 A.recover_native({commandId:"original_command" operation:"rename_resource"})
 assert(reads.len() == 2 && reads[0].args.commandId == "original_command" && reads[1].args.id == "resource_original")

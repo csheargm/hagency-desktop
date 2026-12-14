@@ -4,14 +4,36 @@ No OAuth flow, native pixels or persistent account mutation is simulated here.
 """
 import argparse,json,subprocess
 from pathlib import Path
-from check_agent_admission import APP,PREFIX
+from check_full_bundle import APP,fixture
+
+# Host replies are captured; the shipped A.request wraps them exactly as in the app.
+SETUP='''
+let H=mod.hagency let A=mod.reauth_actions let host=mod.reauth_host
+A.redraw=fn(){} A.save=fn(){return true}
+H.ready=true H.calls=[] H.host_callback=nil
+host.request=fn(service,args,done){H.calls.push({service:service args:args}) H.host_callback=done}
+let texts=[]
+let buttons={}
+let collect=fn(value){
+    if !value.is_object(){return}
+    let {text=""}=value
+    if text != "" {texts.push(text)}
+    for i key child in value {
+        buttons[key.to_string()]=child
+        collect(child)
+    }
+}
+let has=fn(text){for value in texts {if value == text {return true}} return false}
+let button=fn(id){let found=nil for key value in buttons {if key == id {found=value}} return found}
+'''
 
 def main():
  p=argparse.ArgumentParser();p.add_argument('vm',type=Path);p.add_argument('--output',type=Path,required=True);a=p.parse_args();a.output.mkdir(parents=True,exist_ok=True)
  s=(APP/'bundle/main.splash').read_text()
- helpers=s[s.index('A.error_text = fn('):s.index('A.onboarding_reason = fn(')]+s[s.index('A.reauthenticate = fn('):s.index('A.observe_verification = fn(')]
  start=s.index('    if H.needs_signin {',s.index('A.render_page = fn('));view=s[start:s.index('    if !H.ready {',start)]
- fixture='''H.page="overview" H.needs_signin=false H.command={args:{commandId:"original"}} H.saved_commands=[{commandId:"original"}] H.busy=false
+ # The app's own notice line, as it sits under the page bar.
+ start=s.index('    notice := mod.widgets.HagencyHint{');notice=s[start:s.index('\n',start)]
+ fixture_state='''H.page="overview" H.needs_signin=false H.command={args:{commandId:"original"}} H.saved_commands=[{commandId:"original"}] H.busy=false
 '''
  cases={
  'hidden':('', 'assert(button("signin_again")==nil)\nA.reauthenticate()\nassert(H.calls.len()==0)'),
@@ -34,7 +56,7 @@ assert(H.notice==A.t("Sign-in cancelled. Your existing records and requests are 
  results=[]
  for lang in ['en','zh']:
   for name,(state,checks) in cases.items():
-   script=PREFIX+helpers+fixture+('A.t=fn(en,zh){return zh}\n' if lang=='zh' else '')+state+'\nlet root=View{'+view+'\nnotice := mod.widgets.HagencyHint{text:A.notice_text()}\n}\ncollect(root)\n'+checks+'\ntrue\n'
+   script=fixture(s+'\nmod.reauth_actions=A\nmod.reauth_host=host\n','zh-CN' if lang=='zh' else 'en')+SETUP+fixture_state+state+'\nlet root=View{'+view+'\n'+notice+'\n}\ncollect(root)\n'+checks+'\ntrue\n'
    file=a.output/(name+'-'+lang+'.splash');file.write_text(script)
    r=subprocess.run([str(a.vm.resolve()),'eval',str(file)],text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT);(a.output/(name+'-'+lang+'.log')).write_text(r.stdout);results.append({'case':name+'-'+lang,'passed':r.returncode==0})
  (a.output/'report.json').write_text(json.dumps(results,indent=2)+'\n');print(json.dumps({'passed':sum(r['passed'] for r in results),'total':len(results)}));raise SystemExit(not all(r['passed'] for r in results))

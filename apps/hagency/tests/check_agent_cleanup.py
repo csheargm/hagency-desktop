@@ -2,16 +2,17 @@
 """Pinned VM checks of shipped cleanup views and original command recovery.
 
 Assertions inspect actual script children/callbacks; no native pixel acceptance.
+The whole shipped bundle is evaluated (check_agent_admission.prefix); only page
+subtrees are drawn from stable `if H.page == ...` anchors.
 """
 import argparse,json,subprocess
 from pathlib import Path
-from check_agent_admission import APP,PREFIX
+from check_agent_admission import APP,LANGUAGES,prefix,page_slice
 
 def main():
  p=argparse.ArgumentParser();p.add_argument('vm',type=Path);p.add_argument('--output',type=Path,required=True);a=p.parse_args();a.output.mkdir(parents=True,exist_ok=True)
- s=(APP/'bundle/main.splash').read_text();helpers=s[s.index('A.cleanup_enabled = fn('):s.index('A.setup_enabled = fn(')]
- helpers+='\n'+'\n'.join(line for line in s.splitlines() if line.startswith(('A.name_not_applied = fn(', 'A.is_task_operation=fn(')))+'\n'
- pages=s[s.index('        if H.page == "agent_removals" {mod.widgets.'):s.index('        if H.page == "agent_work_list" {mod.widgets.')]
+ s=(APP/'bundle/main.splash').read_text()
+ pages=page_slice(s,'        if H.page == "agent_removals" {mod.widgets.','        if H.page == "agent_work_list" {mod.widgets.')
  fixture='''
 mod.rinx_icons.inbox=5
 H.session={features:["agent-cleanup-v1"]}
@@ -44,13 +45,13 @@ A.navigate=fn(page){H.page=page}
  results=[]
  def run(name,script):
   path=a.output/(name+'.splash');path.write_text(script+'\ntrue\n');r=subprocess.run([str(a.vm.resolve()),'eval',str(path)],text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT);(a.output/(name+'.log')).write_text(r.stdout);results.append({'case':name,'passed':r.returncode==0})
- for lang in ['en','zh']:
+ bases={language:prefix(s,locale) for language,locale in LANGUAGES}
+ for lang,_ in LANGUAGES:
   for name,(state,checks) in cases.items():
-   run(name+'-'+lang,PREFIX+helpers+fixture+('A.t=fn(en,zh){return zh}\n' if lang=='zh' else '')+state+'\nlet root=View{'+pages+'}\ncollect(root)\n'+checks)
+   run(name+'-'+lang,bases[lang]+fixture+state+'\nlet root=View{'+pages+'}\ncollect(root)\n'+checks)
  # Actual recovery/retry handlers preserve original IDs and route cleanup even
  # when admission discovery is absent. Unknown failure retains the saved intent.
- retry=s[s.index('A.retry_command = fn('):s.index('A.enroll = fn(')]
- recover=s[s.index('A.recover_native = fn('):s.index('A.saved_label = fn(')]
+ # A.retry_command and A.recover_native are the shipped ones, evaluated in place.
  for operation in ['cancel','revoke']:
   for outcome in ['success','unknown']:
    checks='''H.command={service:"hagency.agents.OP" args:{commandId:"original" requestId:"request" expectedRevision:7}}
@@ -58,13 +59,14 @@ A.retry_command()
 assert(H.calls[0].args.commandId=="original")
 '''.replace('OP',operation)
    checks+=('H.host_callback({is_ok:true data:{agentRequest:agent}})\nassert(H.command==nil && H.page=="agent_removal" && H.calls[1].service=="hagency.agents.removal.get")' if outcome=='success' else 'H.host_callback({is_ok:false error:"management_outcome_unknown"})\nassert(H.command.args.commandId=="original" && H.removal==nil)')
-   run(operation+'-'+outcome,PREFIX+helpers+fixture+retry+checks)
-  run(operation+'-native',PREFIX+helpers+fixture+recover+'''A.recover_native({commandId:"original" operation:"agent_OP"})
+   run(operation+'-'+outcome,bases['en']+fixture+checks)
+  run(operation+'-native',bases['en']+fixture+'''A.recover_native({commandId:"original" operation:"agent_OP"})
 assert(H.calls[0].service=="hagency.intent.retry" && H.calls[0].args.commandId=="original")
 H.callback({operation:"agent_OP" data:{agentRequest:agent}})
 assert(H.page=="agent_removal" && H.calls[1].service=="hagency.agents.removal.get")
 '''.replace('OP',operation))
- start=s.index('            if A.cleanup_enabled() {mod.widgets.HagencyCard{');end=s.index('            if A.work_enabled()',start)
- run('restart_overview',PREFIX+helpers+fixture+'let root=View{'+s[start:end]+'}\ncollect(root)\nbutton("overview_cleanup").on_click()\nassert(H.calls[0].service=="hagency.agents.removal.list" && H.calls[0].args.projectId==nil)')
+ # The overview's cleanup card now sits in the project manager's workspace.
+ card=page_slice(s,'            if H.entry_role=="manager" && A.cleanup_enabled() {mod.widgets.HagencyCard{','            if A.work_enabled()')
+ run('restart_overview',bases['en']+fixture+'H.entry_role="manager"\nlet root=View{'+card+'}\ncollect(root)\nbutton("overview_cleanup").on_click()\nassert(H.calls[0].service=="hagency.agents.removal.list" && H.calls[0].args.projectId==nil)')
  (a.output/'report.json').write_text(json.dumps(results,indent=2)+'\n');print(json.dumps({'passed':sum(r['passed'] for r in results),'total':len(results)}));raise SystemExit(not all(r['passed'] for r in results))
 if __name__=='__main__':main()

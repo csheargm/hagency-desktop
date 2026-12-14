@@ -1,20 +1,21 @@
 #!/usr/bin/env python3
-"""Evaluate shipped read-only agent status tree and exact-target navigation."""
+"""Evaluate shipped read-only agent status tree and exact-target navigation.
+
+The whole shipped bundle is evaluated (check_agent_admission.prefix); the status
+page subtree is drawn from its stable `if H.page == ...` anchor.
+"""
 import argparse
 import json
 from pathlib import Path
 import subprocess
-from check_agent_admission import PREFIX, APP
+from check_agent_admission import APP, LANGUAGES, prefix, page_slice
 
 
 def main():
     p=argparse.ArgumentParser();p.add_argument('vm',type=Path);p.add_argument('--output',type=Path,required=True)
     args=p.parse_args();args.output.mkdir(parents=True,exist_ok=True)
     src=(APP/'bundle/main.splash').read_text()
-    helpers=src[src.index('A.cleanup_enabled = fn('):src.index('A.setup_enabled = fn(')]
-    setup_feature=src[src.index('A.setup_enabled = fn('):src.index('A.setup_allocation = fn(')]
-    start=src.index('        if H.page == "agent_status" &&')
-    page=src[start:src.index('        if H.page == "project_wizard"',start)]
+    page=page_slice(src,'        if H.page == "agent_status" &&','        if H.page == "agent_budget" {')
     fixture='''
 let Down=3
 mod.widgets.HagencyDivider=base
@@ -54,10 +55,10 @@ assert(has(A.t("Matrix membership needs a fresh check","Matrix 成员关系需�
       'cleanup':('H.agent_status=status status.runtime.record=runtime runtime.state="cleanup_pending"','assert(has(A.t("New work blocked · cleanup pending","已阻止新任务 · 等待清理")))'),
     }
     results=[]
-    for language in ['en','zh']:
+    bases={language:prefix(src,locale) for language,locale in LANGUAGES}
+    for language,_ in LANGUAGES:
         for name,(state,checks) in cases.items():
-            script=PREFIX+helpers+fixture
-            if language=='zh':script+='A.t=fn(en,zh){return zh}\n'
+            script=bases[language]+fixture
             script+=state+'\nlet root=View{'+page+'}\ncollect(root)\n'+checks+'\n'
             if name not in ['loading','read_failed']:
                 script+='''assert(has(A.t("Shared-agent work records are not available in this interface yet.","此界面暂不提供共享 Agent 的任务记录。")))
@@ -88,10 +89,9 @@ true
       (["agent-admission-v1"], "Open Project agents to review current request prerequisites. Project setup is not enabled on this server.", "请打开「项目 Agent」查看当前申请要求。此服务器尚未启用项目设置。"),
       (["project-setup-v1", "agent-admission-v1"], "Open Project setup and Project agents to review this server's current prerequisites. Capacity must be confirmed separately.", "请打开「项目设置」和「项目 Agent」查看服务器当前要求。容量需另行确认。"),
     ]
-    for language in ['en','zh']:
+    for language,_ in LANGUAGES:
         for i,(features,en,zh) in enumerate(feature_cases):
-            script=PREFIX+helpers+setup_feature
-            if language=='zh':script+='A.t=fn(en,zh){return zh}\n'
+            script=bases[language]
             script+=f'H.session={{features:{json.dumps(features)}}}\nassert(A.project_next_steps() == {json.dumps(zh if language=="zh" else en,ensure_ascii=False)})\ntrue\n'
             name=f'project-feature-copy-{i}-{language}'
             path=args.output/f'{name}.splash';path.write_text(script)
