@@ -8,6 +8,7 @@ use ruma::{OwnedMxcUri, OwnedRoomAliasId, OwnedRoomId, OwnedUserId, room::{JoinR
 use crate::shared::avatar::AvatarImage;
 use crate::utils::RoomNameId;
 
+pub mod draft_attachment;
 pub mod reply_preview;
 pub mod room_input_bar;
 mod speech_input;

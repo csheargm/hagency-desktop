@@ -462,6 +462,7 @@ impl Widget for ImageViewer {
         let closing = matches!(event, Event::Actions(actions)
             if actions.iter().any(|action| matches!(action.downcast_ref(), Some(ModalAction::Dismissed))));
         if closing {
+            self.reset(cx);
             cx.unblock_scrolling_within_area(Area::Empty);
         } else {
             cx.block_scrolling_except_within(Area::Empty);
@@ -793,6 +794,8 @@ impl MatchEvent for ImageViewer {
             if let Some(ImageViewerAction::Show(state)) = action.downcast_ref() {
                 match state {
                     LoadState::Loading(texture, metadata) => {
+                        self.receiver = None;
+                        self.is_loaded = false;
                         self.texture = texture.clone();
                         self.next_frame = cx.new_next_frame();
                         if let Some(metadata) = metadata {
@@ -922,8 +925,8 @@ impl ImageViewer {
             cx.action(ImageViewerAction::Show(LoadState::Error(ImageViewerError::TooLarge)));
             return;
         }
-        let permit = match crate::memory_budget::reserve_viewer(cx, image_bytes) {
-            Ok(permit) => permit,
+        let plan = match crate::memory_budget::reserve_viewer_with_downscale(cx, image_bytes) {
+            Ok(plan) => plan,
             Err(error) => { self.loaded_bytes = None;
                 let error = if matches!(error, ImageError::UnsupportedFormat) { ImageViewerError::UnsupportedFormat } else { ImageViewerError::TooLarge };
                 cx.action(ImageViewerAction::Show(LoadState::Error(error))); return; }
@@ -934,8 +937,9 @@ impl ImageViewer {
         let (sender, receiver) = std::sync::mpsc::channel();
         self.receiver = Some((self.background_task_id, receiver));
         let image_bytes2 = Arc::clone(image_bytes);
+        let crate::memory_budget::ViewerDecodePlan { permit, max_side } = plan;
         let job = cx.task_pool().submit(makepad_widgets::makepad_platform::thread::Class::Visible, move || {
-            let _ = sender.send(decode_image_from_data(&image_bytes2).map(|image| (image, permit)));
+            let _ = sender.send(decode_viewer_image(&image_bytes2, max_side).map(|image| (image, permit)));
             SignalToUI::set_ui_signal();
         });
         match job { Ok(task) => task.detach(), Err(_) => { self.receiver = None; return; } }
@@ -1138,6 +1142,20 @@ impl ImageViewer {
         meta_view
             .label(cx, ids!(image_name_and_size))
             .set_text(cx, &display_text);
+        let has_avatar = metadata.avatar_parameter.is_some();
+        let has_timestamp = metadata.timestamp.is_some();
+        meta_view
+            .view(cx, ids!(avatar_timestamp_view))
+            .set_visible(cx, has_avatar || has_timestamp);
+        meta_view
+            .widget(cx, ids!(avatar_timestamp_view.avatar))
+            .set_visible(cx, has_avatar);
+        meta_view
+            .widget(cx, ids!(avatar_timestamp_view.timestamp))
+            .set_visible(cx, has_timestamp);
+        meta_view
+            .view(cx, ids!(username_label_view))
+            .set_visible(cx, has_avatar);
         if let Some(timestamp) = metadata.timestamp {
             meta_view
                 .timestamp(cx, ids!(avatar_timestamp_view.timestamp))
@@ -1146,7 +1164,11 @@ impl ImageViewer {
 
         self.loaded_bytes = None;
         self.downloadable = metadata.downloadable.clone();
-        self.view.button(cx, ids!(download_button))
+        self.view
+            .button(cx, ids!(download_button))
+            .set_visible(cx, self.downloadable.is_some());
+        self.view
+            .button(cx, ids!(share_button))
             .set_visible(cx, self.downloadable.is_some());
 
         if let Some((timeline_kind, event_timeline_item)) = &metadata.avatar_parameter {
@@ -1242,9 +1264,110 @@ pub struct ImageViewerMetaData {
     pub downloadable: Option<DownloadableAttachment>,
 }
 
+fn decode_viewer_image(data: &[u8], max_side: Option<usize>) -> Result<ImageBuffer, ImageError> {
+    let buffer = decode_image_from_data(data)?;
+    match max_side {
+        Some(limit)
+            if buffer.animation.is_none() && (buffer.width > limit || buffer.height > limit) =>
+        {
+            Ok(downscale_image_buffer(&buffer, limit))
+        }
+        _ => Ok(buffer),
+    }
+}
+
+fn downscale_image_buffer(src: &ImageBuffer, max_side: usize) -> ImageBuffer {
+    let (sw, sh) = (src.width, src.height);
+    if sw == 0 || sh == 0 || max_side == 0 || src.data.len() < sw.saturating_mul(sh) {
+        return src.clone();
+    }
+    let (tw, th) = crate::memory_budget::fit_within_max_side(sw, sh, max_side);
+    if (tw, th) == (sw, sh) {
+        return src.clone();
+    }
+    let mut out = Vec::with_capacity(tw * th);
+    for y in 0..th {
+        let y0 = y * sh / th;
+        let y1 = ((y + 1) * sh).div_ceil(th).clamp(y0 + 1, sh);
+        for x in 0..tw {
+            let x0 = x * sw / tw;
+            let x1 = ((x + 1) * sw).div_ceil(tw).clamp(x0 + 1, sw);
+            let (mut r_sum, mut g_sum, mut b_sum, mut a_sum, mut count) =
+                (0u64, 0u64, 0u64, 0u64, 0u64);
+            for sy in y0..y1 {
+                let row = &src.data[sy * sw + x0..sy * sw + x1];
+                for &p in row {
+                    let a = ((p >> 24) & 0xFF) as u64;
+                    let r = ((p >> 16) & 0xFF) as u64;
+                    let g = ((p >> 8) & 0xFF) as u64;
+                    let b = (p & 0xFF) as u64;
+                    r_sum += r * a;
+                    g_sum += g * a;
+                    b_sum += b * a;
+                    a_sum += a;
+                    count += 1;
+                }
+            }
+            let pixel = if a_sum == 0 {
+                0
+            } else {
+                let out_a = ((a_sum + count / 2) / count).min(255) as u32;
+                let out_r = ((r_sum + a_sum / 2) / a_sum).min(255) as u32;
+                let out_g = ((g_sum + a_sum / 2) / a_sum).min(255) as u32;
+                let out_b = ((b_sum + a_sum / 2) / a_sum).min(255) as u32;
+                (out_a << 24) | (out_r << 16) | (out_g << 8) | out_b
+            };
+            out.push(pixel);
+        }
+    }
+    let mut resized = ImageBuffer::default();
+    resized.width = tw;
+    resized.height = th;
+    resized.data = out;
+    resized
+}
+
 #[cfg(test)]
 mod lifetime_tests {
     use super::*;
+
+    #[test]
+    fn downscale_image_buffer_preserves_aspect_ratio_and_bounds_longest_side() {
+        let mut src = ImageBuffer::default();
+        src.width = 400;
+        src.height = 200;
+        src.data = vec![0xFF336699; 400 * 200];
+
+        let resized = downscale_image_buffer(&src, 100);
+        assert_eq!((resized.width, resized.height), (100, 50));
+        assert_eq!(resized.data.len(), 100 * 50);
+        assert_eq!(resized.data[0], 0xFF336699);
+
+        let mut wide = ImageBuffer::default();
+        wide.width = 8000;
+        wide.height = 100;
+        wide.data = vec![0xFF112233; 8000 * 100];
+        let resized_wide = downscale_image_buffer(&wide, 4096);
+        assert_eq!((resized_wide.width, resized_wide.height), (4096, 51));
+        let tiny_wide = downscale_image_buffer(&wide, 10);
+        assert_eq!((tiny_wide.width, tiny_wide.height), (10, 1));
+
+        let mut tall = ImageBuffer::default();
+        tall.width = 100;
+        tall.height = 8000;
+        tall.data = vec![0xFF445566; 100 * 8000];
+        let resized_tall = downscale_image_buffer(&tall, 4096);
+        assert_eq!((resized_tall.width, resized_tall.height), (51, 4096));
+        let tiny_tall = downscale_image_buffer(&tall, 10);
+        assert_eq!((tiny_tall.width, tiny_tall.height), (1, 10));
+
+        let zero = ImageBuffer::default();
+        let resized_zero = downscale_image_buffer(&zero, 100);
+        assert_eq!((resized_zero.width, resized_zero.height), (0, 0));
+
+        let zero_limit = downscale_image_buffer(&src, 0);
+        assert_eq!((zero_limit.width, zero_limit.height), (400, 200));
+    }
     #[test]
     fn retired_viewer_drops_its_payload_and_closes_before_processing_late_decoder_events() {
         let mut cx = Cx::new(Box::new(|_, _| {}));

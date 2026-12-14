@@ -275,11 +275,21 @@ pub fn is_interactive_hit_event(event: &Event) -> bool {
 
 /// Returns true if the given MIME type is an image format that makepad can display.
 pub fn is_supported_image_mimetype(mimetype: &str) -> bool {
+    let mime = mimetype.split(';').next().unwrap_or(mimetype).trim();
+    mime.eq_ignore_ascii_case("image/svg+xml") || is_supported_raster_image_mimetype(mime)
+}
+
+/// Returns true if the given MIME type is a raster image format supported for inline chat previews,
+/// clipboard image detection, and raster attachment previews (excludes SVG).
+pub fn is_supported_raster_image_mimetype(mimetype: &str) -> bool {
+    let mime = mimetype.split(';').next().unwrap_or(mimetype).trim();
     matches!(
-        mimetype,
+        mime.to_ascii_lowercase().as_str(),
         "image/png"
+            | "image/apng"
             | "image/jpeg"
             | "image/jpg"
+            | "image/pjpeg"
             | "image/gif"
             | "image/webp"
             | "image/bmp"
@@ -289,7 +299,14 @@ pub fn is_supported_image_mimetype(mimetype: &str) -> bool {
             | "image/vnd.microsoft.icon"
             | "image/qoi"
             | "image/x-qoi"
-            | "image/svg+xml"
+    )
+}
+
+/// Returns true if the given file extension (without leading dot) is a supported raster image format.
+pub fn is_supported_raster_image_extension(ext: &str) -> bool {
+    matches!(
+        ext.trim().to_ascii_lowercase().as_str(),
+        "png" | "apng" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "qoi"
     )
 }
 

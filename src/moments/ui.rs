@@ -232,7 +232,7 @@ script_mod! {
             details_scroll := ScrollYView {width: Fill height: Fill flow: Down padding: 16 spacing: 14
                 detail_author := Body {draw_text.color: mod.widgets.RINX_ACCENT}
                 detail_body := Body {}
-                detail_media := TextOrImage {width: Fill height: 260 visible: false image_view +: {height: Fill image +: {height: Fill fit: ImageFit.Smallest}}}
+                detail_media := TextOrImage {width: Fill height: 260 visible: false image_view +: {height: Fill image +: {width: Fill height: Fill fit: ImageFit.Smallest}}}
                 media_controls := View {width: Fill height: 40 flow: Right spacing: 8 visible: false
                     media_previous := ActionButton {text: #(crate::i18n::tr("Previous")) i18n_text: "Previous"}
                     media_download := ActionButton {text: #(crate::i18n::tr("Download")) i18n_text: "Download"}
@@ -842,13 +842,19 @@ impl MomentsPanel {
         match cache.try_get_media_or_fetch(&source, format) {
             (MediaCacheEntry::Loaded(data), _) => {
                 let key = format!("{}#moments-{full}", media_source_mxc(&source));
+                let max_side = if full {
+                    crate::memory_budget::DETAIL_PREVIEW_MAX_SIDE
+                } else {
+                    crate::memory_budget::TIMELINE_THUMBNAIL_MAX_SIDE
+                };
                 if widget
                     .show_image(cx, Some(source), |cx, img| {
-                        crate::utils::load_image_with_cache_key(
+                        crate::memory_budget::load_thumbnail_image(
                             &img,
                             cx,
                             std::path::Path::new(&key),
                             data,
+                            max_side,
                         )
                         .map(|()| img.size_in_pixels(cx).unwrap_or_default())
                     })
@@ -858,7 +864,7 @@ impl MomentsPanel {
                 }
             }
             (MediaCacheEntry::Requested, _) => widget.show_text(cx, crate::i18n::tr("Loading photo…")),
-            (MediaCacheEntry::Failed(_), _) => {
+            (MediaCacheEntry::NotCached | MediaCacheEntry::Failed(_), _) => {
                 widget.show_text(cx, crate::i18n::tr("Photo unavailable · reopen to retry"))
             }
         }

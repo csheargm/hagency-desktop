@@ -135,6 +135,10 @@ impl DownloadKind {
             Self::Html
         } else if extension.eq_ignore_ascii_case("pdf") || mime.eq_ignore_ascii_case("application/pdf") {
             Self::Pdf
+        } else if crate::utils::is_supported_raster_image_extension(extension)
+            || crate::utils::is_supported_raster_image_mimetype(mime)
+        {
+            Self::Image
         } else {
             Self::File
         }
@@ -1035,5 +1039,19 @@ mod playback_tests {
     #[test] fn auto_open_only_accepts_media_extensions_and_never_shell_or_playlist_files() {
         for name in ["voice.MP3","clip.mp4","recording.opus","a file with spaces.wav"] {assert!(playable_path(std::path::Path::new(name)));}
         for name in ["a.exe","a.lnk","a.desktop","a.app","a.html","a.m3u","a.pls","mp3","a.mp3.exe","a.mp3/"] {assert!(!playable_path(std::path::Path::new(name)),"{name}");}
+    }
+
+    #[test]
+    fn for_file_routes_raster_images_to_image_and_leaves_svg_or_archives_as_file() {
+        assert_eq!(DownloadKind::for_file("photo.png", None), DownloadKind::Image);
+        assert_eq!(DownloadKind::for_file("SHOT.WEBP", None), DownloadKind::Image);
+        assert_eq!(DownloadKind::for_file("anim.gif", None), DownloadKind::Image);
+        assert_eq!(
+            DownloadKind::for_file("raw", Some("image/jpeg; charset=binary")),
+            DownloadKind::Image
+        );
+        assert_eq!(DownloadKind::for_file("diagram.svg", Some("image/svg+xml")), DownloadKind::File);
+        assert_eq!(DownloadKind::for_file("photo.png.zip", Some("application/zip")), DownloadKind::File);
+        assert_eq!(DownloadKind::for_file("payload.exe", Some("application/octet-stream")), DownloadKind::File);
     }
 }

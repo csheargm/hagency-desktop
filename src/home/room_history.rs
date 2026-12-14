@@ -327,7 +327,7 @@ script_mod! {
             visible: false width: Fill height: Fill flow: Down padding: 16 spacing: 16
             detail_metadata := Label {width: Fill flow: Flow.Right{wrap: true} draw_text +: {color: mod.widgets.RINX_ACCENT text_style: theme.font_regular {font_size: (11 * mod.widgets.RINX_TEXT_SCALE)}}}
             preview := TextOrImage {visible: false width: Fill height: 260
-                image_view +: {height: Fill image +: {height: Fill fit: ImageFit.Smallest}}
+                image_view +: {height: Fill image +: {width: Fill height: Fill fit: ImageFit.Smallest}}
             }
             detail_body := Label {width: Fill flow: Flow.Right{wrap: true} draw_text +: {color: mod.widgets.RINX_INK text_style: theme.font_regular {font_size: (12 * mod.widgets.RINX_TEXT_SCALE)}}}
             detail_hint := Label {width: Fill flow: Flow.Right{wrap: true} draw_text +: {color: mod.widgets.RINX_MUTED text_style: theme.font_regular {font_size: (10 * mod.widgets.RINX_TEXT_SCALE)}}}
@@ -812,12 +812,18 @@ impl Widget for RoomHistoryPanel {
                             let variant = if matches!(format, MediaFormat::File) {"full"} else {"thumb"};
                             let key = format!("{}#history-{variant}", media_source_mxc(&image.source));
                             if preview.show_image(cx, Some(image.source.clone()), |cx, img| {
-                                crate::utils::load_image_with_cache_key(&img, cx, std::path::Path::new(&key), data)
-                                    .map(|()| img.size_in_pixels(cx).unwrap_or_default())
+                                crate::memory_budget::load_thumbnail_image(
+                                    &img,
+                                    cx,
+                                    std::path::Path::new(&key),
+                                    data,
+                                    crate::memory_budget::DETAIL_PREVIEW_MAX_SIDE,
+                                )
+                                .map(|()| img.size_in_pixels(cx).unwrap_or_default())
                             }).is_err() {preview.show_text(cx, crate::i18n::tr("Preview unavailable. Download the image to view it."));}
                         }
                         (MediaCacheEntry::Requested, _) => preview.show_text(cx, crate::i18n::tr("Loading original photo…")),
-                        (MediaCacheEntry::Failed(_), _) => preview.show_text(cx, crate::i18n::tr("Could not load the photo. Download it or reopen to retry.")),
+                        (MediaCacheEntry::NotCached | MediaCacheEntry::Failed(_), _) => preview.show_text(cx, crate::i18n::tr("Could not load the photo. Download it or reopen to retry.")),
                     }
                 }
             }

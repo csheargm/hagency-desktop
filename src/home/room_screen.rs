@@ -573,8 +573,13 @@ script_mod! {
     }
     mod.widgets.MiniAppMessage = mod.widgets.Message {}
 
+    // Shared heap sizing objects for image thumbnails in chat timelines.
+    // Mutated in place by `AppPreferences::on_thumbnail_max_height_changed`.
+    mod.widgets.IMG_MSG_FIT = Fit{max: FitBound.Abs(112.0)}
+    mod.widgets.IMG_MSG_WIDTH_FILL = Fill{max: 168.0}
+
     let MobileImageContent = View {
-        width: 240 height: Fit flow: Down spacing: 4
+        width: 260 height: Fit flow: Down spacing: 4
         username_view := View {
             width: Fill height: Fit flow: Right
             username := Label {
@@ -590,7 +595,10 @@ script_mod! {
                 caption := HtmlOrPlaintext { selectable: true }
             }
             image := TextOrImage {
-                image_view +: {image +: {height: Fit{max: FitBound.Abs(280.0)}}}
+                image_view +: { image +: {
+                    width: (mod.widgets.IMG_MSG_WIDTH_FILL)
+                    height: (mod.widgets.IMG_MSG_FIT)
+                } }
             }
         }
         download_section := mod.widgets.MessageDownloadSection {}
@@ -620,7 +628,17 @@ script_mod! {
         body := View {
             width: Fill height: Fit flow: Right spacing: 10 padding: Inset{left: 12 right: 12 top: 8 bottom: 8}
             View {width: Fill height: 1}
-            content := MobileImageContent {username_view.visible: false}
+            content := MobileImageContent {
+                align: Align{x: 1.0}
+                username_view.visible: false
+                message +: {
+                    align: Align{x: 1.0}
+                    image +: {
+                        align: Align{x: 1.0}
+                        image_view +: { align: Align{x: 1.0} }
+                    }
+                }
+            }
             profile := MobileMessageProfile {}
         }
     }
@@ -630,7 +648,18 @@ script_mod! {
             width: Fill height: Fit flow: Right spacing: 10
             padding: Inset{top: 0, bottom: 10, left: (1.5 * mod.widgets.RINX_GUTTER), right: (1.5 * mod.widgets.RINX_GUTTER)}
             View {width: Fill height: 1}
-            content := MobileImageContent {margin: Inset{top: 4.5} username_view.visible: false}
+            content := MobileImageContent {
+                margin: Inset{top: 4.5}
+                align: Align{x: 1.0}
+                username_view.visible: false
+                message +: {
+                    align: Align{x: 1.0}
+                    image +: {
+                        align: Align{x: 1.0}
+                        image_view +: { align: Align{x: 1.0} }
+                    }
+                }
+            }
             profile := OwnMessageProfile {}
         }
     }
@@ -701,12 +730,6 @@ script_mod! {
         }
     }
 
-    // A single shared object on the script heap of type `Size::Fit{max: ...}`,
-    // which is used for the max image thumbnail height for every `Image` widget
-    // within a message widget.
-    // Also see: `AppPreferences::on_thumbnail_max_height_changed`).
-    mod.widgets.IMG_MSG_FIT = Fit{max: FitBound.Abs(300.0)}
-
     // The view used for each static image-based message event in a room's timeline.
     // This excludes stickers and other animated GIFs, video clips, audio clips, etc.
     mod.widgets.ImageMessage = mod.widgets.Message {
@@ -723,6 +746,7 @@ script_mod! {
                     }
                     image := TextOrImage {
                         image_view +: { image +: {
+                            width: (mod.widgets.IMG_MSG_WIDTH_FILL)
                             height: (mod.widgets.IMG_MSG_FIT)
                         } }
                     }
@@ -760,6 +784,7 @@ script_mod! {
                     }
                     image := TextOrImage {
                         image_view +: { image +: {
+                            width: (mod.widgets.IMG_MSG_WIDTH_FILL)
                             height: (mod.widgets.IMG_MSG_FIT)
                         } }
                     }
@@ -1848,17 +1873,24 @@ impl Widget for RoomScreen {
                     );
                 }
 
-                // Handle an image within the message being clicked.
+                // Handle an image or undownloaded image card within the message being clicked.
                 let content_message = wr.text_or_image(cx, ids!(content.message.image));
-                if let TextOrImageAction::Clicked(mxc_uri) = actions.find_widget_action(content_message.widget_uid()).cast() {
-                    let texture = content_message.get_texture(cx);
-                    self.handle_image_click(
-                        cx,
-                        mxc_uri,
-                        texture,
-                        index,
-                    );
-                    continue;
+                match actions.find_widget_action(content_message.widget_uid()).cast() {
+                    TextOrImageAction::Clicked(mxc_uri) => {
+                        let texture = content_message.get_texture(cx);
+                        self.handle_image_click(
+                            cx,
+                            mxc_uri,
+                            texture,
+                            index,
+                        );
+                        continue;
+                    }
+                    TextOrImageAction::LoadRequested(media_source) => {
+                        self.load_image_in_place(cx, &portal_list, media_source, Some(index));
+                        continue;
+                    }
+                    TextOrImageAction::None => {}
                 }
 
                 // Handle the invite_user_button (in a SmallStateEvent) being clicked.
@@ -1928,6 +1960,16 @@ impl Widget for RoomScreen {
                 if matches!(action.downcast_ref::<crate::agent_access::AgentAccessAction>(), Some(crate::agent_access::AgentAccessAction::Changed)) {
                     if let Some(tl)=self.tl_state.as_mut() {tl.profile_drawn_since_last_update.clear();tl.content_drawn_since_last_update.clear();}
                     self.view.redraw(cx);
+                }
+                if matches!(
+                    action.downcast_ref::<crate::settings::app_preferences::AppPreferencesAction>(),
+                    Some(crate::settings::app_preferences::AppPreferencesAction::AutoDownloadImagesChanged(_))
+                ) {
+                    if let Some(tl) = self.tl_state.as_mut() {
+                        tl.content_drawn_since_last_update.clear();
+                    }
+                    timeline_state_store::clear_drawn_content_for_all_stored();
+                    portal_list.redraw(cx);
                 }
                 #[cfg(feature = "agent_chat")]
                 if let Some(changed) = action.downcast_ref::<crate::agent_access::room_roster::RoomRosterChanged>()
@@ -2334,6 +2376,7 @@ impl Widget for RoomScreen {
                                                 &self.pinned_events,
                                                 &tl_state.pending_downloads,
                                                 &tl_state.expanded_reply_previews,
+                                                &tl_state.explicitly_requested_images,
                                                 #[cfg(feature = "agent_chat")]
                                                 &mut tl_state.agent_chat_approvals,
                                                 is_newest_sent,
@@ -3360,6 +3403,26 @@ impl RoomScreen {
         }
     }
 
+    /// Loads an undownloaded image in-place into `MediaCache` + SQLite without opening an OS Save-As dialog.
+    fn load_image_in_place(
+        &mut self,
+        cx: &mut Cx,
+        portal_list: &PortalListRef,
+        media_source: MediaSource,
+        item_id: Option<usize>,
+    ) {
+        let Some(tl) = self.tl_state.as_mut() else { return };
+        let mxc = media_source_mxc(&media_source).clone();
+        tl.explicitly_requested_images.insert(mxc);
+        tl.media_cache.force_fetch_full_file(&media_source);
+        if let Some(id) = item_id {
+            tl.content_drawn_since_last_update.remove(id..id.saturating_add(1));
+        } else {
+            tl.content_drawn_since_last_update.clear();
+        }
+        portal_list.redraw(cx);
+    }
+
     /// Handles image clicks in message content by opening the image viewer.
     fn handle_image_click(
         &mut self,
@@ -3376,6 +3439,7 @@ impl RoomScreen {
 
         let timestamp_millis = event_tl_item.timestamp();
         let (image_name, image_file_size) = get_image_name_and_filesize(event_tl_item);
+        let cached_full_bytes = tl_state.media_cache.get_loaded_file(&media_source);
         let downloadable = Some(DownloadableAttachment {
             media_source: media_source.clone(),
             filename: image_name.clone(),
@@ -3396,7 +3460,12 @@ impl RoomScreen {
             }),
         )));
 
-        fetch_full_image_for_viewer(media_source);
+        if let Some(bytes) = cached_full_bytes {
+            // Already loaded in RAM under MediaFormat::File: decode & display immediately with 0 network calls.
+            cx.action(ImageViewerAction::Show(LoadState::Loaded(bytes)));
+        } else {
+            fetch_full_image_for_viewer(media_source);
+        }
     }
 
     /// Looks up the event specified by the given message details in the given timeline.
@@ -3841,7 +3910,17 @@ impl RoomScreen {
                 }
 
                 MessageAction::DownloadAttachment(info) => {
-                    self.begin_media_transfer(cx, portal_list, info, TransferKind::Download, start_attachment_download);
+                    let is_previewable_image = info.kind == DownloadKind::Image
+                        && info.size.is_none_or(|s| s <= crate::memory_budget::IMAGE_FILE_BYTES as u64)
+                        && !self.tl_state.as_ref().is_some_and(|tl| {
+                            tl.media_cache.is_failed_too_large(&info.media_source)
+                                || tl.media_cache.get_loaded_file(&info.media_source).is_some()
+                        });
+                    if is_previewable_image {
+                        self.load_image_in_place(cx, portal_list, info.media_source.clone(), None);
+                    } else {
+                        self.begin_media_transfer(cx, portal_list, info, TransferKind::Download, start_attachment_download);
+                    }
                 }
                 MessageAction::PreviewAttachment(info) => {
                     use crate::shared::attachment_download::{start_document_preview, start_markdown_preview, start_media_playback, start_theme_preview};
@@ -4052,6 +4131,7 @@ impl RoomScreen {
                     tombstone_info,
                     pending_downloads: SmallVec::new(),
                     expanded_reply_previews: HashSet::new(),
+                    explicitly_requested_images: HashSet::new(),
                     expanded_system_updates: HashSet::new(),
                     system_update_groups: None,
                     #[cfg(feature = "agent_chat")]
@@ -5432,6 +5512,18 @@ mod timeline_state_store {
         });
     }
 
+    /// Clears `content_drawn_since_last_update` on every cached timeline state so image/media
+    /// preference toggles take effect immediately when switching rooms.
+    pub(super) fn clear_drawn_content_for_all_stored() {
+        TIMELINE_STATES.with_borrow_mut(|states| {
+            for entry in states.values_mut() {
+                if let StateEntry::Stored(tl) = entry {
+                    tl.content_drawn_since_last_update.clear();
+                }
+            }
+        });
+    }
+
     /// Returns `true` if the given timeline's state was invalidated while a RoomScreen was still displaying it,
     /// meaning we deliberately destructed it (and therefore it shouldn't be auto-reconnected to new endpoints).
     pub(super) fn is_invalidated(kind: &TimelineKind) -> bool {
@@ -5517,6 +5609,8 @@ struct TimelineUiState {
 
     /// Cache for link preview data indexed by URL to avoid redundant network requests.
     link_preview_cache: LinkPreviewCache,
+    /// MXC URIs the user explicitly clicked to load in-place during this session.
+    explicitly_requested_images: HashSet<OwnedMxcUri>,
     /// Cached fetched thread-summary details, keyed by thread-root event ID.
     fetched_thread_summaries: HashMap<OwnedEventId, FetchedThreadSummary>,
     /// Set of thread roots currently being fetched to avoid duplicate in-flight requests.
@@ -5761,6 +5855,7 @@ fn populate_message_view(
     pinned_events: &[OwnedEventId],
     pending_downloads: &[PendingDownload],
     expanded_reply_previews: &HashSet<TimelineEventItemId>,
+    explicitly_requested_images: &HashSet<OwnedMxcUri>,
     #[cfg(feature = "agent_chat")]
     agent_chat_approvals: &mut ApprovalUiState,
     is_newest_sent: bool,
@@ -6093,7 +6188,7 @@ fn populate_message_view(
                             kind: DownloadKind::Image,
                         })
                     } else {
-                        let (is_image_fully_drawn, fallback) = populate_image_message_content_with_fallback(
+                        let (is_image_fully_drawn, fallback) = populate_timeline_image_content(
                             cx,
                             &text_or_image_ref,
                             image.info.as_deref(),
@@ -6103,6 +6198,8 @@ fn populate_message_view(
                             image.filename(),
                             image.info.as_ref().and_then(|i| i.size).map(u64::from),
                             DownloadKind::Image,
+                            event_tl_item.is_own(),
+                            explicitly_requested_images,
                         );
                         new_drawn_status.content_drawn = is_image_fully_drawn;
                         populate_media_caption(cx, &item, image.formatted_caption(), image.caption());
@@ -6140,41 +6237,100 @@ fn populate_message_view(
                 }
                 MessageType::File(file_content) => {
                     has_html_body = file_content.formatted.as_ref().is_some_and(|f| f.format == MessageFormat::Html);
-                    download_info = Some(DownloadableAttachment {
-                        media_source: file_content.source.clone(),
-                        filename: file_content.filename().to_owned(),
-                        size: file_content
-                            .info
-                            .as_ref()
-                            .and_then(|i| i.size)
-                            .map(u64::from),
-                        kind: DownloadKind::for_file(
-                            file_content.filename(),
-                            file_content.info.as_ref().and_then(|info| info.mimetype.as_deref()),
-                        ),
-                    });
-                    let template = if mobile {
-                        if event_tl_item.is_own() { id!(MobileOwnMessage) } else { id!(MobileMessage) }
-                    } else if own_on_right {
-                        id!(OwnMessage)
-                    } else if use_compact_view {
-                        id!(CondensedMessage)
+                    let file_size = file_content
+                        .info
+                        .as_ref()
+                        .and_then(|i| i.size)
+                        .map(u64::from);
+                    let file_mimetype = file_content
+                        .info
+                        .as_ref()
+                        .and_then(|info| info.mimetype.as_deref());
+                    let file_kind = DownloadKind::for_file(file_content.filename(), file_mimetype);
+                    if file_kind == DownloadKind::Image
+                        && file_size.is_none_or(|s| s <= crate::memory_budget::IMAGE_FILE_BYTES as u64)
+                    {
+                        let template = if mobile {
+                            if event_tl_item.is_own() { id!(MobileOwnImageMessage) } else { id!(MobileImageMessage) }
+                        } else if own_on_right {
+                            id!(OwnImageMessage)
+                        } else if use_compact_view {
+                            id!(CondensedImageMessage)
+                        } else {
+                            id!(ImageMessage)
+                        };
+                        let (item, existed) = list.item_with_existed(cx, item_id, template);
+                        let was_cached = existed && item_drawn_status.content_drawn;
+                        let text_or_image_ref = item.text_or_image(cx, ids!(content.message.image));
+                        let fallback = if was_cached {
+                            text_or_image_ref.status().is_text().then(|| DownloadableAttachment {
+                                media_source: file_content.source.clone(),
+                                filename: file_content.filename().to_owned(),
+                                size: file_size,
+                                kind: DownloadKind::Image,
+                            })
+                        } else {
+                            let mut image_info = ImageInfo::new();
+                            if let Some(info) = file_content.info.as_deref() {
+                                image_info.mimetype = info.mimetype.clone();
+                                image_info.size = info.size;
+                                image_info.thumbnail_source = info.thumbnail_source.clone();
+                                image_info.thumbnail_info = info.thumbnail_info.clone();
+                            }
+                            let (is_image_fully_drawn, fallback) = populate_timeline_image_content(
+                                cx,
+                                &text_or_image_ref,
+                                Some(&image_info),
+                                file_content.source.clone(),
+                                msg.body(),
+                                media_cache,
+                                file_content.filename(),
+                                file_size,
+                                DownloadKind::Image,
+                                event_tl_item.is_own(),
+                                explicitly_requested_images,
+                            );
+                            new_drawn_status.content_drawn = is_image_fully_drawn;
+                            populate_media_caption(
+                                cx,
+                                &item,
+                                file_content.formatted_caption(),
+                                file_content.caption(),
+                            );
+                            fallback
+                        };
+                        download_info = fallback;
+                        (item, was_cached)
                     } else {
-                        id!(Message)
-                    };
-                    let (item, existed) = list.item_with_existed(cx, item_id, template);
-                    if existed && item_drawn_status.content_drawn {
-                        (item, true)
-                    } else {
-                        let html_or_plaintext_ref =
-                            item.html_or_plaintext(cx, ids!(content.message));
-                        item.link_preview(cx, ids!(content.link_preview_view)).clear(cx);
-                        new_drawn_status.content_drawn = populate_file_message_content(
-                            cx,
-                            &html_or_plaintext_ref,
-                            file_content,
-                        );
-                        (item, false)
+                        download_info = Some(DownloadableAttachment {
+                            media_source: file_content.source.clone(),
+                            filename: file_content.filename().to_owned(),
+                            size: file_size,
+                            kind: file_kind,
+                        });
+                        let template = if mobile {
+                            if event_tl_item.is_own() { id!(MobileOwnMessage) } else { id!(MobileMessage) }
+                        } else if own_on_right {
+                            id!(OwnMessage)
+                        } else if use_compact_view {
+                            id!(CondensedMessage)
+                        } else {
+                            id!(Message)
+                        };
+                        let (item, existed) = list.item_with_existed(cx, item_id, template);
+                        if existed && item_drawn_status.content_drawn {
+                            (item, true)
+                        } else {
+                            let html_or_plaintext_ref =
+                                item.html_or_plaintext(cx, ids!(content.message));
+                            item.link_preview(cx, ids!(content.link_preview_view)).clear(cx);
+                            new_drawn_status.content_drawn = populate_file_message_content(
+                                cx,
+                                &html_or_plaintext_ref,
+                                file_content,
+                            );
+                            (item, false)
+                        }
                     }
                 }
                 MessageType::Audio(audio) => {
@@ -6352,7 +6508,7 @@ fn populate_message_view(
                     kind: DownloadKind::Image,
                 })
             } else {
-                let (is_image_fully_drawn, fallback) = populate_image_message_content_with_fallback(
+                let (is_image_fully_drawn, fallback) = populate_timeline_image_content(
                     cx,
                     &text_or_image_ref,
                     Some(info),
@@ -6362,6 +6518,8 @@ fn populate_message_view(
                     filename,
                     size,
                     DownloadKind::Image,
+                    event_tl_item.is_own(),
+                    explicitly_requested_images,
                 );
                 new_drawn_status.content_drawn = is_image_fully_drawn;
                 populate_media_caption(cx, &item, None, None);
@@ -7027,9 +7185,90 @@ fn populate_media_caption(
     caption_view.set_visible(cx, should_show);
 }
 
-/// Like `populate_image_message_content`, but also returns metadata
-/// about how to download the image if we were unable to show a preview of it.
-fn populate_image_message_content_with_fallback(
+fn decode_blurhash_into_image(
+    cx: &mut Cx,
+    image_info: Option<&ImageInfo>,
+    img: ImageRef,
+) -> Result<(usize, usize), image_cache::ImageError> {
+    let Some(image_info) = image_info else {
+        return Err(image_cache::ImageError::EmptyData);
+    };
+    let (Some(blurhash), Some(width), Some(height)) = (
+        image_info.blurhash.as_deref(),
+        image_info.width,
+        image_info.height,
+    ) else {
+        return Err(image_cache::ImageError::EmptyData);
+    };
+    let (Ok(width), Ok(height)) = (u32::try_from(width), u32::try_from(height)) else {
+        return Err(image_cache::ImageError::EmptyData);
+    };
+    if width == 0 || height == 0 {
+        warning!("Image had an invalid aspect ratio (width or height of 0).");
+        return Err(image_cache::ImageError::EmptyData);
+    }
+    let aspect_ratio: f32 = width as f32 / height as f32;
+    // Cap the blurhash to a max size of 500 pixels in each dimension
+    // because the `blurhash::decode()` function can be rather expensive.
+    let (mut capped_width, mut capped_height) = (width, height);
+    if capped_height > BLURHASH_IMAGE_MAX_SIZE {
+        capped_height = BLURHASH_IMAGE_MAX_SIZE;
+        capped_width = (capped_height as f32 * aspect_ratio).floor().max(1.0) as u32;
+    }
+    if capped_width > BLURHASH_IMAGE_MAX_SIZE {
+        capped_width = BLURHASH_IMAGE_MAX_SIZE;
+        capped_height = (capped_width as f32 / aspect_ratio).floor().max(1.0) as u32;
+    }
+    match blurhash::decode(blurhash, capped_width, capped_height, 1.0) {
+        Ok(data) => ImageBuffer::new(&data, capped_width as usize, capped_height as usize).map(|img_buff| {
+            let texture = Some(img_buff.into_new_texture(cx));
+            img.set_texture(cx, texture);
+            img.size_in_pixels(cx).unwrap_or_default()
+        }),
+        Err(e) => {
+            error!("Failed to decode blurhash {e:?}");
+            Err(image_cache::ImageError::EmptyData)
+        }
+    }
+}
+
+fn show_loaded_timeline_image(
+    cx: &mut Cx,
+    text_or_image_ref: &TextOrImageRef,
+    click_source: MediaSource,
+    cache_source: &MediaSource,
+    data: &Arc<[u8]>,
+    media_format: &MediaFormat,
+    body: &str,
+) -> bool {
+    let variant = if matches!(media_format, MediaFormat::File) { "full" } else { "thumb" };
+    let cache_key = format!("{}#{variant}", media_source_mxc(cache_source));
+    let show_image_result = text_or_image_ref.show_image(cx, Some(click_source), |cx, img| {
+        crate::memory_budget::load_thumbnail_image(
+            &img,
+            cx,
+            std::path::Path::new(&cache_key),
+            Arc::clone(data),
+            crate::memory_budget::TIMELINE_THUMBNAIL_MAX_SIDE,
+        )
+        .map(|()| img.size_in_pixels(cx).unwrap_or_default())
+    });
+    if let Err(e) = show_image_result {
+        let err_str = crate::i18n::format(
+            "{body}\n\nFailed to display image: {e}",
+            &[("body", body.to_string()), ("e", format!("{:?}", e))],
+        );
+        error!("{err_str}");
+        text_or_image_ref.show_text(cx, &err_str);
+        return false;
+    }
+    true
+}
+
+/// Policy-aware timeline image renderer supporting `auto_download_images`, SQLite cache-only probes,
+/// clickable undownloaded cards, and in-place explicit loads.
+#[allow(clippy::too_many_arguments)]
+fn populate_timeline_image_content(
     cx: &mut Cx,
     text_or_image_ref: &TextOrImageRef,
     image_info_source: Option<&ImageInfo>,
@@ -7039,25 +7278,319 @@ fn populate_image_message_content_with_fallback(
     filename: &str,
     size: Option<u64>,
     kind: DownloadKind,
+    is_own: bool,
+    explicitly_requested_images: &HashSet<OwnedMxcUri>,
 ) -> (bool, Option<DownloadableAttachment>) {
-    let fully_drawn = populate_image_message_content(
-        cx,
-        text_or_image_ref,
-        image_info_source,
-        original_source.clone(),
-        body,
-        media_cache,
-    );
-    let fallback = text_or_image_ref.status().is_text().then(|| DownloadableAttachment {
-        media_source: original_source,
+    let mimetype = image_info_source.and_then(|info| info.mimetype.as_deref());
+    let effective_size = size.or_else(|| image_info_source.and_then(|i| i.size).map(u64::from));
+    let make_fallback = || DownloadableAttachment {
+        media_source: original_source.clone(),
         filename: filename.to_owned(),
-        size,
+        size: effective_size,
         kind,
-    });
-    (fully_drawn, fallback)
+    };
+
+    if let Some(mime) = mimetype {
+        if !utils::is_supported_raster_image_mimetype(mime) {
+            text_or_image_ref.show_text(
+                cx,
+                format!(
+                    "{}{}Unsupported type {:?}",
+                    body,
+                    if body.trim().is_empty() { "" } else { "\n" },
+                    mime,
+                ),
+            );
+            return (
+                true,
+                Some(DownloadableAttachment {
+                    kind: DownloadKind::File,
+                    ..make_fallback()
+                }),
+            );
+        }
+    }
+
+    let thumbnail_source = image_info_source.and_then(|info| info.thumbnail_source.as_ref());
+    // Oversized guard (> IMAGE_FILE_BYTES without a separate thumbnail): offer OS Save-As.
+    if let Some(sz) = effective_size
+        && sz > crate::memory_budget::IMAGE_FILE_BYTES as u64
+        && thumbnail_source.is_none()
+    {
+        text_or_image_ref.show_text(
+            cx,
+            crate::i18n::format(
+                "Image is too large to preview ({size})",
+                &[("size", utils::format_decimal_file_size(sz))],
+            ),
+        );
+        return (true, Some(make_fallback()));
+    }
+
+    let orig_mxc = media_source_mxc(&original_source);
+    let is_local_echo = orig_mxc
+        .server_name()
+        .is_ok_and(|name| name == "send-queue.localhost");
+    let is_explicit = explicitly_requested_images.contains(orig_mxc);
+    let allow_network =
+        is_own || is_local_echo || is_explicit || crate::settings::app_preferences::auto_download_images();
+
+    let show_card = |cx: &mut Cx, is_loading: bool| {
+        text_or_image_ref.show_undownloaded_card(
+            cx,
+            original_source.clone(),
+            filename,
+            effective_size,
+            is_loading,
+            Some(|cx: &mut Cx, img: ImageRef| decode_blurhash_into_image(cx, image_info_source, img).is_ok()),
+        );
+    };
+
+    let (source_to_fetch, requested_format) =
+        if is_explicit || (thumbnail_source.is_none() && matches!(original_source, MediaSource::Encrypted(_))) {
+            (original_source.clone(), MediaFormat::File)
+        } else if let Some(thumb_src) = thumbnail_source {
+            (thumb_src.clone(), MEDIA_THUMBNAIL_FORMAT.into())
+        } else {
+            (original_source.clone(), MEDIA_THUMBNAIL_FORMAT.into())
+        };
+
+    // Case 1: `auto_download_images == false` for incoming unrequested image.
+    // Probe RAM + SQLite cache only (zero network requests).
+    if !allow_network {
+        let mut cache_source = source_to_fetch.clone();
+        let (mut entry, mut fmt) =
+            media_cache.try_get_media_or_fetch_with_policy(&source_to_fetch, requested_format, false);
+        if matches!(entry, MediaCacheEntry::NotCached) && thumbnail_source.is_some() {
+            let (full_entry, full_fmt) =
+                media_cache.try_get_media_or_fetch_with_policy(&original_source, MediaFormat::File, false);
+            if !matches!(full_entry, MediaCacheEntry::NotCached) {
+                cache_source = original_source.clone();
+                entry = full_entry;
+                fmt = full_fmt;
+            }
+        }
+        return match entry {
+            MediaCacheEntry::Loaded(data) => {
+                let displayed = show_loaded_timeline_image(
+                    cx,
+                    text_or_image_ref,
+                    original_source.clone(),
+                    &cache_source,
+                    &data,
+                    &fmt,
+                    body,
+                );
+                let fallback = (!displayed).then(|| DownloadableAttachment {
+                    kind: DownloadKind::File,
+                    ..make_fallback()
+                });
+                (true, fallback)
+            }
+            MediaCacheEntry::Requested => {
+                show_card(cx, true);
+                (false, None)
+            }
+            MediaCacheEntry::NotCached | MediaCacheEntry::Failed(_) => {
+                show_card(cx, false);
+                (true, None)
+            }
+        };
+    }
+
+    // Case 2: Auto-download allowed (or explicit click / own message / local echo).
+    const MAX_FULL_IMAGE_SIZE: u64 = 1024 * 1024; // 1 MiB
+    let over_auto_full_limit = thumbnail_source.is_none()
+        && effective_size.is_some_and(|s| s > MAX_FULL_IMAGE_SIZE)
+        && !is_explicit
+        && !is_own
+        && !is_local_echo;
+
+    if over_auto_full_limit && matches!(original_source, MediaSource::Encrypted(_)) {
+        // Encrypted images > 1 MiB without a thumbnail: probe local SQLite cache first;
+        // if uncached, show the clickable card so clicking loads in-place up to 8 MiB.
+        return match media_cache.try_get_media_or_fetch_with_policy(&original_source, MediaFormat::File, false) {
+            (MediaCacheEntry::Loaded(data), fmt) => {
+                let displayed = show_loaded_timeline_image(
+                    cx,
+                    text_or_image_ref,
+                    original_source.clone(),
+                    &original_source,
+                    &data,
+                    &fmt,
+                    body,
+                );
+                let fallback = (!displayed).then(|| DownloadableAttachment {
+                    kind: DownloadKind::File,
+                    ..make_fallback()
+                });
+                (true, fallback)
+            }
+            (MediaCacheEntry::Requested, _) => {
+                show_card(cx, true);
+                (false, None)
+            }
+            (MediaCacheEntry::NotCached | MediaCacheEntry::Failed(_), _) => {
+                show_card(cx, false);
+                (true, None)
+            }
+        };
+    }
+
+    let (entry, media_format) =
+        media_cache.try_get_media_or_fetch_with_policy(&source_to_fetch, requested_format, true);
+    match entry {
+        MediaCacheEntry::Loaded(data) => {
+            let displayed = show_loaded_timeline_image(
+                cx,
+                text_or_image_ref,
+                original_source.clone(),
+                &source_to_fetch,
+                &data,
+                &media_format,
+                body,
+            );
+            let fallback = (!displayed).then(|| DownloadableAttachment {
+                kind: DownloadKind::File,
+                ..make_fallback()
+            });
+            (true, fallback)
+        }
+        MediaCacheEntry::Requested => {
+            if is_explicit {
+                show_card(cx, true);
+            } else if image_info_source.and_then(|i| i.blurhash.as_deref()).is_some() {
+                let _ = text_or_image_ref.show_image(cx, Some(original_source.clone()), |cx, img| {
+                    decode_blurhash_into_image(cx, image_info_source, img)
+                });
+            } else {
+                show_card(cx, true);
+            }
+            (false, None)
+        }
+        MediaCacheEntry::NotCached => {
+            show_card(cx, false);
+            (true, None)
+        }
+        MediaCacheEntry::Failed(status_code)
+            if matches!(media_format, MediaFormat::Thumbnail(_))
+                && status_code != StatusCode::NOT_FOUND =>
+        {
+            if over_auto_full_limit {
+                // Plain server thumbnail failed for a > 1 MiB image: check local cache first,
+                // else render clickable card so the user can load in-place up to 8 MiB.
+                return match media_cache.try_get_media_or_fetch_with_policy(
+                    &original_source,
+                    MediaFormat::File,
+                    false,
+                ) {
+                    (MediaCacheEntry::Loaded(data), fmt) => {
+                        let displayed = show_loaded_timeline_image(
+                            cx,
+                            text_or_image_ref,
+                            original_source.clone(),
+                            &original_source,
+                            &data,
+                            &fmt,
+                            body,
+                        );
+                        let fallback = (!displayed).then(|| DownloadableAttachment {
+                            kind: DownloadKind::File,
+                            ..make_fallback()
+                        });
+                        (true, fallback)
+                    }
+                    (MediaCacheEntry::Requested, _) => {
+                        show_card(cx, true);
+                        (false, None)
+                    }
+                    (MediaCacheEntry::NotCached | MediaCacheEntry::Failed(_), _) => {
+                        show_card(cx, false);
+                        (true, None)
+                    }
+                };
+            }
+            match media_cache.try_get_media_or_fetch_with_policy(&original_source, MediaFormat::File, true) {
+                (MediaCacheEntry::Loaded(data), fmt) => {
+                    let displayed = show_loaded_timeline_image(
+                        cx,
+                        text_or_image_ref,
+                        original_source.clone(),
+                        &original_source,
+                        &data,
+                        &fmt,
+                        body,
+                    );
+                    let fallback = (!displayed).then(|| DownloadableAttachment {
+                        kind: DownloadKind::File,
+                        ..make_fallback()
+                    });
+                    (true, fallback)
+                }
+                (MediaCacheEntry::Requested, _) => {
+                    show_card(cx, true);
+                    (false, None)
+                }
+                (MediaCacheEntry::NotCached, _) => {
+                    show_card(cx, false);
+                    (true, None)
+                }
+                (MediaCacheEntry::Failed(full_status), _) => {
+                    if full_status == StatusCode::PAYLOAD_TOO_LARGE
+                        && let Some(sz) = effective_size
+                    {
+                        text_or_image_ref.show_text(
+                            cx,
+                            crate::i18n::format(
+                                "Image is too large to preview ({size})",
+                                &[("size", utils::format_decimal_file_size(sz))],
+                            ),
+                        );
+                    } else {
+                        text_or_image_ref.show_text(
+                            cx,
+                            crate::i18n::format(
+                                "{body}\n\nFailed to fetch image from {0}",
+                                &[
+                                    ("body", body.to_string()),
+                                    ("0", format!("{:?}", media_source_mxc(&original_source))),
+                                ],
+                            ),
+                        );
+                    }
+                    (true, Some(make_fallback()))
+                }
+            }
+        }
+        MediaCacheEntry::Failed(status_code) => {
+            if status_code == StatusCode::PAYLOAD_TOO_LARGE
+                && let Some(sz) = effective_size
+            {
+                text_or_image_ref.show_text(
+                    cx,
+                    crate::i18n::format(
+                        "Image is too large to preview ({size})",
+                        &[("size", utils::format_decimal_file_size(sz))],
+                    ),
+                );
+            } else {
+                text_or_image_ref.show_text(
+                    cx,
+                    crate::i18n::format(
+                        "{body}\n\nFailed to fetch image from {0}",
+                        &[
+                            ("body", body.to_string()),
+                            ("0", format!("{:?}", media_source_mxc(&source_to_fetch))),
+                        ],
+                    ),
+                );
+            }
+            (true, Some(make_fallback()))
+        }
+    }
 }
 
-/// Draws an image into the given `text_or_image_ref`.
+/// Draws an image into the given `text_or_image_ref` (used by `link_preview.rs`).
 ///
 /// Returns whether it was fully drawn (meaning its content was fully loaded/available).
 pub(super) fn populate_image_message_content(
@@ -7068,144 +7601,20 @@ pub(super) fn populate_image_message_content(
     body: &str,
     media_cache: &mut MediaCache,
 ) -> bool {
-    let (mimetype, _width, _height) = image_info_source
-        .map(|info| (info.mimetype.as_deref(), info.width, info.height))
-        .unwrap_or_default();
-
-    // If the mimetype is known but isn't an image format makepad can decode,
-    // show a message that it's unsupported.
-    if let Some(mime) = mimetype.as_ref() {
-        if !utils::is_supported_image_mimetype(mime) {
-            text_or_image_ref.show_text(
-                cx,
-                format!("{}{}Unsupported type {:?}",
-                    body,
-                    if body.trim().is_empty() { "" } else { "\n" },
-                    mime,
-                ),
-            );
-            return true; // consider this as fully drawn
-        }
-    }
-
-    let mut fully_drawn = false;
-
-    // Fall back to fetching the full-size image instead of a failed thumbnail if it's not too big.
-    const MAX_FULL_IMAGE_SIZE: u64 = 1024 * 1024; // 1MiB
-    let should_fetch_full_size = image_info_source
-        .and_then(|info| info.size)
-        .is_none_or(|size| u64::from(size) <= MAX_FULL_IMAGE_SIZE);
-
-    let mut fetch_and_show_media_source = |cx: &mut Cx, media_source: MediaSource, image_info: &ImageInfo| {
-        match media_cache.try_get_media_or_fetch(&media_source, MEDIA_THUMBNAIL_FORMAT.into()) {
-            (MediaCacheEntry::Loaded(data), media_format) => {
-                // Include the file type (full or thumbnail) in the cache key to disambiguate.
-                let variant = if matches!(media_format, MediaFormat::File) { "full" } else { "thumb" };
-                let cache_key = format!("{}#{variant}", media_source_mxc(&media_source));
-                let show_image_result = text_or_image_ref.show_image(cx, Some(media_source), |cx, img| {
-                    utils::load_image_with_cache_key(&img, cx, std::path::Path::new(&cache_key), Arc::clone(&data))
-                        .map(|()| img.size_in_pixels(cx).unwrap_or_default())
-                });
-                if let Err(e) = show_image_result {
-                    let err_str = crate::i18n::format("{body}\n\nFailed to display image: {e}", &[("body", (body).to_string()), ("e", format!("{:?}", e))]);
-                    error!("{err_str}");
-                    text_or_image_ref.show_text(cx, &err_str);
-                }
-
-                // We're done drawing the image, so mark it as fully drawn.
-                fully_drawn = true;
-            }
-            (MediaCacheEntry::Requested, _media_format) => {
-                // If the image is being fetched, we try to show its blurhash.
-                if let (Some(blurhash), Some(width), Some(height)) = (image_info.blurhash.as_deref(), image_info.width, image_info.height) {
-                    let show_image_result = text_or_image_ref.show_image(cx, Some(media_source), |cx, img| {
-                        let (Ok(width), Ok(height)) = (width.try_into(), height.try_into()) else {
-                            return Err(image_cache::ImageError::EmptyData)
-                        };
-                        let (width, height): (u32, u32) = (width, height);
-                        if width == 0 || height == 0 {
-                            warning!("Image had an invalid aspect ratio (width or height of 0).");
-                            return Err(image_cache::ImageError::EmptyData);
-                        }
-                        let aspect_ratio: f32 = width as f32 / height as f32;
-                        // Cap the blurhash to a max size of 500 pixels in each dimension
-                        // because the `blurhash::decode()` function can be rather expensive.
-                        let (mut capped_width, mut capped_height) = (width, height);
-                        if capped_height > BLURHASH_IMAGE_MAX_SIZE {
-                            capped_height = BLURHASH_IMAGE_MAX_SIZE;
-                            capped_width = (capped_height as f32 * aspect_ratio).floor() as u32;
-                        }
-                        if capped_width > BLURHASH_IMAGE_MAX_SIZE {
-                            capped_width = BLURHASH_IMAGE_MAX_SIZE;
-                            capped_height = (capped_width as f32 / aspect_ratio).floor() as u32;
-                        }
-
-                        match blurhash::decode(blurhash, capped_width, capped_height, 1.0) {
-                            Ok(data) => {
-                                ImageBuffer::new(&data, capped_width as usize, capped_height as usize).map(|img_buff| {
-                                    let texture = Some(img_buff.into_new_texture(cx));
-                                    img.set_texture(cx, texture);
-                                    img.size_in_pixels(cx).unwrap_or_default()
-                                })
-                            }
-                            Err(e) => {
-                                error!("Failed to decode blurhash {e:?}");
-                                Err(image_cache::ImageError::EmptyData)
-                            }
-                        }
-                    });
-                    if let Err(e) = show_image_result {
-                        let err_str = crate::i18n::format("{body}\n\nFailed to display image: {e}", &[("body", (body).to_string()), ("e", format!("{:?}", e))]);
-                        error!("{err_str}");
-                        text_or_image_ref.show_text(cx, &err_str);
-                    }
-                }
-                fully_drawn = false;
-            }
-            (MediaCacheEntry::Failed(status_code), MediaFormat::Thumbnail(_))
-                if should_fetch_full_size && status_code != StatusCode::NOT_FOUND =>
-            {
-                match media_cache.try_get_media_or_fetch(&media_source, MediaFormat::File) {
-                    (MediaCacheEntry::Loaded(data), _) => {
-                        let cache_key = format!("{}#full", media_source_mxc(&media_source));
-                        let res = text_or_image_ref.show_image(cx, Some(media_source.clone()), |cx, img| {
-                            utils::load_image_with_cache_key(&img, cx, std::path::Path::new(&cache_key), Arc::clone(&data))
-                                .map(|()| img.size_in_pixels(cx).unwrap_or_default())
-                        });
-                        if let Err(e) = res {
-                            error!("Failed to display full-size image: {e:?}");
-                        }
-                        fully_drawn = true;
-                    }
-                    (MediaCacheEntry::Requested, _) => fully_drawn = false,
-                    (MediaCacheEntry::Failed(_), _) => fully_drawn = true,
-                }
-            }
-            (MediaCacheEntry::Failed(_status_code), _media_format) => {
-                text_or_image_ref.show_text(
-                    cx,
-                    crate::i18n::format("{body}\n\nFailed to fetch image from {0}", &[("body", (body).to_string()), ("0", format!("{:?}", media_source_mxc(&media_source)))]),
-                );
-                // For now, we consider this as being "complete". In the future, we could support
-                // retrying to fetch thumbnail of the image on a user click/tap.
-                fully_drawn = true;
-            }
-        }
-    };
-
-    match image_info_source {
-        Some(image_info) => {
-            // Use the provided thumbnail URI if it exists; otherwise use the original URI.
-            let media_source = image_info.thumbnail_source.clone()
-                .unwrap_or(original_source);
-            fetch_and_show_media_source(cx, media_source, image_info);
-        }
-        None => {
-            text_or_image_ref.show_text(cx, crate::i18n::format("{body}\n\nImage message had no source URL.", &[("body", (body).to_string())]));
-            fully_drawn = true;
-        }
-    }
-
+    let empty_explicit = HashSet::new();
+    let (fully_drawn, _) = populate_timeline_image_content(
+        cx,
+        text_or_image_ref,
+        image_info_source,
+        original_source,
+        body,
+        media_cache,
+        body,
+        image_info_source.and_then(|i| i.size).map(u64::from),
+        DownloadKind::Image,
+        false,
+        &empty_explicit,
+    );
     fully_drawn
 }
 
@@ -8090,6 +8499,8 @@ pub struct Message {
 
     #[rust]
     details: Option<MessageDetails>,
+    #[rust]
+    is_own: bool,
     /// `True` while a context menu that we opened is being shown.
     #[rust] is_context_menu_open: bool,
     /// Set on file/image/audio/video messages so the download button knows
@@ -8424,8 +8835,15 @@ impl Widget for Message {
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+        let _own_guard = crate::shared::inline_image::enter_message_draw(self.is_own);
         if self.mobile_media {
-            let width = (cx.turtle().rect().size.x - 100.0).clamp(80.0, 240.0);
+            let thumb_px = cx
+                .global::<crate::settings::app_preferences::AppPreferencesGlobal>()
+                .0
+                .thumbnail_max_height
+                .to_pixels() as f64;
+            let max_media_w = (thumb_px * 1.5).clamp(260.0, 680.0);
+            let width = (cx.turtle().rect().size.x - 100.0).clamp(80.0, max_media_w);
             if let Some(mut content) = self.view.view(cx, ids!(body.content)).borrow_mut() {
                 content.walk.width = Size::Fixed(width);
             }
@@ -8612,6 +9030,7 @@ impl Message {
         }
 
         self.details = Some(details);
+        self.is_own = event_tl_item.is_own();
         self.download_info = download_info;
         self.send_status_indicator(cx).set_from_event(cx, event_tl_item, is_newest_sent, is_blocked_by_failed_send, is_room_encrypted);
 
@@ -9230,6 +9649,7 @@ pub(crate) mod crypto_recovery_resume_tests {
                     tombstone_info: None,
                     pending_downloads: SmallVec::new(),
                     expanded_reply_previews: HashSet::new(),
+                    explicitly_requested_images: HashSet::new(),
                     expanded_system_updates: HashSet::new(),
                     system_update_groups: None,
                     #[cfg(feature = "agent_chat")]
