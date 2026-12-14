@@ -503,6 +503,28 @@ impl LoginScreen {
         });
     }
 
+    fn sync_button_states(&mut self, cx: &mut Cx) {
+        self.view.button(cx, ids!(login_button)).set_enabled(cx, !self.login_pending && !crate::sliding_sync::account_changing());
+        self.view.button(cx, ids!(browser_login_button)).set_enabled(cx, !self.login_pending);
+        self.view.button(cx, ids!(edit_server_button)).set_enabled(cx, !self.login_pending);
+        self.view.button(cx, ids!(continue_server_button)).set_enabled(cx, !self.login_pending && !self.discovery_pending);
+        self.view.button(cx, ids!(register_option_button)).set_enabled(cx, !self.login_pending);
+        self.view.button(cx, ids!(submit_registration_button)).set_enabled(cx, !self.login_pending);
+    }
+
+    fn reset_after_login_success(&mut self, cx: &mut Cx) {
+        self.login_pending = false;
+        self.sso_pending = false;
+        self.recent_servers_dirty = true;
+        self.view.text_input(cx, ids!(user_id_input)).set_text(cx, "");
+        self.view.text_input(cx, ids!(password_input)).set_text(cx, "");
+        self.view.text_input(cx, ids!(homeserver_input)).set_text(cx, "");
+        self.reset_server(cx);
+        self.view.modal(cx, ids!(login_status_modal)).close(cx);
+        self.sync_button_states(cx);
+        self.redraw(cx);
+    }
+
     fn start_sso(&mut self, cx: &mut Cx, provider_id: Option<String>, register: bool) {
         let Some(methods) = self.methods.as_ref().filter(|m| browser_login_allowed(m.sso, m.oauth, m.browser_registration, register)) else { return };
         self.login_pending = true;
@@ -696,13 +718,7 @@ impl MatchEvent for LoginScreen {
                     }
                 }
                 Some(LoginAction::LoginSuccess) => {
-                    self.login_pending = false;
-                    self.sso_pending = false;
-                    user_input.set_text(cx, "");
-                    password_input.set_text(cx, "");
-                    server_input.set_text(cx, "");
-                    self.reset_server(cx);
-                    modal.close(cx);
+                    self.reset_after_login_success(cx);
                 }
                 Some(LoginAction::LoginFailure(error)) => {
                     self.login_pending = false;
@@ -718,13 +734,22 @@ impl MatchEvent for LoginScreen {
                 _ => {}
             }
         }
-        self.view.button(cx, ids!(login_button)).set_enabled(cx, !self.login_pending && !crate::sliding_sync::account_changing());
-        self.view.button(cx, ids!(browser_login_button)).set_enabled(cx, !self.login_pending);
-        self.view.button(cx, ids!(edit_server_button)).set_enabled(cx, !self.login_pending);
-        self.view.button(cx, ids!(continue_server_button)).set_enabled(cx, !self.login_pending && !self.discovery_pending);
-        self.view.button(cx, ids!(register_option_button)).set_enabled(cx, !self.login_pending);
-        self.view.button(cx, ids!(submit_registration_button)).set_enabled(cx, !self.login_pending);
+        self.sync_button_states(cx);
         self.redraw(cx);
+    }
+}
+
+impl LoginScreenRef {
+    /// Clears transient sign-in state when a session starts or signs out.
+    ///
+    /// `App` hides `login_screen_view` synchronously on `SessionReady`, so
+    /// Makepad drops the queued `LoginAction::LoginSuccess` before the hidden
+    /// view can receive it. Calling this directly keeps `LoginScreen` from
+    /// retaining stale pending flags or disabled buttons across logout.
+    pub fn reset_after_login_success(&self, cx: &mut Cx) {
+        if let Some(mut inner) = self.borrow_mut() {
+            inner.reset_after_login_success(cx);
+        }
     }
 }
 
@@ -844,5 +869,71 @@ mod browser_login_tests {
             assert!(browser_login_allowed(sso, oauth, true, true));
         }
         assert!(!browser_login_allowed(false, false, true, true));
+    }
+
+    #[test]
+    fn reset_after_login_success_clears_pending_state_and_reenables_continue() {
+        use super::*;
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut screen = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+            vm.bx.captured_errors = Some(Vec::new());
+            let value = script_eval!(vm, {mod.widgets.LoginScreen {}});
+            let screen = LoginScreen::script_from_value(vm, value);
+            assert!(vm.take_errors().is_empty());
+            screen
+        });
+        let servers = vec![
+            "https://first.hagency.local".to_owned(),
+            "https://second.hagency.local".to_owned(),
+        ];
+        screen.sync_recent_servers(&mut cx, servers.clone());
+        screen.view.text_input(&mut cx, ids!(user_id_input)).set_text(&mut cx, "@alice:first.hagency.local");
+        screen.view.text_input(&mut cx, ids!(password_input)).set_text(&mut cx, "secret");
+        screen.view.text_input(&mut cx, ids!(homeserver_input)).set_text(&mut cx, "https://first.hagency.local");
+
+        let status = cx.capture_actions(|cx| {
+            cx.action(LoginAction::Status {
+                title: "Connecting".into(),
+                status: "Setting up sync service...".into(),
+            });
+        });
+        screen.handle_actions(&mut cx, &status);
+        assert!(screen.login_pending);
+        assert!(!screen.view.button(&mut cx, ids!(continue_server_button)).borrow().unwrap().enabled());
+        assert!(!screen.view.button(&mut cx, ids!(login_button)).borrow().unwrap().enabled());
+        assert!(!screen.view.button(&mut cx, ids!(browser_login_button)).borrow().unwrap().enabled());
+
+        screen.reset_after_login_success(&mut cx);
+        assert!(!screen.login_pending);
+        assert!(!screen.sso_pending);
+        assert!(!screen.discovery_pending);
+        assert!(screen.view.text_input(&mut cx, ids!(user_id_input)).text().is_empty());
+        assert!(screen.view.text_input(&mut cx, ids!(password_input)).text().is_empty());
+        assert!(screen.view.text_input(&mut cx, ids!(homeserver_input)).text().is_empty());
+        assert!(screen.view.view(&mut cx, ids!(server_step)).visible());
+        assert!(!screen.view.view(&mut cx, ids!(method_step)).visible());
+        assert!(!screen.view.modal(&mut cx, ids!(login_status_modal)).is_open());
+        for button_id in [
+            ids!(continue_server_button),
+            ids!(login_button),
+            ids!(browser_login_button),
+            ids!(edit_server_button),
+            ids!(register_option_button),
+            ids!(submit_registration_button),
+        ] {
+            assert!(screen.view.button(&mut cx, button_id).borrow().unwrap().enabled());
+        }
+
+        // Switching servers in the dropdown must keep Continue enabled.
+        let dropdown = screen.view.drop_down(&mut cx, ids!(recent_servers));
+        for index in [2usize, 0usize] {
+            let select = cx.capture_actions(|cx| {
+                cx.widget_action(dropdown.widget_uid(), DropDownAction::Select(index));
+            });
+            screen.handle_actions(&mut cx, &select);
+            assert!(screen.view.button(&mut cx, ids!(continue_server_button)).borrow().unwrap().enabled());
+        }
     }
 }
