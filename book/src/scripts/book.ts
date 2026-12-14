@@ -90,7 +90,14 @@ if (archHub) {
     btn.addEventListener('click', event => {
       event.stopPropagation();
       const target = btn.dataset.modeToggle ?? 'all';
-      applyMode(target === activeMode ? 'all' : target);
+      const next = target === activeMode ? 'all' : target;
+      applyMode(next);
+      if (next !== 'all') {
+        document.getElementById('overall-architecture')?.scrollIntoView({
+          behavior: 'smooth',
+          block: 'nearest',
+        });
+      }
     });
   });
 
@@ -98,7 +105,8 @@ if (archHub) {
     card.addEventListener('click', event => {
       if ((event.target as HTMLElement).closest('a, button')) return;
       const target = card.dataset.modeCard ?? 'all';
-      applyMode(target === activeMode ? 'all' : target);
+      const next = target === activeMode ? 'all' : target;
+      applyMode(next);
     });
   });
 }
