@@ -421,8 +421,10 @@ script_mod! {
             bundle_path := View {width: Fill height: Fit
                 path := TextInput {width: Fill empty_text: "OctoSense bundle folder"}
             }
-            room_access := View {width: Fill height: Fit
-                room := TextInput {width: Fill empty_text: "Room ID to allow (optional)"}
+            room_access := View {width: Fill height: Fit flow: Down spacing: 6
+                room_picker := DropDown {width: Fill labels: ["No room access"] popup_menu +: {width: 280}}
+                room := TextInput {width: Fill empty_text: #(crate::i18n::tr("Room ID to allow (leave empty for no room access)")) i18n_empty_text: "Room ID to allow (leave empty for no room access)"}
+                room_hint := RinxHint {width: Fill flow: Flow.Right{wrap: true} text: #(crate::i18n::tr("Choose a joined room or space, or enter a Matrix room ID. Leaving this blank denies all Matrix room and space access.")) i18n_text: "Choose a joined room or space, or enter a Matrix room ID. Leaving this blank denies all Matrix room and space access."}
             }
             assistant_status := Label {width: Fill draw_text.color: mod.widgets.RINX_MUTED text: ""}
             core := View {width: Fill height: Fit flow: Down spacing: 6
@@ -616,6 +618,8 @@ pub struct MiniAppsPanel {
     #[rust]
     reviewed_room: String,
     #[rust]
+    import_rooms: Vec<(String, String)>,
+    #[rust]
     review_notice: String,
     /// When the built-in panel's session was last started again by itself.
     #[rust]
@@ -725,6 +729,7 @@ impl ScriptHook for MiniAppsPanel {
                 self.present_selected_room(cx, selected);
             }
             self.view.view(cx, ids!(import_form)).set_visible(cx, app && self.lease.is_none());
+            self.sync_import_room_picker(cx);
             self.view.label(cx, ids!(notice)).set_text(cx, &self.notice_text);
             self.view.widget(cx, ids!(notice)).set_visible(cx, (self.board.is_none() && self.hagency.is_none()) || !self.notice_text.is_empty());
             self.present_review_controls(cx);
@@ -759,6 +764,7 @@ impl MiniAppsPanel {
         self.palpo_action = None;
         self.review_notice.clear();
         self.reviewed_room.clear();
+        self.import_rooms.clear();
         self.publish_to_assistant();
         self.showing_catalog = true;
         self.showing_hub = false;
@@ -778,6 +784,7 @@ impl MiniAppsPanel {
         self.palpo_action = None;
         self.review_notice.clear();
         self.reviewed_room.clear();
+        self.import_rooms.clear();
         self.publish_to_assistant();
         self.showing_catalog = false;
         self.showing_hub = true;
@@ -830,8 +837,43 @@ impl MiniAppsPanel {
         self.view.view(cx, ids!(app_content)).set_visible(cx, true);
         let imported = self.package.as_ref().and_then(Package::builtin_id).is_none();
         self.view.view(cx, ids!(bundle_path)).set_visible(cx, imported);
+        self.refresh_import_rooms(cx);
         self.show_assistant_status(cx);
         self.present_review_controls(cx);
+    }
+    fn set_import_rooms(&mut self, cx: &mut Cx, rooms: Vec<(String, String)>) {
+        self.import_rooms = rooms;
+        self.sync_import_room_picker(cx);
+    }
+    fn refresh_import_rooms(&mut self, cx: &mut Cx) {
+        let rooms = collect_import_rooms();
+        self.set_import_rooms(cx, rooms);
+    }
+    pub(super) fn sync_import_room_picker(&mut self, cx: &mut Cx) {
+        let current = self.view.text_input(cx, ids!(import_form.room)).text();
+        let current = current.trim();
+        let mut labels = vec![crate::i18n::tr("No room access").to_owned()];
+        labels.extend(self.import_rooms.iter().map(|(label, _)| label.clone()));
+        let selected = if current.is_empty() {
+            0
+        } else if let Some(index) = self.import_rooms.iter().position(|(_, id)| id == current) {
+            index + 1
+        } else {
+            labels.push(format!("{}: {current}", crate::i18n::tr("Custom room ID")));
+            labels.len() - 1
+        };
+        let dropdown = self.view.drop_down(cx, ids!(import_form.room_picker));
+        dropdown.set_labels(cx, labels);
+        dropdown.set_selected_item(cx, selected);
+    }
+    fn select_import_room(&mut self, cx: &mut Cx, index: usize) {
+        if index == 0 {
+            self.view.text_input(cx, ids!(import_form.room)).set_text(cx, "");
+            self.sync_import_room_picker(cx);
+        } else if let Some((_, room_id)) = self.import_rooms.get(index - 1).cloned() {
+            self.view.text_input(cx, ids!(import_form.room)).set_text(cx, &room_id);
+            self.sync_import_room_picker(cx);
+        }
     }
     fn open_builtin(&mut self, cx: &mut Cx, index: usize) -> Result<(), String> {
         let app = crate::system_apps::apps().get(index).ok_or("Unknown built-in app")?;
@@ -844,6 +886,7 @@ impl MiniAppsPanel {
             let package = Package::load_builtin(&app.manifest.id, &crate::app_data_dir().join("miniapps/imports"))?;
             self.show_import(cx);
             self.view.text_input(cx, ids!(import_form.room)).set_text(cx, "");
+            self.sync_import_room_picker(cx);
             self.review_package(cx, package)?;
             if app.manifest.id == super::palpo::APP_ID {
                 // The panel is part of this app, packed into it and checked
@@ -1269,14 +1312,41 @@ impl MiniAppsPanel {
     }
     fn review_package(&mut self, cx: &mut Cx, package: Package) -> Result<(), String> {
         let room = self.view.text_input(cx, ids!(import_form.room)).text();
-        if !room.trim().is_empty() {
-            ruma::RoomId::parse(room.trim()).map_err(|_| "Invalid Matrix room ID")?;
+        let room = room.trim();
+        if !room.is_empty() {
+            ruma::RoomId::parse(room).map_err(|_| "Invalid Matrix room ID")?;
         }
         let services = package.manifest.capabilities.join(", ");
         let imported = package.builtin_id().is_none();
         let origin = if imported { "Local unsigned bundle" } else { crate::i18n::tr("Built-in apps") };
         self.view.view(cx, ids!(bundle_path)).set_visible(cx, imported);
-        self.review_notice = format!("{} {} · {}\nServices: {}\nAllowed room: {}\nRun grants these services for this session. Octos turns may use the connected core's tools.",package.manifest.name,package.manifest.version,origin,services,if room.trim().is_empty(){"None"}else{room.trim()});
+        let requests_room = package_requests_room_access(&package.manifest.capabilities);
+        let allowed_room = if room.is_empty() {
+            if requests_room {
+                "None (all Matrix room and space access will be denied)"
+            } else {
+                "None"
+            }
+        } else {
+            room
+        };
+        let room_warning = if room.is_empty() && requests_room {
+            format!(
+                "\n{}",
+                crate::i18n::tr("Warning: This bundle requests Matrix room/space services, but no room is allowed. Choose a room or enter a room ID above, then click Review bundle again.")
+            )
+        } else {
+            String::new()
+        };
+        self.review_notice = format!(
+            "{} {} · {}\nServices: {}\nAllowed room: {}{}\nRun grants these services for this session. Octos turns may use the connected core's tools.",
+            package.manifest.name,
+            package.manifest.version,
+            origin,
+            services,
+            allowed_room,
+            room_warning,
+        );
         if package.builtin_id() == Some(super::palpo::APP_ID) {
             // Nothing to review: the panel starts at once, and its recovery
             // page shows only why it is not running.
@@ -1284,7 +1354,7 @@ impl MiniAppsPanel {
         }
         let notice = self.review_notice.clone();
         self.notice(cx, &notice);
-        self.reviewed_room = room.trim().to_string();
+        self.reviewed_room = room.to_string();
         self.package = Some(package);
         self.present_review_controls(cx);
         self.publish_to_assistant();
@@ -2080,6 +2150,7 @@ impl Widget for MiniAppsPanel {
                             self.return_to_hub = true;
                             self.reviewed_room = room.clone().unwrap_or_default();
                             self.view.text_input(cx, ids!(import_form.room)).set_text(cx, &self.reviewed_room);
+                            self.sync_import_room_picker(cx);
                             let result = Package::load_verified(bundle.clone(), &crate::app_data_dir().join("miniapps/imports"))
                                 .and_then(|package| { self.package = Some(package); self.run(cx) });
                             if let Err(error) = result {
@@ -2132,6 +2203,14 @@ impl Widget for MiniAppsPanel {
                         Err(e) => self.notice(cx, &e),
                     }
                     self.show_approval(cx);
+                }
+            }
+            if !self.showing_catalog && !self.showing_hub && self.lease.is_none() {
+                if let Some(index) = self.view.drop_down(cx, ids!(import_form.room_picker)).selected(actions) {
+                    self.select_import_room(cx, index);
+                }
+                if self.view.text_input(cx, ids!(import_form.room)).changed(actions).is_some() {
+                    self.sync_import_room_picker(cx);
                 }
             }
             let result = if self
@@ -2333,6 +2412,59 @@ impl MiniAppsPanelRef {
     }
 }
 
+fn collect_import_rooms() -> Vec<(String, String)> {
+    let mut joined: Vec<(bool, String, String)> = crate::sliding_sync::get_client()
+        .map(|client| {
+            client
+                .joined_rooms()
+                .into_iter()
+                .map(|room| {
+                    let is_space = room.is_space();
+                    let name = room
+                        .cached_display_name()
+                        .map(|s| s.to_string())
+                        .or_else(|| room.name())
+                        .unwrap_or_else(|| room.room_id().to_string());
+                    (is_space, name, room.room_id().to_string())
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    joined.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase()))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    joined
+        .into_iter()
+        .map(|(is_space, name, id)| {
+            let label = if is_space {
+                format!("[Space] {name} ({id})")
+            } else {
+                format!("{name} ({id})")
+            };
+            (label, id)
+        })
+        .collect()
+}
+
+fn matrix_service_requires_room(service: &str) -> bool {
+    service.starts_with("matrix.")
+        && !matches!(
+            service,
+            "matrix.profile"
+                | "matrix.user_profile"
+                | "matrix.device"
+                | "matrix.account_info"
+                | "matrix.ignored_users"
+                | "matrix.dm_open"
+        )
+}
+
+fn package_requests_room_access(capabilities: &[String]) -> bool {
+    capabilities.iter().any(|capability| matrix_service_requires_room(capability))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2400,5 +2532,135 @@ mod tests {
         panel.show_import(&mut cx);
         assert!(!panel.navigate_back(&mut cx));
         assert!(panel.showing_catalog, "Catalog import returns to the catalog");
+    }
+
+    #[test]
+    fn matrix_room_capability_detection_distinguishes_room_and_account_services() {
+        for service in [
+            "matrix.rooms_list",
+            "matrix.spaces",
+            "matrix.space_info",
+            "matrix.space_rooms",
+            "matrix.rooms_messages",
+            "matrix.read_messages",
+            "matrix.room_info",
+            "matrix.send_message",
+            "matrix.rooms_send",
+            "matrix.invites",
+            "matrix.dm_find",
+        ] {
+            assert!(
+                matrix_service_requires_room(service),
+                "{service} should require an allowed room"
+            );
+        }
+        for service in [
+            "matrix.profile",
+            "matrix.user_profile",
+            "matrix.device",
+            "matrix.account_info",
+            "matrix.ignored_users",
+            "matrix.dm_open",
+            "octos.turn.start",
+            "hagency.resources.list",
+        ] {
+            assert!(
+                !matrix_service_requires_room(service),
+                "{service} should not require an allowed room"
+            );
+        }
+    }
+
+    #[test]
+    fn import_room_picker_syncs_with_input_and_warns_when_room_access_is_empty() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let (mut panel, value) = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::i18n::install(vm);
+            makepad_code_editor::script_mod(vm);
+            crate::shared::script_mod(vm);
+            vm.bx.captured_errors = Some(Vec::new());
+            crate::miniapps::script_mod(vm);
+            let value = vm.eval(script! {use mod.prelude.widgets.* use mod.widgets.* MiniAppsPanel{}});
+            let panel = MiniAppsPanel::script_from_value(vm, value);
+            let errors = vm.take_errors();
+            assert!(errors.is_empty(), "Mini-app panel script errors: {errors:?}");
+            (panel, value)
+        });
+        panel.open = true;
+        panel.show_import(&mut cx);
+        panel.set_import_rooms(
+            &mut cx,
+            vec![
+                ("Observatory (!obs:example.org)".into(), "!obs:example.org".into()),
+                ("[Space] Arena (!space:example.org)".into(), "!space:example.org".into()),
+            ],
+        );
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/miniapps/matrix-octos-script");
+        let snapshots = std::env::temp_dir().join(format!("rinx-import-room-picker-test-{}", std::process::id()));
+
+        // Account-only bundle (`matrix.profile`) gets no empty-room warning.
+        let account_only = Package::load_in(&path, &snapshots).expect("example bundle");
+        panel.review_package(&mut cx, account_only).expect("account-only review");
+        assert!(panel.review_notice.contains("Allowed room: None\n"));
+        assert!(!panel.review_notice.contains("all Matrix room and space access will be denied"));
+
+        // Bundle declaring Matrix room/space capabilities warns clearly when room is empty.
+        let mut room_bundle = Package::load_in(&path, &snapshots).expect("example bundle");
+        room_bundle.manifest.capabilities.push("matrix.rooms_list".into());
+        room_bundle.manifest.capabilities.push("matrix.spaces".into());
+        panel.review_package(&mut cx, room_bundle).expect("empty-room review");
+        assert!(panel.reviewed_room.is_empty());
+        assert!(panel.review_notice.contains("Allowed room: None (all Matrix room and space access will be denied)"));
+        assert!(panel.review_notice.contains("Warning: This bundle requests Matrix room/space services"));
+
+        // Selecting a joined room from the dropdown populates `import_form.room` and clears the warning on review.
+        let picker = panel.view.drop_down(&cx, ids!(import_form.room_picker));
+        let select_room = cx.capture_actions(|cx| {
+            cx.widget_action(picker.widget_uid(), DropDownAction::Select(1));
+        });
+        panel.handle_event(&mut cx, &Event::Actions(select_room), &mut Scope::empty());
+        assert_eq!(panel.view.text_input(&cx, ids!(import_form.room)).text(), "!obs:example.org");
+        assert_eq!(picker.selected_item(), 1);
+
+        let mut room_bundle = Package::load_in(&path, &snapshots).expect("example bundle");
+        room_bundle.manifest.capabilities.push("matrix.rooms_list".into());
+        panel.review_package(&mut cx, room_bundle).expect("allowed-room review");
+        assert_eq!(panel.reviewed_room, "!obs:example.org");
+        assert!(panel.review_notice.contains("Allowed room: !obs:example.org\n"));
+        assert!(!panel.review_notice.contains("Warning: This bundle requests Matrix room/space services"));
+
+        // Reapplying theme preserves the room picker labels and selection.
+        cx.with_vm(|vm| panel.script_apply(vm, &Apply::Rebake, &mut Scope::empty(), value));
+        assert_eq!(picker.selected_item(), 1);
+        assert_eq!(picker.selected_label(), "Observatory (!obs:example.org)");
+
+        // Selecting a Space also populates its ID.
+        let select_space = cx.capture_actions(|cx| {
+            cx.widget_action(picker.widget_uid(), DropDownAction::Select(2));
+        });
+        panel.handle_event(&mut cx, &Event::Actions(select_space), &mut Scope::empty());
+        assert_eq!(panel.view.text_input(&cx, ids!(import_form.room)).text(), "!space:example.org");
+
+        // Typing a custom room ID updates the picker to show a custom label instead of "No room access".
+        let input = panel.view.text_input(&cx, ids!(import_form.room));
+        input.set_text(&mut cx, "!custom:example.org");
+        let typed = cx.capture_actions(|cx| {
+            cx.widget_action(input.widget_uid(), TextInputAction::Changed("!custom:example.org".into()));
+        });
+        panel.handle_event(&mut cx, &Event::Actions(typed), &mut Scope::empty());
+        assert_eq!(picker.selected_label(), "Custom room ID: !custom:example.org");
+
+        // Choosing "No room access" clears the input back to empty.
+        let clear_room = cx.capture_actions(|cx| {
+            cx.widget_action(picker.widget_uid(), DropDownAction::Select(0));
+        });
+        panel.handle_event(&mut cx, &Event::Actions(clear_room), &mut Scope::empty());
+        assert!(panel.view.text_input(&cx, ids!(import_form.room)).text().is_empty());
+        assert_eq!(picker.selected_item(), 0);
+        assert_eq!(picker.selected_label(), "No room access");
+
+        let _ = std::fs::remove_dir_all(snapshots);
     }
 }

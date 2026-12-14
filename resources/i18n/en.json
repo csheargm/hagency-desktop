@@ -3517,5 +3517,10 @@
   "Click to load image": "Click to load image",
   "{size} • Click to load image": "{size} • Click to load image",
   "Loading image…": "Loading image…",
-  "Image is too large to preview ({size})": "Image is too large to preview ({size})"
+  "Image is too large to preview ({size})": "Image is too large to preview ({size})",
+  "No room access": "No room access",
+  "Custom room ID": "Custom room ID",
+  "Room ID to allow (leave empty for no room access)": "Room ID to allow (leave empty for no room access)",
+  "Choose a joined room or space, or enter a Matrix room ID. Leaving this blank denies all Matrix room and space access.": "Choose a joined room or space, or enter a Matrix room ID. Leaving this blank denies all Matrix room and space access.",
+  "Warning: This bundle requests Matrix room/space services, but no room is allowed. Choose a room or enter a room ID above, then click Review bundle again.": "Warning: This bundle requests Matrix room/space services, but no room is allowed. Choose a room or enter a room ID above, then click Review bundle again."
 }
