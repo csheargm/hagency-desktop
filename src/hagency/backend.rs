@@ -173,6 +173,70 @@ fn source_error(code: &str) -> NativeError {
         code: code.into(),
     }
 }
+/// The code for a failed Matrix proof, and whether to send it again. Only a request
+/// that never got an HTTP response is sent again: the SDK client already retries
+/// server errors (5xx) inside the request, but not network failures.
+fn matrix_probe_failure(error: &matrix_sdk::HttpError) -> (&'static str, bool) {
+    if crate::session_auth::http_requires_login(error) {
+        return ("matrix_authorization_required", false);
+    }
+    match error {
+        matrix_sdk::HttpError::Cached(error) => matrix_probe_failure(error),
+        matrix_sdk::HttpError::Reqwest(error)
+            if !error.is_builder() && error.status().is_none() =>
+        {
+            ("matrix_authorization_unavailable", true)
+        }
+        _ => ("matrix_authorization_unavailable", false),
+    }
+}
+/// Only a Matrix token failure ends the session. Any other refusal, including a
+/// 401/403 without a token error, keeps the login.
+fn matrix_proof_ends_session(error: &NativeError) -> bool {
+    error.code == "matrix_authorization_required"
+}
+
+/// Runs one Matrix proof by `deadline`, at most three times. Each attempt may use
+/// all the time that is left: the SDK refreshes an expired OAuth token inside the
+/// same request, and cancelling it there can lose a refresh token the server has
+/// already rotated, which then reads as a sign-in failure.
+async fn retry_matrix_probe<T, E, F: std::future::Future<Output = Result<T, E>>>(
+    deadline: tokio::time::Instant,
+    check: impl Fn() -> Result<(), NativeError>,
+    mut probe: impl FnMut() -> F,
+    classify: impl Fn(&E) -> (&'static str, bool),
+) -> Result<T, NativeError> {
+    use tokio::time::{Duration, Instant, sleep, timeout_at};
+    let mut pauses = [300, 800].into_iter().map(Duration::from_millis);
+    loop {
+        check()?;
+        if Instant::now() >= deadline {
+            break;
+        }
+        let result = timeout_at(deadline, probe()).await;
+        check()?;
+        let Ok(result) = result else { break };
+        match result {
+            Ok(value) => return Ok(value),
+            Err(error) => {
+                let (code, retry) = classify(&error);
+                if !retry {
+                    return Err(source_error(code));
+                }
+            }
+        }
+        let Some(pause) = pauses.next() else { break };
+        if Instant::now() + pause >= deadline {
+            break;
+        }
+        sleep(pause).await;
+    }
+    Err(source_error("matrix_authorization_unavailable"))
+}
+
+fn matrix_proof_deadline() -> tokio::time::Instant {
+    tokio::time::Instant::now() + std::time::Duration::from_secs(8)
+}
 impl MatrixTokenSource for SdkTokens {
     fn permits_explicit_reenrollment(&self) -> bool {
         self.0.upgrade().is_some_and(|inner| {
@@ -206,46 +270,36 @@ impl MatrixTokenSource for SdkTokens {
             if oauth.client_id().is_none() {
                 return Err(source_error("matrix_oauth_sign_in_required"));
             }
-            let metadata = tokio::time::timeout(
-                std::time::Duration::from_secs(8),
-                oauth.cached_server_metadata(),
-            )
-            .await
-            .map_err(|_| source_error("matrix_authorization_unavailable"))?
-            .map_err(|_| source_error("matrix_authorization_unavailable"))?;
-            service.check().map_err(|e| source_error(&e))?;
-            if metadata.issuer.as_str() != format!("{}auth/", service.0.origin) {
-                return Err(source_error("unsupported_hagency_issuer"));
-            }
-            let token_snapshot = client.access_token();
-            let (waiter, leader_tx, leader_id) = {
-                let mut slot = service
-                    .0
-                    .token_whoami_inflight
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if let Some(active) = slot.as_ref()
-                    && active.client_revision == service.0.client_revision
-                    && active.token_snapshot == token_snapshot
-                {
-                    (Some(active.rx.clone()), None, 0)
-                } else {
-                    let id = service
+            let (leader_tx, leader_id) = loop {
+                service.check().map_err(|e|source_error(&e))?;
+                let token_snapshot = client.access_token();
+                let mut rx = {
+                    let mut slot = service
                         .0
-                        .token_whoami_seq
-                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
-                        + 1;
-                    let (tx, rx) = tokio::sync::watch::channel(None);
-                    *slot = Some(WhoamiInflight {
-                        id,
-                        client_revision: service.0.client_revision,
-                        token_snapshot: token_snapshot.clone(),
-                        rx,
-                    });
-                    (None, Some(tx), id)
-                }
-            };
-            if let Some(mut rx) = waiter {
+                        .token_whoami_inflight
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if let Some(active) = slot.as_ref()
+                        && active.client_revision == service.0.client_revision
+                        && active.token_snapshot == token_snapshot
+                    {
+                        active.rx.clone()
+                    } else {
+                        let id = service
+                            .0
+                            .token_whoami_seq
+                            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                            + 1;
+                        let (tx, rx) = tokio::sync::watch::channel(None);
+                        *slot = Some(WhoamiInflight {
+                            id,
+                            client_revision: service.0.client_revision,
+                            token_snapshot: token_snapshot.clone(),
+                            rx,
+                        });
+                        break (tx, id);
+                    }
+                };
                 loop {
                     if let Some(outcome) = rx.borrow().clone() {
                         service.check().map_err(|e| source_error(&e))?;
@@ -268,9 +322,8 @@ impl MatrixTokenSource for SdkTokens {
                         break;
                     }
                 }
-                // Leader dropped before completing; re-check and fall through.
-                service.check().map_err(|e| source_error(&e))?;
-            }
+                // The next waiter joins or leads one new proof after cancellation.
+            };
             struct WhoamiGuard<'a> {
                 service: &'a Service,
                 id: u64,
@@ -278,7 +331,7 @@ impl MatrixTokenSource for SdkTokens {
             }
             impl Drop for WhoamiGuard<'_> {
                 fn drop(&mut self) {
-                    if !self.done && self.id != 0 {
+                    if !self.done {
                         let mut slot = self
                             .service
                             .0
@@ -299,19 +352,17 @@ impl MatrixTokenSource for SdkTokens {
             // This actual SDK request refreshes expired OAuth credentials. Do not
             // call the owner service here: its session lock may be awaiting us.
             let outcome: WhoamiOutcome = async {
-                let identity = tokio::time::timeout(std::time::Duration::from_secs(8), client.whoami())
-                    .await
-                    .map_err(|_| source_error("matrix_authorization_unavailable"))?
-                    .map_err(|error| {
-                        source_error(
-                            if crate::session_auth::http_requires_login(&error)
-                            {
-                                "matrix_authorization_required"
-                            } else {
-                                "matrix_authorization_unavailable"
-                            },
-                        )
-                    })?;
+                use matrix_sdk::authentication::oauth::error::OAuthDiscoveryError;
+                // Metadata and whoami each keep their own budget, as before the retry.
+                let check = || service.check().map_err(|e|source_error(&e));
+                let metadata = retry_matrix_probe(matrix_proof_deadline(),check,||oauth.cached_server_metadata(),|error| match error {
+                    OAuthDiscoveryError::Http(error) => matrix_probe_failure(error),
+                    _ => ("matrix_authorization_unavailable",false),
+                }).await?;
+                if metadata.issuer.as_str() != format!("{}auth/", service.0.origin) {
+                    return Err(source_error("unsupported_hagency_issuer"));
+                }
+                let identity = retry_matrix_probe(matrix_proof_deadline(),check,||client.whoami(),matrix_probe_failure).await?;
                 service.check().map_err(|e| source_error(&e))?;
                 if identity.user_id.as_str() != service.0.owner
                     || identity.device_id.as_deref() != client.device_id()
@@ -331,7 +382,7 @@ impl MatrixTokenSource for SdkTokens {
             .await
             .map_err(|e| (e.status, e.code));
             guard.done = true;
-            if leader_id != 0 {
+            {
                 let mut slot = service
                     .0
                     .token_whoami_inflight
@@ -346,9 +397,7 @@ impl MatrixTokenSource for SdkTokens {
             {
                 *checked = Some(std::time::Instant::now());
             }
-            if let Some(tx) = leader_tx {
-                let _ = tx.send(Some(outcome.clone()));
-            }
+            let _ = leader_tx.send(Some(outcome.clone()));
             match outcome {
                 Ok((access_token, client_id)) => Ok(MatrixAccessToken {
                     access_token,
@@ -571,9 +620,8 @@ impl Service {
             return Ok(());
         }
         let client = crate::sliding_sync::get_client().ok_or("matrix_sign_in_required")?;
-        let response = tokio::time::timeout(std::time::Duration::from_secs(8), client.whoami())
-            .await
-            .map_err(|_| "matrix_authorization_unavailable")?;
+        let response = retry_matrix_probe(matrix_proof_deadline(), ||self.check().map_err(|e|source_error(&e)),
+            ||client.whoami(),matrix_probe_failure).await;
         self.check()?;
         match response {
             Ok(identity) if identity.user_id.as_str() == self.0.owner => {
@@ -587,14 +635,11 @@ impl Service {
             }
             Err(error) => {
                 *checked = None;
-                if crate::session_auth::http_requires_login(&error)
-                {
+                if matrix_proof_ends_session(&error) {
                     drop(checked);
                     self.shutdown().await;
-                    Err("matrix_authorization_required".into())
-                } else {
-                    Err("matrix_authorization_unavailable".into())
                 }
+                Err(error.code)
             }
         }
     }
@@ -1095,6 +1140,189 @@ pub(crate) mod retirement_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn matrix_probe_api_error(
+        status: u16,
+        kind: matrix_sdk::ruma::api::error::ErrorKind,
+    ) -> matrix_sdk::HttpError {
+        use matrix_sdk::ruma::api::error::{ErrorBody, StandardErrorBody};
+        matrix_probe_response_error(
+            status,
+            ErrorBody::Standard(StandardErrorBody::new(kind, "fixture".into())),
+        )
+    }
+    /// A request to a port that was just released gets no HTTP response at all.
+    async fn matrix_probe_transport_error() -> matrix_sdk::HttpError {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let error = matrix_sdk::reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!("http://127.0.0.1:{port}/"))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(!error.is_builder() && error.status().is_none(), "{error}");
+        matrix_sdk::HttpError::Reqwest(error)
+    }
+    fn matrix_probe_response_error(
+        status: u16,
+        body: matrix_sdk::ruma::api::error::ErrorBody,
+    ) -> matrix_sdk::HttpError {
+        use matrix_sdk::ruma::api::{
+            client::uiaa::UiaaResponse,
+            error::{Error, FromHttpResponseError},
+        };
+        matrix_sdk::HttpError::Api(Box::new(FromHttpResponseError::Server(
+            UiaaResponse::MatrixError(Error::new(
+                matrix_sdk::reqwest::StatusCode::from_u16(status).unwrap(),
+                body,
+            )),
+        )))
+    }
+    #[tokio::test]
+    async fn management_whoami_retries_only_requests_that_got_no_response() {
+        let mut attempts = 0;
+        let value = retry_matrix_probe(
+            matrix_proof_deadline(),
+            || Ok(()),
+            || {
+                attempts += 1;
+                let first = attempts == 1;
+                async move {
+                    if first {
+                        Err(matrix_probe_transport_error().await)
+                    } else {
+                        Ok("owner")
+                    }
+                }
+            },
+            matrix_probe_failure,
+        )
+        .await
+        .unwrap();
+        assert_eq!((value, attempts), ("owner", 2));
+
+        let mut attempts = 0;
+        let offline = retry_matrix_probe(
+            matrix_proof_deadline(),
+            || Ok(()),
+            || {
+                attempts += 1;
+                async { Err::<(), _>(matrix_probe_transport_error().await) }
+            },
+            matrix_probe_failure,
+        )
+        .await;
+        assert_eq!(
+            (offline.unwrap_err().code.as_str(), attempts),
+            ("matrix_authorization_unavailable", 3)
+        );
+
+        use matrix_sdk::ruma::api::error::{ErrorKind, UnknownTokenErrorData};
+        // The SDK retries 5xx itself; a 401/403 is an answer, never asked again.
+        for (status, kind, code) in [
+            (503, ErrorKind::Unknown, "matrix_authorization_unavailable"),
+            (
+                403,
+                ErrorKind::Forbidden,
+                "matrix_authorization_unavailable",
+            ),
+            (401, ErrorKind::Unknown, "matrix_authorization_unavailable"),
+            (
+                401,
+                ErrorKind::UnknownToken(UnknownTokenErrorData::new()),
+                "matrix_authorization_required",
+            ),
+            (
+                401,
+                ErrorKind::MissingToken,
+                "matrix_authorization_required",
+            ),
+        ] {
+            let mut attempts = 0;
+            let result = retry_matrix_probe(
+                matrix_proof_deadline(),
+                || Ok(()),
+                || {
+                    attempts += 1;
+                    std::future::ready(Err::<(), _>(matrix_probe_api_error(status, kind.clone())))
+                },
+                matrix_probe_failure,
+            )
+            .await;
+            assert_eq!(
+                (result.unwrap_err().code.as_str(), attempts),
+                (code, 1),
+                "{status} {kind:?}"
+            );
+        }
+    }
+    /// `verify_matrix` shuts the session down exactly when `matrix_proof_ends_session`.
+    #[tokio::test]
+    async fn a_forbidden_proof_keeps_the_session_and_an_unknown_token_ends_it() {
+        use matrix_sdk::ruma::api::error::{ErrorKind, UnknownTokenErrorData};
+        for (status, kind, ends) in [
+            (403, ErrorKind::Forbidden, false),
+            (
+                401,
+                ErrorKind::UnknownToken(UnknownTokenErrorData::new()),
+                true,
+            ),
+        ] {
+            let error = retry_matrix_probe(
+                matrix_proof_deadline(),
+                || Ok(()),
+                || std::future::ready(Err::<(), _>(matrix_probe_api_error(status, kind.clone()))),
+                matrix_probe_failure,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(matrix_proof_ends_session(&error), ends, "{status} {kind:?}");
+        }
+        let offline = retry_matrix_probe(
+            tokio::time::Instant::now(),
+            || Ok(()),
+            || std::future::ready(Ok::<_, matrix_sdk::HttpError>(())),
+            matrix_probe_failure,
+        )
+        .await
+        .unwrap_err();
+        assert!(!matrix_proof_ends_session(&offline));
+    }
+    #[test]
+    fn management_rejection_preserves_login_without_a_matrix_token_failure() {
+        use matrix_sdk::ruma::api::error::{ErrorBody,ErrorKind,StandardErrorBody};
+        assert_eq!(matrix_probe_failure(&matrix_probe_api_error(403,ErrorKind::Forbidden)),("matrix_authorization_unavailable",false));
+        for status in [401,403] {
+            let html = ErrorBody::NotJson {bytes:"<html>Denied</html>".into(),
+                deserialization_error:Arc::new(serde_json::from_str::<Value>("<html>Denied</html>").unwrap_err())};
+            assert_eq!(matrix_probe_failure(&matrix_probe_response_error(status,html)),("matrix_authorization_unavailable",false));
+        }
+        let missing = ErrorBody::Standard(StandardErrorBody::new(ErrorKind::MissingToken,"fixture".into()));
+        assert_eq!(matrix_probe_failure(&matrix_probe_response_error(401,missing)),("matrix_authorization_required",false));
+    }
+    #[tokio::test]
+    async fn management_proof_cannot_outlive_its_deadline_or_account() {
+        let mut attempts = 0;
+        let expired = retry_matrix_probe(tokio::time::Instant::now(),||Ok(()),|| {
+            attempts += 1;
+            std::future::ready(Ok::<_,matrix_sdk::HttpError>(()))
+        },matrix_probe_failure).await;
+        assert_eq!((expired.unwrap_err().code.as_str(),attempts),("matrix_authorization_unavailable",0));
+        let current = std::sync::atomic::AtomicBool::new(true);
+        let switched = retry_matrix_probe(matrix_proof_deadline(),|| {
+            if current.load(std::sync::atomic::Ordering::Acquire) {Ok(())} else {Err(source_error("matrix_account_changed"))}
+        },|| {
+            attempts += 1;
+            current.store(false,std::sync::atomic::Ordering::Release);
+            std::future::ready(Ok::<_,matrix_sdk::HttpError>(()))
+        },matrix_probe_failure).await;
+        assert_eq!((switched.unwrap_err().code.as_str(),attempts),("matrix_account_changed",1));
+    }
     #[test]
     fn startup_recovery_diagnostic_never_logs_provider_or_source_text() {
         assert_eq!(recovery_error_code("runtime_profile_unavailable"),"runtime_profile_unavailable");
