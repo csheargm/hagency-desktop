@@ -1129,8 +1129,8 @@ pub struct HagencyPanel {
     #[rust] configuration_timer: Timer,
     #[rust] configuration_discover: bool,
     #[rust] configuration_feedback: String,
-    /// A permission save is in flight; its reply is said beside the Save button.
-    #[rust] policy_saving: bool,
+    /// The request of the permission save in flight; only its reply is said beside Save.
+    #[rust] policy_saving: Option<u64>,
     #[rust] policy_save_feedback: Option<(bool, String)>,
     #[rust] configuration_metadata_error: String,
     #[rust] configuration_poll_request: Option<u64>,
@@ -1268,6 +1268,7 @@ impl HagencyPanel {
         cx.stop_timer(self.configuration_timer);
         self.provider_models.clear(); self.runtime_efforts.clear(); self.credential_ref.clear();
         self.provider_authenticated = false; self.policy = Value::Null;
+        self.policy_saving = None;
         self.render_models(cx);
         self.view.text_input(cx,ids!(workspace)).set_text(cx, "");
         self.view.label(cx,ids!(provider_status)).set_text(cx, "");
@@ -1380,6 +1381,7 @@ impl HagencyPanel {
         // Do not cancel the account-scoped task: first-read authorization may
         // already have side effects. Only stop accepting its old UI response.
         self.request = nonce();
+        self.policy_saving = None;
         self.agents_loading = false;
         if self.runtime_resources_loading {self.runtime_resources_loading=false;self.runtime_resources_checked=false;}
         self.set_busy(cx, false);
@@ -1718,8 +1720,7 @@ impl HagencyPanel {
         for id in [ids!(leave_confirm), ids!(takeover), ids!(host_files)] {
             self.view.check_box(cx, id).set_active(cx, false, Animate::No);
         }
-        self.policy_save_feedback = None;
-        self.render_policy_save(cx);
+        self.clear_policy_save_feedback(cx);
         self.policy = Value::Null;
         self.runtime_room_active=false;self.agent_service_state=Value::Null;self.service_row_targets.clear();self.runtime_pending_action=None;self.runtime_action_error.clear();
         self.clear_approval_state(cx);
@@ -1903,6 +1904,7 @@ impl HagencyPanel {
         self.runtime_resources_checked = false;
         self.runtime_resources_loading = false;
         self.clear_configuration(cx);
+        self.clear_policy_save_feedback(cx);
         self.execution_agent_record = Value::Null;
 
         if self.direct_agent != string(&a,"id") {self.cancel_direct_retry(cx);}
@@ -2044,6 +2046,7 @@ impl HagencyPanel {
             .label(cx, ids!(members_status))
             .set_text(cx, crate::i18n::tr("Loading members…"));
         self.request = nonce();
+        self.policy_saving = None;
         let request = self.request;
         let identity = self.identity.clone();
         self.set_busy(cx, true);
@@ -2209,9 +2212,11 @@ impl HagencyPanel {
         let selected_retired = selected_agent.as_ref().is_some_and(agent_is_retired);
         self.view.view(cx, ids!(retirement_section)).set_visible(cx, setup_visible && !selected_retired);
         self.view.view(cx, ids!(room_service_actions)).set_visible(cx, setup_visible);
-        for id in [ids!(room_danger_heading), ids!(leave_confirm), ids!(leave_binding)] {
+        for id in [ids!(room_danger_heading), ids!(leave_binding)] {
             self.view.widget(cx, id).set_visible(cx, setup_visible);
         }
+        // A CheckBox cannot be disabled; the private chat has no leave to confirm.
+        self.view.widget(cx, ids!(leave_confirm)).set_visible(cx, setup_visible && !owner_direct_selected);
         for id in [ids!(pause_binding), ids!(resume_binding)] {
             self.view.widget(cx, id).set_visible(cx, setup_visible && can_pause_binding);
         }
@@ -2580,6 +2585,8 @@ impl HagencyPanel {
         };
         if matches!(target, Target::Agents) { self.agents_loading = true; }
         self.request = nonce();
+        // A new request supersedes any save in flight; `save_policy` binds its own afterwards.
+        self.policy_saving = None;
         self.arm_read_wait(cx, &command);
         let request = self.request;
         let identity = self.identity.clone();
@@ -3683,9 +3690,32 @@ impl HagencyPanel {
         self.view.label(cx, ids!(policy_save_failed)).set_text(cx, failed);
         self.view.widget(cx, ids!(policy_save_failed)).set_visible(cx, !failed.is_empty());
     }
-    fn save_policy(&mut self, cx: &mut Cx) {
+    /// A save result belongs to the scope it was given for.
+    fn clear_policy_save_feedback(&mut self, cx: &mut Cx) {
         self.policy_save_feedback = None;
         self.render_policy_save(cx);
+    }
+    /// Whether this reply answers the permission save in flight. It is answered once.
+    fn take_policy_save(&mut self, target: &Target, request: u64) -> bool {
+        let saved = matches!(target, Target::Policy) && self.policy_saving == Some(request);
+        if saved {
+            self.policy_saving = None;
+        }
+        saved
+    }
+    /// Another policy layer is another scope: its editor reloads and the last save result goes.
+    fn switch_policy_layer(&mut self, cx: &mut Cx) {
+        self.clear_policy_save_feedback(cx);
+        self.policy = Value::Null;
+        let action = if self.view.drop_down(cx, ids!(policy_layer)).selected_item() == 0 {
+            LocalAction::AgentPolicy
+        } else {
+            LocalAction::Policy
+        };
+        self.local(cx, Target::Policy, action, None);
+    }
+    fn save_policy(&mut self, cx: &mut Cx) {
+        self.clear_policy_save_feedback(cx);
         let Some(agent) = self.agent(cx) else {
             return;
         };
@@ -3730,6 +3760,7 @@ impl HagencyPanel {
         };
         let policy =
             json!({"budget":{"limit":limit,"period":period},"requests":requests,"high_risk":risk});
+        let prev_request = self.request;
         if index == 0 {
             self.local(
                 cx,
@@ -3741,7 +3772,7 @@ impl HagencyPanel {
             self.local(cx, Target::Policy, LocalAction::SavePolicy, Some(json!({"bindingId":binding_id,"requester":requester,"layer":(["agent","room","requester"][index]),"expectedRevision":revision,"policy":policy})));
         }
         // Only a save that was actually sent waits for a reply to report.
-        self.policy_saving = self.busy;
+        self.policy_saving = (self.busy && self.request != prev_request).then_some(self.request);
     }
 }
 impl Widget for HagencyPanel {
@@ -3755,6 +3786,8 @@ impl Widget for HagencyPanel {
             self.cancel_read_wait(cx);
             self.active = false;
             self.request = nonce();
+            self.policy_saving = None;
+            self.clear_policy_save_feedback(cx);
             self.view
                 .view(cx, ids!(projects_page))
                 .set_visible(cx, false);
@@ -3769,6 +3802,8 @@ impl Widget for HagencyPanel {
             self.active = false;
             self.busy = false;
             self.request = nonce();
+            self.policy_saving = None;
+            self.clear_policy_save_feedback(cx);
             self.view
                 .view(cx, ids!(projects_page))
                 .set_visible(cx, false);
@@ -3857,7 +3892,7 @@ impl Widget for HagencyPanel {
                 && current_completion(self.active, &self.identity, self.request, done)
             {
                 self.cancel_read_wait(cx);
-                let policy_saved = matches!(done.target, Target::Policy) && std::mem::take(&mut self.policy_saving);
+                let policy_saved = self.take_policy_save(&done.target, done.request);
                 if done.configuration_fence.as_ref().is_some_and(|(agent,generation,device)|self.agent(cx).as_deref()!=Some(agent.as_str()) || self.execution_agent_record["generation"].as_i64()!=Some(*generation) || string(&self.execution_agent_record,"executionDeviceId")!=device) {
                     self.set_busy(cx,false);self.clear_configuration(cx);continue;
                 }
@@ -4774,16 +4809,11 @@ impl Widget for HagencyPanel {
             .selected(actions)
             .is_some()
         {
-            self.policy = Value::Null;
-            let action = if self.view.drop_down(cx, ids!(policy_layer)).selected_item() == 0 {
-                LocalAction::AgentPolicy
-            } else {
-                LocalAction::Policy
-            };
-            self.local(cx, Target::Policy, action, None);
+            self.switch_policy_layer(cx);
             return;
         }
         if self.view.button(cx, ids!(reset_policy)).clicked(actions) {
+            self.clear_policy_save_feedback(cx);
             let Some(agent) = self.agent(cx) else {
                 return;
             };
@@ -6297,7 +6327,36 @@ mod tests {
         assert!(panel.policy_save_feedback.is_none() && !panel.view.widget(&mut cx,ids!(policy_save_failed)).visible());
         // A save that could not be sent does not wait for a reply.
         panel.save_policy(&mut cx);
-        assert!(!panel.policy_saving);
+        assert_eq!(panel.policy_saving, None);
+        // Only the reply to the save request itself is said beside Save: a policy read
+        // under another request, or a reply for another target, is not.
+        panel.policy_saving = Some(7);
+        assert!(!panel.take_policy_save(&Target::Policy, 8));
+        assert!(!panel.take_policy_save(&Target::Agents, 7));
+        assert_eq!(panel.policy_saving, Some(7));
+        assert!(panel.take_policy_save(&Target::Policy, 7));
+        assert_eq!(panel.policy_saving, None);
+        assert!(!panel.take_policy_save(&Target::Policy, 7), "a save is answered once");
+        // A result shown for one scope goes when the scope or the Agent changes.
+        let saved = Some(policy_save_feedback(&Ok(Value::Null)));
+        let shown = |cx: &mut Cx, panel: &HagencyPanel| panel.view.widget(cx, ids!(policy_saved)).visible();
+        panel.policy_save_feedback = saved.clone();
+        panel.render_policy_save(&mut cx);
+        assert!(shown(&mut cx, &panel));
+        panel.clear_policy_save_feedback(&mut cx);
+        assert!(panel.policy_save_feedback.is_none() && !shown(&mut cx, &panel));
+        panel.policy_save_feedback = saved.clone();
+        panel.render_policy_save(&mut cx);
+        panel.switch_policy_layer(&mut cx);
+        assert!(panel.policy_save_feedback.is_none() && !shown(&mut cx, &panel));
+        panel.agents = vec![json!({"id":"a","displayName":"First"})];
+        panel.labels(&mut cx, ids!(agents), "Select", &panel.agents, "id");
+        panel.policy_save_feedback = saved;
+        panel.policy_saving = Some(9);
+        panel.render_policy_save(&mut cx);
+        panel.agent_detail(&mut cx, 0);
+        assert!(panel.policy_save_feedback.is_none() && !shown(&mut cx, &panel));
+        assert_eq!(panel.policy_saving, None);
     }
     #[test]
     fn changing_the_selected_room_clears_the_leave_confirmation() {
