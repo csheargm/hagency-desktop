@@ -654,7 +654,8 @@ impl OwnedRuntime {
         runtime::validate(&config.profile, &config.credential_ref)
             .map_err(|_| RuntimeError::Profile)?;
         if config.profile.executable
-            != super::owner_provider::external::executable(runtime::kind(&config.credential_ref))
+            != super::owner_provider::external::execution_binary(runtime::kind(&config.credential_ref))
+                .await
                 .map_err(|_| RuntimeError::Profile)?
         {
             return Err(RuntimeError::Profile);
@@ -1636,7 +1637,7 @@ fn device_error(error: super::Error) -> RuntimeError {
 /// its launcher at a new version, and a newer build may be installed earlier
 /// on the search path. A path saved when a service started made `start` refuse
 /// every later retry, and a deleted one failed every new process.
-fn current_program(
+async fn current_program(
     profile: &mut Profile,
     reference: &str,
 ) -> Result<Option<PathBuf>, RuntimeError> {
@@ -1647,7 +1648,7 @@ fn current_program(
     if std::env::var_os(format!("HAGENCY_{}_BINARY", kind.name().to_ascii_uppercase())).is_none() {
         return Ok(None);
     }
-    let program = super::owner_provider::external::executable(kind)
+    let program = super::owner_provider::external::execution_binary(kind).await
         .map_err(|error| RuntimeError::Execution(error.code))?;
     Ok((program != profile.executable).then(|| std::mem::replace(&mut profile.executable, program)))
 }
@@ -3072,7 +3073,7 @@ async fn run_turn<T: Transport>(
     let replaced = if profile.executable.is_file() {
         None
     } else {
-        current_program(&mut profile, &config.credential_ref).unwrap_or(None)
+        current_program(&mut profile, &config.credential_ref).await.unwrap_or(None)
     };
     let session_key = provider_custody::SessionKey::new(owner, &prepared.dispatch, &profile, config);
     if let Some(executable) = replaced {

@@ -1066,9 +1066,10 @@ async fn call(req: &mut Request, depot: &Depot) -> Result<Value, OwnerError> {
                     recovery_device_id: input.recovery_device_id,
                     recovery_consent_id: input.recovery_consent_id,
                     profile: hagency_agent_local::codex::Profile {
-                        executable: super::owner_provider::external::executable(
+                        executable: super::owner_provider::external::execution_binary(
                             hagency_agent_local::runtime::kind(&profile.credential_ref),
                         )
+                        .await
                         .map_err(|e| error(e.status, e.code))?,
                         home: provider.home,
                         codex_home: provider.codex_home,
@@ -1206,9 +1207,10 @@ async fn call(req: &mut Request, depot: &Depot) -> Result<Value, OwnerError> {
                     recovery_device_id: input.recovery_device_id,
                     recovery_consent_id: input.recovery_consent_id,
                     profile: hagency_agent_local::codex::Profile {
-                        executable: super::owner_provider::external::executable(
+                        executable: super::owner_provider::external::execution_binary(
                             hagency_agent_local::runtime::kind(&profile.credential_ref),
                         )
+                        .await
                         .map_err(|e| error(e.status, e.code))?,
                         home: provider.home,
                         codex_home: provider.codex_home,

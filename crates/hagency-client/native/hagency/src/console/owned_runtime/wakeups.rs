@@ -258,7 +258,7 @@ async fn session<T: Transport>(
     .map_err(|_| Failure::Unavailable("working_directory"))?;
     // An update may have replaced the program the conversation started with.
     if !profile.executable.is_file() {
-        let _ = current_program(&mut profile, &config.credential_ref);
+        let _ = current_program(&mut profile, &config.credential_ref).await;
     }
     let key = SessionKey::new(owner, &anchor.dispatch, &profile, config);
     let cached = match sessions.take(&key) {

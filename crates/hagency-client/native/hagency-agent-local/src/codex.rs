@@ -1146,10 +1146,11 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<R, W> {
         }
         let reply=self.rpc("initialize",value!({"clientInfo":{"name":"hagency-client","title":"Hagency Client","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}})).await?;
         // Before `initialized`, so an older Codex is never given work.
-        if !reply["userAgent"]
-            .as_str()
-            .is_some_and(hagency_runtime::codex::version::supported)
-        {
+        let user_agent = reply["userAgent"].as_str().unwrap_or_default();
+        if !hagency_runtime::codex::version::supported(user_agent) {
+            let version = hagency_runtime::codex::version::from_user_agent(user_agent)
+                .filter(|version| hagency_runtime::codex::version::parse_release(version).is_some());
+            tracing::warn!(version, "{}", hagency_runtime::codex::version::REQUIRED);
             return Err(Error::Protocol(hagency_runtime::codex::version::REQUIRED));
         }
         self.write(value!({"method":"initialized"})).await?;

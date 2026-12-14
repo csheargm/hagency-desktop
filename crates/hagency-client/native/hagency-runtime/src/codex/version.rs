@@ -9,12 +9,17 @@ pub const REQUIRED: &str = "Codex 0.167.0 or newer is required";
 /// `initialize` answers `"<client name>/<Codex version> (<system>) …"` in
 /// `userAgent`. A pre-release of a version counts as that version.
 pub fn supported(user_agent: &str) -> bool {
-    parse(user_agent).is_some_and(|found| found >= MINIMUM)
+    from_user_agent(user_agent).is_some_and(|version| parse_release(version).is_some_and(|found| found >= MINIMUM))
 }
 
-fn parse(user_agent: &str) -> Option<[u32; 3]> {
+pub fn from_user_agent(user_agent: &str) -> Option<&str> {
     let (_, rest) = user_agent.split_once('/')?;
     let version = rest.split(' ').next()?;
+    (version.len() <= 64 && version.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+')))
+        .then_some(version)
+}
+
+pub fn parse_release(version: &str) -> Option<[u32; 3]> {
     let release = version.split(['-', '+']).next()?;
     let mut parts = release.split('.').map(|part| {
         (!part.is_empty() && part.len() <= 9 && part.bytes().all(|b| b.is_ascii_digit()))

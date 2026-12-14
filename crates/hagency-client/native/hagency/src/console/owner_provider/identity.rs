@@ -264,7 +264,7 @@ pub(in crate::console) async fn verify_runtime(
             }
             return Ok(proof);
         }
-        let mut process = Process::spawn_inner(&paths, &executable()?, true, tasks).await?;
+        let mut process = Process::spawn_inner(&paths, &executable().await?, true, tasks).await?;
         let result = observe(&mut process, &paths, deadline).await;
         let _ = process.child.kill().await;
         result

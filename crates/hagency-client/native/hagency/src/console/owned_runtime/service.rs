@@ -270,11 +270,15 @@ fn active_binding_ids(bindings: &[Binding], agent: &str) -> BTreeSet<String> {
         .collect()
 }
 
+fn retain_attempted_rooms(attempted: &mut BTreeSet<String>, active: &BTreeSet<String>, present: &BTreeSet<String>) {
+    attempted.retain(|binding| active.contains(binding) && present.contains(binding));
+}
+
 /// The profile must be this owner's own connection to the coding tool the
 /// Agent uses: the same checks as a single Room start (`OwnedRuntime::start`).
 /// Comparing with the owner's Codex account alone refused every Claude Code
 /// and Octos Agent with "runtime_profile_unavailable".
-fn owner_connection(
+async fn owner_connection(
     root: &std::path::Path,
     origin: &str,
     issuer: &str,
@@ -295,7 +299,7 @@ fn owner_connection(
     )
     .map_err(|_| RuntimeError::Profile)?;
     if config.profile.executable
-        != external::executable(runtime::kind(&config.credential_ref))
+        != external::execution_binary(runtime::kind(&config.credential_ref)).await
             .map_err(|_| RuntimeError::Profile)?
         || config.profile.codex_home != expected.codex_home
         || config.profile.home != expected.home
@@ -384,7 +388,7 @@ impl OwnedRuntime {
             device.subject(),
             device.owner_mxid(),
             &config,
-        )?;
+        ).await?;
         config.shared_workspace_pin = if config.shared_workspace { Some(shared_workspace_pin(&config.profile.cwd)?) } else { None };
         let (path, profile_id) = intent_location(&console, &device)?;
 
@@ -490,8 +494,10 @@ impl OwnedRuntime {
                         // A paused/removed Room must terminate its worker. No local
                         // room intent is allowed to resurrect it on recovery.
                         let snapshot = manager.status(&host, &intent.agent_id).await?;
+                        let mut present = BTreeSet::new();
                         for child in snapshot.as_ref().into_iter().flat_map(|status| &status.bindings) {
                             let Some(binding) = child.binding_id.as_ref() else {continue;};
+                            present.insert(binding.clone());
                             if !active.contains(binding) {
                                 manager.stop(&host, &intent.agent_id, binding).await?;
                                 busy = true;
@@ -504,7 +510,8 @@ impl OwnedRuntime {
                                 online.insert(binding.clone());
                             }
                         }
-                        attempted.retain(|binding| active.contains(binding));
+                        // A replacement host can omit Rooms from the exited host's entry.
+                        retain_attempted_rooms(&mut attempted, &active, &present);
                         retries.retain(|binding,_| active.contains(binding));
                         let soon = Instant::now() + Duration::from_secs(10);
                         busy |= active.iter().any(|binding| !online.contains(binding) && !retries.get(binding).is_some_and(|retry| retry.next > soon));
@@ -517,7 +524,7 @@ impl OwnedRuntime {
                             // Every start, retries included, runs the coding tool as it
                             // is found now: an update may have moved the file this
                             // service started with, and `start` refuses any other.
-                            if let Err(error) = current_program(&mut child.profile, &child.credential_ref) {
+                            if let Err(error) = current_program(&mut child.profile, &child.credential_ref).await {
                                 let code = failure_code(&Err(error)).unwrap_or("runtime_start_failed");
                                 tracing::warn!(stage = "agent_room_start", code, "An Agent room did not start; it will be retried");
                                 schedule_retry(&mut retries,&binding,code,Instant::now());
@@ -918,8 +925,9 @@ mod tests {
             recovery_device_id: None,
             recovery_consent_id: None,
         };
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let check = |config: &StartConfig| {
-            owner_connection(&state, ORIGIN, ISSUER, "subject", OWNER, config)
+            runtime.block_on(owner_connection(&state, ORIGIN, ISSUER, "subject", OWNER, config))
         };
         // Auto-discovered by default when the local Claude CLI and folder exist.
         check(&config).unwrap();
@@ -927,7 +935,7 @@ mod tests {
         external::record_disconnection(&state, ORIGIN, ISSUER, "subject", OWNER, runtime::Kind::Claude)
             .unwrap();
         assert!(matches!(check(&config), Err(RuntimeError::Profile)));
-        owner_connection(&state, ORIGIN, ISSUER, "other", OWNER, &config).unwrap();
+        runtime.block_on(owner_connection(&state, ORIGIN, ISSUER, "other", OWNER, &config)).unwrap();
         // Reconnected via "use my local account": allowed again.
         external::record_connection(&state, ORIGIN, ISSUER, "subject", OWNER, runtime::Kind::Claude)
             .unwrap();
@@ -955,16 +963,16 @@ mod tests {
             assert!(matches!(check(&config), Err(RuntimeError::Profile)));
             let mut retry = config.clone();
             assert_eq!(
-                current_program(&mut retry.profile, &retry.credential_ref).unwrap(),
+                runtime.block_on(current_program(&mut retry.profile, &retry.credential_ref)).unwrap(),
                 Some(root.join("claude"))
             );
             assert_eq!(retry.profile.executable, root.join("claude-2"));
             check(&retry).unwrap();
-            assert_eq!(current_program(&mut retry.profile, &retry.credential_ref).unwrap(), None);
+            assert_eq!(runtime.block_on(current_program(&mut retry.profile, &retry.credential_ref)).unwrap(), None);
             // An uninstalled program is retried under its own code.
             std::fs::remove_file(root.join("claude-launcher")).unwrap();
             assert!(matches!(
-                current_program(&mut retry.profile, &retry.credential_ref),
+                runtime.block_on(current_program(&mut retry.profile, &retry.credential_ref)),
                 Err(RuntimeError::Execution("claude_binary_unavailable"))
             ));
         }
@@ -1156,6 +1164,16 @@ mod tests {
             active_binding_ids(&rooms, "a"),
             BTreeSet::from(["private".into(), "new".into()])
         );
+    }
+    #[test]
+    fn attempted_rooms_missing_from_a_replacement_host_are_eligible_again() {
+        let mut attempted = BTreeSet::from(["lost".into(),"online".into(),"paused".into()]);
+        let active = BTreeSet::from(["lost".into(),"online".into(),"new".into()]);
+        let present = BTreeSet::from(["online".into(),"paused".into()]);
+        retain_attempted_rooms(&mut attempted,&active,&present);
+        assert_eq!(attempted,BTreeSet::from(["online".into()]));
+        retain_attempted_rooms(&mut attempted,&active,&BTreeSet::new());
+        assert!(attempted.is_empty());
     }
     #[test]
     fn stop_removes_all_room_recovery_and_invalidates_watcher_consent() {
