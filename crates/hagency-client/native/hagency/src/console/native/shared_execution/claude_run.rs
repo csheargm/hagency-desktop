@@ -28,7 +28,8 @@ pub(super) async fn run(
     telemetry: crate::console::native::telemetry::OwnerTelemetry,
 ) -> Result<(), DrainFailure> {
     let mut sender = Some(sender);
-    let session = guarded(&mut cancel, until, || claimed.prepare_session(&io, &launch, until)).await;
+    let session = guarded(&mut cancel, until, || claimed.prepare_session(&io, &launch, until))
+        .await.inspect_err(failed("prepare_session", "owner_host"));
     let mut session = match session {
         Ok(session) => session,
         Err(error) => {
@@ -43,10 +44,11 @@ pub(super) async fn run(
         _ => None,
     };
     if let Err(error) = launch.bind_session_scope(&session, claimed.root(), project) {
+        failed("bind_session_scope", "owner_host")(&error);
         let _ = sender.take().unwrap().send(Err(error));
         return Err(DrainFailure::Unknown);
     }
-    let mut process = match launch.spawn(until, session.resume_id()) {
+    let mut process = match launch.spawn(until, session.resume_id()).inspect_err(failed("spawn", "provider")) {
         Ok(p) => p,
         Err(error) => {
             let _ = sender.take().unwrap().send(Err(error));
@@ -57,8 +59,8 @@ pub(super) async fn run(
     // file may be rebuilt once, only after the original process is proven stopped.
     // Even failed initialization is bound below so original cleanup is durable.
     let initialized = guarded(&mut cancel, until, || async {
-        io.check_running(claimed.root()).await?;
-        launch.check()?;
+        io.check_running(claimed.root()).await.inspect_err(failed("initialize_scope", "authority"))?;
+        launch.check().inspect_err(failed("initialize_launch", "owner_host"))?;
         // Failed resumed starts are counted per saved session, for this host
         // process only.
         let counted = session.resume_id().map(|saved| format!("shared\n{saved}"));
@@ -137,11 +139,12 @@ pub(super) async fn run(
             hagency_runtime::claude::resume_failures::clear(counted);
         }
         Ok(())
-    }).await;
+    }).await.inspect_err(failed("initialize", "provider"));
     let authority = match process
         .shared_process_source()
         .map_err(|_| invalid())
         .and_then(|source| claimed.bind(source))
+        .inspect_err(failed("bind_process", "owner_host"))
     {
         Ok(authority) => Arc::new(authority),
         Err(error) => {
@@ -152,12 +155,14 @@ pub(super) async fn run(
     };
     let setup = guarded(&mut cancel, until, || async {
         initialized?;
-        io.check_running(authority.root()).await?;
-        launch.check()?;
+        io.check_running(authority.root()).await.inspect_err(failed("qualification_proof", "authority"))?;
+        launch.check().inspect_err(failed("qualification_launch", "owner_host"))?;
         let observation = process
             .qualify_shared(launch.binding()?)
-            .map_err(|_| failure(409, "shared_execution_identity_failed"))?;
-        let (lease, at, sent) = authority.qualified(&io, until, observation).await?;
+            .map_err(|_| failure(409, "shared_execution_identity_failed"))
+            .inspect_err(failed("qualify_account", "provider"))?;
+        let (lease, at, sent) = authority.qualified(&io, until, observation).await
+            .inspect_err(failed("qualified_activity", "exchange"))?;
         Active::new(
             io.clone(),
             r.clone(),
@@ -168,7 +173,7 @@ pub(super) async fn run(
         )
         .await
     })
-    .await;
+    .await.inspect_err(failed("activate", "authority"));
     let result = match setup {
         Ok(mut active) => {
             let _ = sender
@@ -197,7 +202,8 @@ pub(super) async fn run(
         launch.retire_plaintext();
     }
     if let Err(error) = result {
-        tracing::warn!(code=%error.code,"Shared Claude process ending after operation failure");
+        tracing::warn!(stage = "stop", source = "owner_host", status = error.status, code = %error.code,
+            "Shared Claude process ending after operation failure");
     }
     let observation = process
         .stop_shared_observation()
@@ -226,6 +232,89 @@ fn initialize_error(error: hagency_runtime::claude::session::Error) -> NativeErr
         failure(409, "shared_execution_initialize_failed")
     }
 }
+fn failed(stage: &'static str, source: &'static str) -> impl FnOnce(&NativeError) {
+    move |error| tracing::warn!(stage, source, status = error.status, code = %error.code, "Shared Claude operation failed")
+}
+
+async fn intake_work(
+    active: &mut Active,
+    live: &Live,
+    cancel: &mut watch::Receiver<bool>,
+) -> Result<Option<SharedWorkItem>, NativeError> {
+    let reply: Timed<io::WorkReply> = active.wait(cancel, async {
+        let first = live.proof().await?;
+        live.io.asked_again_renewed(
+            first.2.until, first, |held| held.2.lease.authority.epoch,
+            || live.renewing(), || live.proof(), |(b, _, state)| async move {
+                b.upload(live.authority.work_poll(state.lease.authority), state.until).await
+            },
+        ).await
+    }).await.inspect_err(failed("work_poll", "exchange"))?;
+    let Some(work) = reply.value.work else { return Ok(None) };
+    work.validate().map_err(store).inspect_err(failed("work_validate", "server_reply"))?;
+    let item = &work;
+    let binding = if cfg!(feature = "shared-intake") {
+        active.wait(cancel, async {
+            let first = live.proof().await?;
+            live.io.asked_again_renewed(
+                first.2.until, first, |held| held.2.lease.authority.epoch,
+                || live.renewing(), || live.proof(), |(b, _, state)| async move {
+                    #[cfg(feature = "shared-budget-execution")]
+                    if live.authority.is_budget() {
+                        return super::demands::budget_binding(&b, item, state.until).await;
+                    }
+                    super::demands::binding(&b, item, state.until).await
+                },
+            ).await
+        }).await.inspect_err(failed("demand_binding", "exchange"))?
+    } else { None };
+
+    // The server's descriptive binding names the immutable work and demand.
+    // A poll or a binding exchange can end while its parallel renewal is
+    // pending. Take both local proofs only after that renewal has settled,
+    // with no further renewal between the durable binding and inbox write.
+    active.intake_unrenewed(cancel, async {
+        if cfg!(feature = "shared-intake") {
+            let (b, proof, _) = live.proof().await.inspect_err(failed("demand_binding_proof", "authority"))?;
+            let (registry, root) = (&live.registry, live.authority.root());
+            #[cfg(feature = "shared-budget-execution")]
+            let saved = if live.authority.is_budget() {
+                super::demands::bind_budget_work(&b, registry, root, item, proof, binding).await
+            } else {
+                super::demands::bind_work(&b, registry, root, item, proof, binding).await
+            };
+            #[cfg(not(feature = "shared-budget-execution"))]
+            let saved = super::demands::bind_work(&b, registry, root, item, proof, binding).await;
+            saved.inspect_err(failed("demand_binding_store", "owner_host"))?;
+        }
+        let (_, proof, _) = live.proof().await.inspect_err(failed("work_inbox_proof", "authority"))?;
+        live.registry.receive_shared_work(proof, item.clone()).await.map_err(store)
+            .inspect_err(failed("work_inbox_store", "owner_host"))
+    }).await.inspect_err(failed("work_intake", "owner_host"))?;
+
+    let (work_id, work_digest) = (work.id.clone(), digest(&work)?);
+    let ack: Timed<io::AckReply> = active.wait(cancel, async {
+        let first = live.proof().await?;
+        live.io.asked_again_renewed(
+            first.2.until, first, |held| held.2.lease.authority.epoch,
+            || live.renewing(), || live.proof(), |(b, _, state)| {
+                let (work_id, work_digest) = (work_id.clone(), work_digest.clone());
+                async move {
+                    b.upload(live.authority.work_ack(SharedWorkInput {
+                        authority: state.lease.authority, work_id, work_digest,
+                    }), state.until).await
+                }
+            },
+        ).await
+    }).await.inspect_err(failed("work_ack", "exchange"))?;
+    if !ack.value.acknowledged {
+        let error = invalid();
+        failed("work_ack", "server_reply")(&error);
+        return Err(error);
+    }
+    Ok(Some(work))
+}
+
 async fn work(
     active: &mut Active,
     launch: &launch::ClaudeLaunch,
@@ -235,7 +324,8 @@ async fn work(
     telemetry: &crate::console::native::telemetry::OwnerTelemetry,
 ) -> Result<(), NativeError> {
     let live = active.live.clone();
-    let turn_policy = policy::load(&launch.turn_policy_path()?)?;
+    let turn_policy = launch.turn_policy_path().and_then(|path| policy::load(&path))
+        .inspect_err(failed("turn_policy", "owner_host"))?;
     if live.authority.is_root() {
         let (b, p, _) = live.proof().await?;
         if live
@@ -248,7 +338,7 @@ async fn work(
             return Ok(());
         }
     }
-    let admission = live.io.hosting_admission()?;
+    let admission = live.io.hosting_admission().inspect_err(failed("hosting_admission", "authority"))?;
     let (work, mut turn) = loop {
         let Some(turn) = admission.enter_turn() else {
             active
@@ -259,100 +349,7 @@ async fn work(
                 .await?;
             continue;
         };
-        let found = active
-            .wait(cancel, async {
-                // The poll, the binding and the acknowledgement are asked again when
-                // they get no answer, and when the server refused them under the epoch
-                // that this process's renewal replaced (`Io::asked_again_renewed`). The
-                // lease is renewed beside this block, so each attempt reads the lease as
-                // it then is.
-                let live = &live;
-                let first = live.proof().await?;
-                let (b, p, state, reply) = live
-                    .io
-                    .asked_again_renewed(first.2.until, first, |held| held.2.lease.authority.epoch, || live.renewing(), || live.proof(), |(b, p, state)| async move {
-                        let reply: Timed<io::WorkReply> = b
-                            .upload(
-                                live.authority.work_poll(state.lease.authority.clone()),
-                                state.until,
-                            )
-                            .await?;
-                        Ok((b, p, state, reply))
-                    })
-                    .await?;
-                let Some(w) = reply.value.work else {
-                    return Ok(None);
-                };
-                w.validate().map_err(store)?;
-                let (b, state) = if cfg!(feature = "shared-intake") {
-                    // Only the exchange is asked again (`Io::asked_again_renewed`); this host's
-                    // record of the binding is made once, so a refusal of its own decides.
-                    let work = &w;
-                    let (b, p, state, binding) = live
-                        .io
-                        .asked_again_renewed(state.until, (b, p, state), |held| held.2.lease.authority.epoch, || live.renewing(), || live.proof(), |(b, p, state)| async move {
-                            #[cfg(feature = "shared-budget-execution")]
-                            if live.authority.is_budget() {
-                                let binding = super::demands::budget_binding(&b, work, state.until).await?;
-                                return Ok((b, p, state, binding));
-                            }
-                            let binding = super::demands::binding(&b, work, state.until).await?;
-                            Ok((b, p, state, binding))
-                        })
-                        .await?;
-                    let (registry, root) = (&live.registry, live.authority.root());
-                    #[cfg(feature = "shared-budget-execution")]
-                    if live.authority.is_budget() {
-                        super::demands::bind_budget_work(&b, registry, root, work, p, binding).await?;
-                    } else {
-                        super::demands::bind_work(&b, registry, root, work, p, binding).await?;
-                    }
-                    #[cfg(not(feature = "shared-budget-execution"))]
-                    super::demands::bind_work(&b, registry, root, work, p, binding).await?;
-                    let (_, fresh, _) = live.proof().await?;
-                    live.registry
-                        .receive_shared_work(fresh, w.clone())
-                        .await
-                        .map_err(store)?;
-                    (b, state)
-                } else {
-                    live.registry
-                        .receive_shared_work(p, w.clone())
-                        .await
-                        .map_err(store)?;
-                    (b, state)
-                };
-                let (work_id, work_digest) = (w.id.clone(), digest(&w)?);
-                let ack: Timed<io::AckReply> = live
-                    .io
-                    .asked_again_renewed(
-                        state.until,
-                        (b, state),
-                        |held| held.1.lease.authority.epoch,
-                        || live.renewing(),
-                        || async { live.proof().await.map(|(b, _, state)| (b, state)) },
-                        |(b, state)| {
-                            let (work_id, work_digest) = (work_id.clone(), work_digest.clone());
-                            async move {
-                                b.upload(
-                                    live.authority.work_ack(SharedWorkInput {
-                                        authority: state.lease.authority,
-                                        work_id,
-                                        work_digest,
-                                    }),
-                                    state.until,
-                                )
-                                .await
-                            }
-                        },
-                    )
-                    .await?;
-                if !ack.value.acknowledged {
-                    return Err(invalid());
-                }
-                Ok(Some(w))
-            })
-            .await?;
+        let found = intake_work(active, &live, cancel).await?;
         if let Some(work) = found {
             break (work, turn);
         }
@@ -365,64 +362,61 @@ async fn work(
             .await?;
     };
     let plaintext_input = if !work.encrypted {
-        active.wait(cancel, async {
+        let context = active.wait(cancel, async {
             // Only the exchanges are asked again (`Io::asked_again_renewed`); this host's
             // record of the input is made once, so a refusal of its own decides: a
             // context for another thread is refused at once.
             let live = &live;
             let item = &work;
             let first = live.proof().await?;
-            let (p, context) = live
+            live
                 .io
-                .asked_again_renewed(first.2.until, first, |held| held.2.lease.authority.epoch, || live.renewing(), || live.proof(), |(b, p, state)| async move {
+                .asked_again_renewed(first.2.until, first, |held| held.2.lease.authority.epoch, || live.renewing(), || live.proof(), |(b, _, state)| async move {
                     #[cfg(feature = "shared-budget-execution")]
                     if live.authority.is_budget() {
-                        let context =
-                            super::budget_context_io::context(&b, item, state.lease.authority, state.until)
-                                .await?;
-                        return Ok((p, context));
+                        return super::budget_context_io::context(&b, item, state.lease.authority, state.until).await;
                     }
-                    let context =
-                        super::context_io::context(&b, item, state.lease.authority, state.until).await?;
-                    Ok((p, context))
+                    super::context_io::context(&b, item, state.lease.authority, state.until).await
                 })
-                .await?;
-            super::context_io::prepare(&live.registry, p, item, context)
+                .await
+        }).await.inspect_err(failed("work_context", "exchange"))?;
+        active.intake_unrenewed(cancel, async {
+            let (_, p, _) = live.proof().await?;
+            super::context_io::prepare(&live.registry, p, &work, context)
                 .await
                 .map(Some)
-        }).await?
+        }).await.inspect_err(failed("work_context_store", "owner_host"))?
     } else { None };
-    active.wait(cancel, async {
+    active.intake_unrenewed(cancel, async {
         let (_, proof, _) = live.proof().await?;
         session.attach(proof, work.clone(), process).await.map_err(store)
-    }).await?;
-    launch.bind_admitted_scope(&session)?;
+    }).await.inspect_err(failed("attach_session", "owner_host"))?;
+    launch.bind_admitted_scope(&session).inspect_err(failed("bind_admitted_scope", "owner_host"))?;
     let mut history = active
         .wait(cancel, async {
             let (b, _, _) = live.proof().await?;
             super::history::Reader::new(&live.io, &b, &work, plaintext_input.as_ref()).await
         })
-        .await?;
+        .await.inspect_err(failed("room_history", "exchange"))?;
     if let Some(reader) = &mut history {
         reader.use_native_compaction();
     }
-    let input = active
-        .wait(cancel, async {
+    let input = if work.encrypted {
+        let text = active.wait(cancel, async {
             let (b, _, _) = live.proof().await?;
-            if work.encrypted {
-                let mut text = super::e2ee::input(&live.io, &b, &work).await?;
-                if let Some(reader) = &mut history {
-                    text = if session.is_resuming() { reader.followup_prompt(text) } else { reader.prompt(text).await };
-                }
-                let (_, fresh, _) = live.proof().await?;
-                let prepared = live.registry
-                    .prepare_shared_decrypted_input(fresh, work.clone(), text).await;
-                prepared.map_err(store)
-            } else {
-                plaintext_input.ok_or_else(|| failure(409, "native_context_protocol_required"))
+            let mut text = super::e2ee::input(&live.io, &b, &work).await?;
+            if let Some(reader) = &mut history {
+                text = if session.is_resuming() { reader.followup_prompt(text) } else { reader.prompt(text).await };
             }
-        })
-        .await?;
+            Ok(text)
+        }).await.inspect_err(failed("encrypted_input", "matrix"))?;
+        active.intake_unrenewed(cancel, async {
+            let (_, proof, _) = live.proof().await?;
+            live.registry.prepare_shared_decrypted_input(proof, work.clone(), text).await.map_err(store)
+        }).await.inspect_err(failed("encrypted_input_store", "owner_host"))?
+    } else {
+        plaintext_input.ok_or_else(|| failure(409, "native_context_protocol_required"))?
+    };
     let files = active
         .wait(cancel, async {
             let (b, _, _) = live.proof().await?;
@@ -436,7 +430,7 @@ async fn work(
             )
             .await
         })
-        .await?;
+        .await.inspect_err(failed("workspace_files", "owner_host"))?;
     if history.is_some() {
         let tools = if files.is_some() {
             hagency_runtime::room_tools::RoomTools::history_and_files()
@@ -450,12 +444,12 @@ async fn work(
                     .await
                     .map_err(|_| failure(409, "shared_history_tool_unavailable"))
             })
-            .await?;
+            .await.inspect_err(failed("bind_room_tools", "provider"))?;
     }
-    let (_, p, _) = live.proof().await?;
-    let call = live.registry
-        .prepare_shared_input_call(p, work.clone(), input.clone())
-        .await.map_err(store)?;
+    let call = active.intake_unrenewed(cancel, async {
+        let (_, p, _) = live.proof().await?;
+        live.registry.prepare_shared_input_call(p, work.clone(), input.clone()).await.map_err(store)
+    }).await.inspect_err(failed("prepare_input_call", "owner_host"))?;
     let call_id = call.call_id.clone();
     // Build all fallible host channels before central admission. Once custody
     // is issued, every exit must retain an original accounting receipt.
@@ -487,7 +481,8 @@ async fn work(
         .claim(&scope, &work.id, &call_id)
         .map_err(|_| invalid())?;
     let queue = matrix.queue.clone();
-    let issued = start_and_issue(active, cancel, &live, &work, &input, call.call_id).await?;
+    let issued = start_and_issue(active, cancel, &live, &work, &input, call.call_id)
+        .await.inspect_err(failed("start_and_issue", "authority"))?;
     let text = issued.model_input().to_owned();
     let (mut host, mut capture) = bridge::capture(live.clone(), launch.policy, issued, session);
     let progress = capture.progress();
@@ -585,7 +580,7 @@ async fn work(
         Ok(None) => {}
         Err(error) => return Err(error),
     }
-    result.map(|_| ())
+    result.map(|_| ()).inspect_err(failed("native_turn", "provider"))
 }
 
 /// The start of a turn and the issue of its call, as the Claude and Octos
