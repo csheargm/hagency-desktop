@@ -728,6 +728,11 @@ script_mod! {
     let Hint = Text {draw_text +: {color: mod.widgets.RINX_MUTED text_style.font_size: (10.5 * mod.widgets.RINX_TEXT_SCALE)}}
     let Title = Text {draw_text.text_style: theme.font_bold{font_size: (23 * mod.widgets.RINX_TEXT_SCALE)}}
     // Makepad Sdf2d.box uses twice the supplied radius.
+    // A required field's label: its text and a red asterisk from the theme.
+    let RequiredLabel = View {width: Fill height: Fit flow: Right spacing: 3
+        label := Text {width: Fit}
+        required_mark := Text {width: Fit text: "*" draw_text +: {color: mod.widgets.RINX_DANGER_FG}}
+    }
     let Section = RoundedView {width: Fill height: Fit flow: Down padding: 18 spacing: 12 draw_bg +: {color: mod.widgets.RINX_SURFACE border_radius: 8 border_size: 0}}
     let Action = RinxButton {grab_key_focus: true height: (44 * mod.widgets.RINX_TEXT_SCALE) icon_walk: Walk{width: 0 height: 0} spacing: 0 draw_bg +: {
         border_radius: 6
@@ -853,6 +858,9 @@ script_mod! {
                         }
                     }
                 }
+                // Why a room cannot be created yet, beside the choice it depends on and
+                // above the scrolling form, so it is seen without scrolling.
+                parent_reason := Hint {visible: false draw_text.color: mod.widgets.RINX_WARNING_FG}
             }
             create_form := ScrollYView {width: Fill height: Fill flow: Down spacing: 12 padding: Inset{right: 12}
                 scroll_bars +: {scroll_bar_y +: {bar_size: 7 bar_side_margin: 0 draw_bg +: {size: 3 border_size: 0 border_radius: 1.5 color: mod.widgets.RINX_BORDER color_hover: mod.widgets.RINX_MUTED color_drag: mod.widgets.RINX_MUTED}}}
@@ -889,7 +897,7 @@ script_mod! {
                 }
                 creation_details := View {visible: false width: Fill height: Fit flow: Down spacing: 16
                     Section {
-                        Text {text: #(crate::i18n::tr("Name")) i18n_text: "Name"}
+                        name_label := RequiredLabel {label +: {text: #(crate::i18n::tr("Name")) i18n_text: "Name"}}
                         name := Input {empty_text: #(crate::i18n::tr("Give it a name")) i18n_empty_text: "Give it a name"}
                         Text {text: #(crate::i18n::tr("Description · optional")) i18n_text: "Description · optional"}
                         topic := Input {empty_text: #(crate::i18n::tr("What is this place for?")) i18n_empty_text: "What is this place for?"}
@@ -1018,6 +1026,9 @@ pub struct SpaceManagementPanel {
     #[rust] journal_failed:bool,
     #[rust]
     created_space: bool,
+    /// The name was edited, so an empty one says it is needed.
+    #[rust]
+    name_touched: bool,
     #[rust]
     wizard_step: usize,
     #[rust]
@@ -1161,6 +1172,7 @@ impl SpaceManagementPanel {
         let folder_error = !folder_valid && !folder.trim().is_empty();
         self.view.label(cx, ids!(folder_error)).set_visible(cx, folder_error);
         self.view.label(cx, ids!(folder_hint)).set_visible(cx, !folder_error);
+        let mut parent_reason = "";
         if self.wizard_step == 1 && room {
             let guidance = if self.choice().is_some_and(|s| s.remote_kind == Some(RemoteKind::Agent)) {
                 "Ask a project manager on the home server to add rooms to this Agent space."
@@ -1174,14 +1186,18 @@ impl SpaceManagementPanel {
                 "This Agent space connects your room automatically. Invite people and add Agents after creating it."
             } else { help };
             self.view.label(cx, ids!(details_help)).set_text(cx, crate::i18n::tr(guidance));
+            if !(self.choice().is_some_and(|c| c.can_link) && self.can_register_rooms()) {parent_reason = guidance;}
         }
+        self.view.label(cx, ids!(parent_reason)).set_text(cx, crate::i18n::tr(parent_reason));
+        self.view.label(cx, ids!(parent_reason)).set_visible(cx, !parent_reason.is_empty());
         let name = self.view.text_input(cx, ids!(name)).text();
         let topic = self.view.text_input(cx, ids!(topic)).text();
         let name_valid = !name.trim().is_empty() && name.trim().chars().count() <= 255;
         let topic_valid = topic.chars().count() <= 4096;
-        let invalid = name.trim().chars().count() > 255 || !topic_valid;
+        let missing = self.name_touched && name.trim().is_empty();
+        let invalid = name.trim().chars().count() > 255 || !topic_valid || missing;
         self.view.label(cx, ids!(name_error)).set_visible(cx, invalid);
-        self.view.label(cx, ids!(name_error)).set_text(cx, crate::i18n::tr(if !topic_valid {"The description is too long."} else {"Use a name of 255 characters or fewer."}));
+        self.view.label(cx, ids!(name_error)).set_text(cx, crate::i18n::tr(if !topic_valid {"The description is too long."} else if missing {"Enter a name."} else {"Use a name of 255 characters or fewer."}));
         self.view.button(cx, ids!(create)).set_enabled(cx, !self.busy && name_valid && topic_valid
             && folder_valid
             && (!room || self.choice().is_some_and(|c| c.can_link) && self.can_register_rooms())
@@ -1265,6 +1281,20 @@ impl SpaceManagementPanel {
         self.view.check_box(cx,ids!(public)).set_active(cx,intent.config.public,Animate::No);
         self.view.check_box(cx,ids!(encrypted)).set_active(cx,intent.config.encrypted,Animate::No);
         self.created=intent.room.as_ref().map(|id|RoomNameId::new(matrix_sdk::RoomDisplayName::Named(intent.config.name.trim().into()),id.clone()));
+    }
+    /// "Create a room" right after creating a space: a new room in that space,
+    /// whose name and description start empty rather than keeping the space's.
+    fn start_child_room(&mut self, cx: &mut Cx) {
+        self.parent = self.created.as_ref().map(|r| r.room_id().clone());
+        self.created = None;
+        self.created_space = false;
+        self.wizard_step = 1;
+        self.setup_pending = false;
+        self.view.drop_down(cx, ids!(kind)).set_selected_item(cx, 2);
+        self.view.text_input(cx, ids!(name)).set_text(cx, "");
+        self.view.text_input(cx, ids!(topic)).set_text(cx, "");
+        self.name_touched = false;
+        self.load(cx);
     }
     fn load(&mut self, cx: &mut Cx) {
         let Some(client) = get_client() else { return };
@@ -1526,14 +1556,7 @@ impl Widget for SpaceManagementPanel {
             return;
         }
         if self.view.button(cx, ids!(create_child)).clicked(actions) && !self.setup_pending {
-            self.parent = self.created.as_ref().map(|r| r.room_id().clone());
-            self.created = None;
-            self.created_space = false;
-            self.wizard_step = 1;
-            self.setup_pending = false;
-            self.view.drop_down(cx, ids!(kind)).set_selected_item(cx, 2);
-            self.view.text_input(cx, ids!(name)).set_text(cx, "");
-            self.load(cx);
+            self.start_child_room(cx);
             return;
         }
         if self.view.button(cx, ids!(finish_setup)).clicked(actions) {
@@ -1589,6 +1612,7 @@ impl Widget for SpaceManagementPanel {
             let suggested = suggested_folder(&self.view.text_input(cx, ids!(name)).text());
             self.view.text_input(cx, ids!(folder_name)).set_text(cx, &suggested);
         }
+        if self.view.text_input(cx, ids!(name)).changed(actions).is_some() {self.name_touched = true;}
         if self.view.text_input(cx, ids!(name)).changed(actions).is_some()
             || self.view.text_input(cx, ids!(existing_folder)).changed(actions).is_some()
             || self.view.text_input(cx, ids!(topic)).changed(actions).is_some()
@@ -2025,6 +2049,7 @@ impl SpaceManagementPanelRef {
                     .set_active(cx, true, Animate::No);
                 inner.view.text_input(cx, ids!(name)).set_text(cx, "");
                 inner.view.text_input(cx, ids!(topic)).set_text(cx, "");
+                inner.name_touched = false;
                 inner.view.text_input(cx, ids!(search)).set_text(cx, "");
                 inner.status(cx, StatusTone::Info, "");
                 inner.load(cx);
@@ -2374,6 +2399,56 @@ mod tests {
         panel.data.can_register_project = false;
         panel.sync(&mut cx);
         assert!(!panel.view.view(&mut cx, ids!(existing_setup)).visible());
+    }
+
+    #[test]
+    fn room_form_marks_the_name_required_and_shows_why_it_cannot_create_yet() {
+        let (mut cx, mut panel) = panel();
+        // The Name label carries a red asterisk; the optional description does not.
+        assert_eq!(panel.view.label(&mut cx, ids!(name_label.required_mark)).text(), "*");
+        panel.view.drop_down(&mut cx, ids!(kind)).set_selected_item(&mut cx, 2);
+        panel.wizard_step = 1;
+        panel.data.projects_known = true;
+        panel.view.text_input(&mut cx, ids!(name)).set_text(&mut cx, "Plans");
+        panel.sync(&mut cx);
+        // No space chosen: the reason sits under the space choice, outside the scrolling form.
+        let reason = panel.view.label(&mut cx, ids!(parent_controls.parent_reason));
+        assert!(reason.visible());
+        assert_eq!(reason.text(), "Choose a space to continue.");
+        assert!(!panel.view.button(&mut cx, ids!(create)).borrow().unwrap().enabled());
+        let space = space("!space:example.org", None, true);
+        panel.parent = Some(space.name.room_id().clone());
+        panel.data.spaces = vec![space];
+        panel.sync(&mut cx);
+        assert!(!panel.view.label(&mut cx, ids!(parent_reason)).visible());
+        assert!(panel.view.button(&mut cx, ids!(create)).borrow().unwrap().enabled());
+        // An emptied name explains itself once edited; an untouched one stays quiet.
+        panel.view.text_input(&mut cx, ids!(name)).set_text(&mut cx, "");
+        panel.sync(&mut cx);
+        assert!(!panel.view.label(&mut cx, ids!(name_error)).visible());
+        panel.name_touched = true;
+        panel.sync(&mut cx);
+        assert!(panel.view.label(&mut cx, ids!(name_error)).visible());
+        assert_eq!(panel.view.label(&mut cx, ids!(name_error)).text(), "Enter a name.");
+        assert!(!panel.view.button(&mut cx, ids!(create)).borrow().unwrap().enabled());
+        // Starting a room afresh forgets that the name was edited.
+        panel.start_child_room(&mut cx);
+        assert!(!panel.name_touched);
+    }
+    #[test]
+    fn a_room_created_after_a_space_starts_with_an_empty_name_and_description() {
+        let (mut cx, mut panel) = panel();
+        panel.view.drop_down(&mut cx, ids!(kind)).set_selected_item(&mut cx, 1);
+        panel.view.text_input(&mut cx, ids!(name)).set_text(&mut cx, "Agent Space");
+        panel.view.text_input(&mut cx, ids!(topic)).set_text(&mut cx, "What the space is for");
+        panel.created_space = true;
+        panel.setup_pending = false;
+        panel.start_child_room(&mut cx);
+        assert!(panel.view.text_input(&mut cx, ids!(name)).text().is_empty());
+        assert!(panel.view.text_input(&mut cx, ids!(topic)).text().is_empty());
+        assert_eq!(panel.view.drop_down(&mut cx, ids!(kind)).selected_item(), 2);
+        assert_eq!(panel.wizard_step, 1);
+        assert!(!panel.created_space && panel.created.is_none());
     }
 
     #[test]

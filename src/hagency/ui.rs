@@ -3410,6 +3410,9 @@ impl HagencyPanel {
             Target::AgentCreated => {
                 cx.action(crate::home::project_tree::ProjectTreeChanged {identity:self.identity.clone()});
                 self.agent_command=None;
+                // Only a confirmed creation empties the name, so the next new Agent starts blank;
+                // an unconfirmed one keeps it with its original request ID for a retry.
+                self.view.text_input(cx, ids!(agent_name)).set_text(cx, "");
                 self.list_page(cx);
                 let id=string(&value["creation"]["agent"],"id");
                 if !id.is_empty() {
@@ -5322,6 +5325,24 @@ mod tests {
         assert_eq!(rows[0]["name"], "Server name");
         assert_eq!(rows[1]["name"], "GitFab 测试");
         assert!(rows[2]["name"].is_null());
+    }
+    #[test]
+    fn new_local_agent_form_starts_with_an_empty_name() {
+        let mut cx=Cx::new(Box::new(|_,_|{}));
+        let mut panel=cx.with_vm(|vm| {makepad_widgets::script_mod(vm);crate::app::register_widgets(vm);let value=script_eval!(vm,{mod.widgets.HagencyPanel {}});HagencyPanel::script_from_value(vm,value)});
+        panel.open_agent_create(&mut cx, false);
+        panel.view.text_input(&mut cx, ids!(agent_name)).set_text(&mut cx, "QA-1208 Codex");
+        let original=(json!({"displayName":"QA-1208 Codex"}),"original-key".to_owned());
+        panel.agent_command=Some(original.clone());
+        // Not confirmed yet: reopening keeps the name with its original request ID.
+        panel.open_agent_create(&mut cx, false);
+        assert_eq!(panel.input(&mut cx, ids!(agent_name)), "QA-1208 Codex");
+        assert_eq!(panel.agent_command, Some(original));
+        // Confirmed: the next new Agent starts with an empty name.
+        panel.apply(&mut cx, Target::AgentCreated, &Value::Null);
+        assert!(panel.agent_command.is_none());
+        panel.open_agent_create(&mut cx, false);
+        assert_eq!(panel.input(&mut cx, ids!(agent_name)), "");
     }
     #[test]
     fn web_search_default_toggle_save_and_reload_use_the_agent_profile() {
