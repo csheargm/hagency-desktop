@@ -83,9 +83,26 @@ let root=draw()
 assert(has(A.t("Retired","已停用")) && !has(A.t("Starting","正在启动")))
 assert(has(A.t("A retired Agent no longer replies.","已停用的 Agent 不再回复。")))
 assert(find(root,"local_chat").enabled==false && find(root,"local_service")==nil)
+let retire_note=A.t("A retired Agent permanently stops serving every room.","停用后，此 Agent 将永久停止在所有房间中的服务。")
+assert(find(root,"local_retire")==nil && !has(retire_note))
+open_detail("active",{here:true agentId:"l1" agentState:"retiring" service:{state:"starting"} chat:{roomId:"!dm:test" encrypted:false} rooms:[]})
+root=draw()
+assert(has(A.t("Retiring","正在停用")))
+assert(find(root,"local_retire")==nil && !has(retire_note))
 open_detail("active",starting)
 root=draw()
-assert(find(root,"local_chat").enabled==true && find(root,"local_service")!=nil)''',
+assert(find(root,"local_chat").enabled==true && find(root,"local_service")!=nil)
+assert(find(root,"local_retire")!=nil && has(retire_note))''',
+    'retired_detail_blocks_editing_and_sync':'''open_detail("active",starting)
+H.personal_detail.settings.supported=true H.personal_detail.settings.observation={}
+assert(A.personal_can_edit() && A.personal_can_observe())
+for state in ["retired","retiring"] {
+    H.personal_detail.agent.state=state
+    assert(!A.personal_can_edit() && !A.personal_can_observe())
+}
+H.personal_detail.agent.state="active"
+H.local_status={agentState:"retiring"}
+assert(!A.personal_can_edit() && !A.personal_can_observe())''',
     'retired_error_is_worded':'assert(A.local_reason("personal_agent_retired")==A.t("This Agent is retired. It can’t be started or messaged.","此 Agent 已停用，无法启动或发消息。"))',
 }
 

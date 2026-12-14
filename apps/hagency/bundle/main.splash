@@ -3094,7 +3094,7 @@ A.open_personal_agent = fn(id){
     })
 }
 A.personal_can_observe = fn(){
-    if H.busy || H.command != nil || H.personal_detail == nil {return false}
+    if H.busy || H.command != nil || H.personal_detail == nil || A.local_detail_retired()!="" {return false}
     let s=H.personal_detail.settings
     return s.supported && s.online && H.personal_detail.agent.executionDeviceId != nil
 }
@@ -3115,7 +3115,7 @@ A.personal_observation_received = fn(data){
     H.personal_id=data.agentId H.personal_observed=data H.personal_mode="detail" H.personal_draft=nil H.page="personal_agent"
 }
 A.personal_can_edit = fn(){
-    if H.busy || H.command != nil || H.personal_detail == nil {return false}
+    if H.busy || H.command != nil || H.personal_detail == nil || A.local_detail_retired()!="" {return false}
     let s=H.personal_detail.settings
     return s.supported && s.online && s.observation != nil
 }
@@ -17360,13 +17360,15 @@ View{width:Fill height:Fit flow:Down spacing:(12 * mod.widgets.RINX_SPACING)    
                     }
                     mod.widgets.HagencyListNote{text:if s.observedAtLocal == nil {A.t("Not synced yet.","尚未同步。")} else {A.t("Last synced ","上次同步：")+s.observedAtLocal}}
 
-                    View{width:Fill height:Fit padding:Inset{top:18}
-                        mod.widgets.HagencyList{mod.widgets.HagencyListRow{
-                            local_retire := mod.widgets.HagencyListTap{enabled:!H.busy && !alert on_click: || {H.local_confirm="retire" A.redraw()}}
-                            View{width:Fill height:Fill align:Align{x:0.5 y:0.5} mod.widgets.HagencyDangerText{text:A.t("Retire Agent…","停用 Agent…")}}
-                        }}
+                    if retired=="" {
+                        View{width:Fill height:Fit padding:Inset{top:18}
+                            mod.widgets.HagencyList{mod.widgets.HagencyListRow{
+                                local_retire := mod.widgets.HagencyListTap{enabled:!H.busy && !alert on_click: || {H.local_confirm="retire" A.redraw()}}
+                                View{width:Fill height:Fill align:Align{x:0.5 y:0.5} mod.widgets.HagencyDangerText{text:A.t("Retire Agent…","停用 Agent…")}}
+                            }}
+                        }
+                        mod.widgets.HagencyListNote{text:A.t("A retired Agent permanently stops serving every room.","停用后，此 Agent 将永久停止在所有房间中的服务。")}
                     }
-                    mod.widgets.HagencyListNote{text:A.t("A retired Agent permanently stops serving every room.","停用后，此 Agent 将永久停止在所有房间中的服务。")}
                 }}
 
                 else if H.personal_mode == "observe_review" && H.personal_draft != nil {View{width:Fill height:Fit flow:Down spacing:6 padding:Inset{top:6}
