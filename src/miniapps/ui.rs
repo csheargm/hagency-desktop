@@ -594,6 +594,29 @@ struct Approval {
     id: String,
     message: String,
 }
+/// What a key does on a native consent sheet.
+#[derive(Debug, PartialEq)]
+enum ConfirmationKey {
+    Cancel,
+    Focus(usize),
+    /// Swallowed, so it reaches neither the focused button nor the page.
+    Ignore,
+    Pass,
+}
+/// `focused` indexes the footer buttons, Cancel first; `typing` is focus in
+/// a multi-line field, where Return is a new line. Return and Enter never
+/// confirm: the action here registers or changes resources, so it takes an
+/// explicit press. On a focused Cancel they cancel.
+fn provider_confirmation_key(code: KeyCode, shift: bool, focused: Option<usize>, count: usize, typing: bool) -> ConfirmationKey {
+    match code {
+        KeyCode::Escape => ConfirmationKey::Cancel,
+        KeyCode::Tab if count > 0 => ConfirmationKey::Focus(grant_ui::focus_next(focused, count, shift)),
+        KeyCode::ReturnKey | KeyCode::NumpadEnter if typing => ConfirmationKey::Pass,
+        KeyCode::ReturnKey | KeyCode::NumpadEnter if focused == Some(0) => ConfirmationKey::Cancel,
+        KeyCode::ReturnKey | KeyCode::NumpadEnter => ConfirmationKey::Ignore,
+        _ => ConfirmationKey::Pass,
+    }
+}
 struct ProviderConfirmation {
     consent: resource_enrollment_ui::ProviderReview,
     reply: (usize, u64),
@@ -1188,6 +1211,29 @@ impl MiniAppsPanel {
             if sheet.primary_visible && sheet.primary_enabled && cx.has_key_focus(primary) {self.finish_provider_confirmation(cx, true); return true;}
         }
         false
+    }
+    /// Keyboard for the other native consents (registering an account's
+    /// resources, creating or editing one, personal settings, connections):
+    /// Escape cancels, Tab moves between Cancel and the action, and Return
+    /// never confirms. Space on a focused button still presses it.
+    fn provider_key(&mut self, cx: &mut Cx, event: &Event) -> bool {
+        let Some(pending) = self.provider_confirmation.as_ref() else { return false; };
+        if pending.consent.ceiling().is_some() { return false; }
+        let ready = pending.consent.ready();
+        let Event::KeyDown(key) = event else { return false; };
+        let cancel = self.view.button(cx, ids!(provider_confirmation.buttons.cancel)).area();
+        let connect = self.view.button(cx, ids!(provider_confirmation.buttons.connect)).area();
+        let mut targets = vec![cancel];
+        if ready { targets.push(connect); }
+        let focused = targets.iter().position(|area| cx.has_key_focus(*area));
+        let typing = cx.has_key_focus(self.view.text_input(cx, ids!(provider_confirmation.sheet_scroll.personal.rules.tools)).area());
+        match provider_confirmation_key(key.key_code, key.modifiers.shift, focused, targets.len(), typing) {
+            ConfirmationKey::Cancel => self.finish_provider_confirmation(cx, false),
+            ConfirmationKey::Focus(index) => cx.set_key_focus(targets[index]),
+            ConfirmationKey::Ignore => {}
+            ConfirmationKey::Pass => return false,
+        }
+        true
     }
     /// Once a confirmed maximum is saved or refused, the mini app hears it
     /// at once, while the sheet stays to show the result.
@@ -2017,7 +2063,7 @@ impl Widget for MiniAppsPanel {
                 self.poll_adoption_confirmation(cx);
             }
         }
-        if has_modal && (self.execution_key(cx,event) || self.reauthentication_key(cx,event) || self.adoption_key(cx,event) || self.grant_key(cx,event) || self.ceiling_key(cx,event)) {return;}
+        if has_modal && (self.execution_key(cx,event) || self.reauthentication_key(cx,event) || self.adoption_key(cx,event) || self.grant_key(cx,event) || self.ceiling_key(cx,event) || self.provider_key(cx,event)) {return;}
         self.view.handle_event(cx, event, scope);
         if self.confirmation_redraw.is_event(event).is_some() {
             self.confirmation_redraw = NextFrame::default();
@@ -2471,6 +2517,29 @@ mod tests {
 
     fn tempfile_path_for_room_test() -> std::path::PathBuf {
         std::env::temp_dir().join(format!("rinx-import-room-test-{}", std::process::id()))
+    }
+
+    #[test]
+    fn resource_consent_keys_cancel_on_escape_move_on_tab_and_never_confirm_on_return() {
+        use ConfirmationKey::*;
+        assert_eq!(provider_confirmation_key(KeyCode::Escape, false, None, 2, false), Cancel);
+        assert_eq!(provider_confirmation_key(KeyCode::Escape, false, Some(1), 2, true), Cancel);
+        // Tab: Cancel, then the action, then around; Shift+Tab backwards.
+        assert_eq!(provider_confirmation_key(KeyCode::Tab, false, None, 2, false), Focus(0));
+        assert_eq!(provider_confirmation_key(KeyCode::Tab, false, Some(0), 2, false), Focus(1));
+        assert_eq!(provider_confirmation_key(KeyCode::Tab, false, Some(1), 2, false), Focus(0));
+        assert_eq!(provider_confirmation_key(KeyCode::Tab, true, None, 2, false), Focus(1));
+        // While the action is unavailable only Cancel takes focus.
+        assert_eq!(provider_confirmation_key(KeyCode::Tab, false, Some(0), 1, false), Focus(0));
+        // Return never confirms, even on the focused action.
+        for code in [KeyCode::ReturnKey, KeyCode::NumpadEnter] {
+            assert_eq!(provider_confirmation_key(code, false, Some(1), 2, false), Ignore);
+            assert_eq!(provider_confirmation_key(code, false, None, 2, false), Ignore);
+            assert_eq!(provider_confirmation_key(code, false, Some(0), 2, false), Cancel);
+            assert_eq!(provider_confirmation_key(code, false, None, 2, true), Pass, "a new line in the tool list");
+        }
+        // Space still presses whichever button has focus.
+        assert_eq!(provider_confirmation_key(KeyCode::Space, false, Some(1), 2, false), Pass);
     }
 
     #[test]
