@@ -199,7 +199,7 @@ impl Workspaces {
                 return Err(unavailable());
             }
             hagency_store::private::directory(&entry.path()).map_err(store)?;
-            for name in ["managed-claude", "managed-octos"] {
+            for name in ["managed-claude", "managed-octos", "managed-antigravity"] {
                 let root = entry.path().join(name);
                 if root.try_exists().map_err(|_| unavailable())? && !state.roots.contains_key(&root) {
                     state
@@ -549,6 +549,34 @@ mod tests {
         assert!(!path.join("tmp").exists());
         assert!(!path.join("config").exists());
         assert!(!path.join("home").exists());
+    }
+    #[test]
+    fn shared_antigravity_startup_sweeps_orphan_tmp_gemini_and_preserves_work() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let base = root
+            .join("owned-agent-owners")
+            .join(format!("owner_{}", "a".repeat(64)))
+            .join("managed-antigravity");
+        hagency_store::private::directory(base.parent().unwrap().parent().unwrap()).unwrap();
+        hagency_store::private::directory(base.parent().unwrap()).unwrap();
+        let owner = Workspaces::default();
+        let lease = owner.open(&base, &"b".repeat(64), "assignment", 1).unwrap();
+        std::fs::write(lease.path().join("work/index.html"), "<h1>kept</h1>").unwrap();
+        lease.seal_stopped().unwrap();
+        let path = lease.path().to_owned();
+        drop(lease);
+        drop(owner);
+        // Recreate ephemeral isolated --gemini-dir state an abrupt exit could leave.
+        hagency_store::private::directory(&path.join("tmp")).unwrap();
+        hagency_store::private::directory(&path.join("tmp/gemini")).unwrap();
+        std::fs::write(path.join("tmp/gemini/settings.json"), "{}").unwrap();
+        Workspaces::default().sweep_existing(&root).unwrap();
+        assert!(!path.join("tmp").exists());
+        assert_eq!(
+            std::fs::read_to_string(path.join("work/index.html")).unwrap(),
+            "<h1>kept</h1>"
+        );
     }
     #[test]
     fn shared_claude_scope_revocation_does_not_confuse_stop_or_expiry_with_member_loss() {

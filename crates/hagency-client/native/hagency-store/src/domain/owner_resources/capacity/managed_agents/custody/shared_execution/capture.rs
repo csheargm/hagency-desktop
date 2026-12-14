@@ -4,6 +4,8 @@ use hagency_runtime::{
     owned::{OwnedSession, SharedTextEvent},
 };
 mod antigravity;
+mod antigravity_native_session;
+pub use antigravity_native_session::SharedAntigravitySession;
 mod claude;
 mod octos;
 mod octos_native_session;
