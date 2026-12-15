@@ -3526,5 +3526,9 @@
   "The private chat with this Agent stays. Choose a Room to leave.": "The private chat with this Agent stays. Choose a Room to leave.",
   "Settings saved.": "Settings saved.",
   "The save result is unconfirmed. Reload this scope to check it before saving again.": "The save result is unconfirmed. Reload this scope to check it before saving again.",
-  "Settings were not saved: {reason}": "Settings were not saved: {reason}"
+  "Settings were not saved: {reason}": "Settings were not saved: {reason}",
+  "Imported apps": "Imported apps",
+  "Local import": "Local import",
+  "Configure": "Configure",
+  "Review the bundle to update its permissions or room access.": "Review the bundle to update its permissions or room access."
 }
