@@ -62,9 +62,8 @@ fn page(query: &Query, value: &Value) -> Result<Page, String> {
     };
     Ok(Page { rows, next })
 }
-fn matches_origin(
+fn matches_assignment(
     agent: &str,
-    room: &str,
     id: &str,
     assignment: &Value,
     membership: &Value,
@@ -76,9 +75,18 @@ fn matches_origin(
         && a["id"].as_str().is_some_and(|id| !id.is_empty())
         && m["requestId"] == id
         && m["agentId"] == agent
-        && m["roomId"] == room
         && m["assignmentId"] == a["id"]
 }
+/// An Agent can work in a room it joined after provisioning. Only the
+/// server's reviewable execution for this exact message establishes that room.
+fn reviewable_execution(status: &Value, room: &str, event: &str, agent: &str) -> bool {
+    status["executions"].as_array().is_some_and(|rows| rows.iter().any(|row| {
+        row["roomId"] == room && row["eventId"] == event && row["agentId"] == agent
+            && row["viewerCanReview"] == true
+            && matches!(row["state"].as_str(), Some("unknown" | "reply_unknown"))
+    }))
+}
+
 async fn read(query: Query, context: &OriginalWork) -> Result<Page, String> {
     if !context.session.is_current() {
         return Err("History session changed. Reopen the original record.".into());
@@ -127,13 +135,14 @@ async fn read(query: Query, context: &OriginalWork) -> Result<Page, String> {
                 "Original records could not be read. Check access and connection, then refresh."
                     .to_owned()
             })?;
-        if !matches_origin(
-            &context.agent,
-            context.room.as_str(),
-            id,
-            &assignment,
-            &membership,
-        ) {
+        let same_assignment = matches_assignment(&context.agent, id, &assignment, &membership);
+        let mut room_matches = membership["membership"]["roomId"] == context.room.as_str();
+        if same_assignment && !room_matches {
+            let status = service.read_shared_approvals(Some(context.room.to_string()), None, None, true)
+                .await.map_err(|_| "Original records could not be read. Check access and connection, then refresh.".to_owned())?;
+            room_matches = reviewable_execution(&status, context.room.as_str(), context.event.as_str(), &context.agent);
+        }
+        if !same_assignment || !room_matches {
             return Err("This request does not match the original Agent and room. Choose another Agent or check the execution device.".into());
         }
     }
@@ -537,23 +546,20 @@ mod tests {
         let a =
             json!({"assignment":{"id":"assignment-a","requestId":"request-a","agentId":"agent-a"}});
         let m = json!({"membership":{"assignmentId":"assignment-a","requestId":"request-a","agentId":"agent-a","roomId":"!a:test"}});
-        assert!(matches_origin("agent-a", "!a:test", "request-a", &a, &m));
-        for (agent, room, id) in [
-            ("agent-b", "!a:test", "request-a"),
-            ("agent-a", "!b:test", "request-a"),
-            ("agent-a", "!a:test", "request-b"),
-        ] {
-            assert!(!matches_origin(agent, room, id, &a, &m));
-        }
+        assert!(matches_assignment("agent-a", "request-a", &a, &m));
+        assert!(!matches_assignment("agent-b", "request-a", &a, &m));
+        assert!(!matches_assignment("agent-a", "request-b", &a, &m));
         let mut wrong = m.clone();
         wrong["membership"]["assignmentId"] = json!("other");
-        assert!(!matches_origin(
-            "agent-a",
-            "!a:test",
-            "request-a",
-            &a,
-            &wrong
-        ));
+        assert!(!matches_assignment("agent-a", "request-a", &a, &wrong));
+        let mut status = json!({"executions":[{"roomId":"!invited:x","eventId":"$original",
+            "agentId":"agent-a","state":"unknown","viewerCanReview":true}]});
+        assert!(reviewable_execution(&status,"!invited:x","$original","agent-a"));
+        assert!(!reviewable_execution(&status,"!other:x","$original","agent-a"));
+        assert!(!reviewable_execution(&status,"!invited:x","$other","agent-a"));
+        assert!(!reviewable_execution(&status,"!invited:x","$original","agent-b"));
+        status["executions"][0]["viewerCanReview"] = json!(false);
+        assert!(!reviewable_execution(&status,"!invited:x","$original","agent-a"));
     }
     #[test]
     fn history_identity_shape_and_allocation_are_checked_before_display() {
