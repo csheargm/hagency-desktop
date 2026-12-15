@@ -176,6 +176,15 @@ fn records(rows: &[Value], event: &str) -> String {
                 &[("state", state("replyState"))],
             ),
         ];
+        for (field, label) in [
+            ("createdAtMs", "Task recorded at {time}"),
+            ("startedAtMs", "Start recorded at {time}"),
+            ("completedAtMs", "End recorded at {time}"),
+        ] {
+            if let Some(time) = row[field].as_i64().and_then(chrono::DateTime::from_timestamp_millis) {
+                lines.push(crate::i18n::format(label, &[("time", time.to_rfc3339())]));
+            }
+        }
         if row["usage"].is_object() {
             let usage = &row["usage"];
             let amount = |key: &str| {
@@ -593,6 +602,16 @@ mod tests {
             "$original",
         );
         assert!(missing.contains("Do not assume the cost is zero"));
+    }
+    #[test]
+    fn review_shows_only_recorded_stages_of_the_original_event() {
+        let row = json!({"eventId":"$original","state":"unknown","createdAtMs":1000,"startedAtMs":2000,"completedAtMs":null});
+        let other = json!({"eventId":"$other","completedAtMs":3000});
+        let text = records(&[row, other], "$original");
+        assert!(text.contains("Task recorded at 1970-01-01T00:00:01+00:00"));
+        assert!(text.contains("Start recorded at 1970-01-01T00:00:02+00:00"));
+        assert!(!text.contains("End recorded at"));
+        assert!(text.contains("Unknown"));
     }
     fn fixture() -> (Cx, WorkReview) {
         fixture_with(crate::theme::Selection::default())
