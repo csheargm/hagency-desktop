@@ -3422,7 +3422,7 @@
   "Completed": "已完成",
   "Stopped": "已停止",
   "Run failed": "执行失败",
-  "The run went offline; check its result.": "运行已离线，结果需要核对。",
+  "Run outcome unknown. Review the original message and task records.": "执行结果未知，请核对原消息和任务记录。",
   "The Agent accepted this action.": "Agent 已接收此操作。",
   "The Agent queued the instruction for the next turn.": "Agent 已将指令加入下一轮。",
   "The runtime rejected this action.": "运行时拒绝了此操作。",

@@ -165,7 +165,7 @@ impl AgentRunCardRef {
             State::Completed => crate::i18n::tr("Completed"),
             State::Interrupted => crate::i18n::tr("Stopped"),
             State::Failed => crate::i18n::tr("Run failed"),
-            State::Unknown => crate::i18n::tr("The run went offline; check its result."),
+            State::Unknown => crate::i18n::tr("Run outcome unknown. Review the original message and task records."),
         };
         inner.view.label(cx, ids!(status)).set_text(cx, status);
         let preview = inner.view.html_or_plaintext(cx, ids!(preview));

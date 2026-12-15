@@ -3422,7 +3422,7 @@
   "Completed": "Completed",
   "Stopped": "Stopped",
   "Run failed": "Run failed",
-  "The run went offline; check its result.": "The run went offline; check its result.",
+  "Run outcome unknown. Review the original message and task records.": "Run outcome unknown. Review the original message and task records.",
   "The Agent accepted this action.": "The Agent accepted this action.",
   "The Agent queued the instruction for the next turn.": "The Agent queued the instruction for the next turn.",
   "The runtime rejected this action.": "The runtime rejected this action.",
