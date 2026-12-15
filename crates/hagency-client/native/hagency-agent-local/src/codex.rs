@@ -243,6 +243,9 @@ impl Profile {
                 hagency_platform::codex_process_home(&self.home)?.into_os_string(),
             ),
             ("CODEX_HOME".into(), self.codex_home.as_os_str().into()),
+            // Codex discovers system proxies even in a clean environment. The Room
+            // MCP server listens on IPv4 loopback and must be reached directly.
+            ("NO_PROXY".into(), "127.0.0.1".into()),
         ]);
         for name in ["PATH", "USER", "TMPDIR", "SystemRoot"] {
             if let Some(value) = std::env::var_os(name) {
@@ -2484,6 +2487,14 @@ mod tests {
             web_search: true,
         };
         profile.validate().unwrap();
+        let launch = profile.launch(&[]).unwrap();
+        assert_eq!(
+            launch
+                .environment
+                .get(std::ffi::OsStr::new("NO_PROXY"))
+                .map(|v| v.as_os_str()),
+            Some(std::ffi::OsStr::new("127.0.0.1"))
+        );
         let mut dedicated = profile.clone();
         dedicated.shared_auth = false;
         #[cfg(unix)]
