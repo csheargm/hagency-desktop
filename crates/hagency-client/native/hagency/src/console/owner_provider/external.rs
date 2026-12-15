@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 pub(crate) fn executable(kind: Kind) -> Result<PathBuf, ProviderError> {
     if kind == Kind::Codex {
-        return super::executable();
+        return super::installed_executable();
     }
     let binary_name = match kind {
         Kind::Antigravity => "agy",
@@ -55,6 +55,13 @@ pub(crate) fn executable(kind: Kind) -> Result<PathBuf, ProviderError> {
             _ => "codex_binary_unavailable",
         },
     ))
+}
+pub(crate) async fn execution_binary(kind: Kind) -> Result<PathBuf, ProviderError> {
+    if kind == Kind::Codex {
+        super::executable().await
+    } else {
+        executable(kind)
+    }
 }
 // Homebrew/npm launchers must resolve to the supervised native process.
 fn native_octos(path: &Path) -> Option<PathBuf> {

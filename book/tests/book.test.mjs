@@ -71,12 +71,20 @@ test('all built HTML pages exclude private test hostnames, local user paths and 
   }
 });
 
-test('4 Hagency modes, clickable 12-module architecture map, interactive ReactFlow islands, visible prose docs, and screenshots render cleanly', () => {
+test('What-is-Hagency -> 4 modes -> clickable 12-module architecture map narrative order, ReactFlow islands, prose docs, and screenshots render cleanly', () => {
   for (const lang of locales) {
     const cover = readPage(path.join(lang, 'index.html'));
     assert.ok(cover.includes('data-search-index='), `${lang} cover missing search index`);
-    assert.ok(cover.includes('modes-grid'), `${lang} cover missing 4 Hagency modes strip`);
-    assert.ok(cover.includes('data-arch-hub'), `${lang} cover missing clickable overall architecture map`);
+    const whatIsPos = cover.indexOf('data-whatis-hero');
+    const modesPos = cover.indexOf('id="hagency-modes"');
+    const archPos = cover.indexOf('id="overall-architecture"');
+    assert.ok(whatIsPos !== -1, `${lang} cover missing What-is-Hagency hero`);
+    assert.ok(modesPos !== -1, `${lang} cover missing 4 Hagency modes section`);
+    assert.ok(archPos !== -1, `${lang} cover missing overall architecture section`);
+    assert.ok(
+      whatIsPos < modesPos && modesPos < archPos,
+      `${lang} cover narrative order broken: expected What-is (${whatIsPos}) < Modes (${modesPos}) < Architecture (${archPos})`,
+    );
     const archNodeCount = (cover.match(/data-arch-node="/g) ?? []).length;
     assert.equal(archNodeCount, 12, `${lang} cover expected 12 clickable architecture nodes, got ${archNodeCount}`);
     assert.ok(cover.includes('data-flow-fallback="cover"'), `${lang} cover missing ScenarioFlow island`);

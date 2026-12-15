@@ -30,13 +30,39 @@ pub fn fetch_full_image_for_viewer(media_source: MediaSource) {
 /// Gets the image's file name and size in bytes from an event timeline item.
 pub fn get_image_name_and_filesize(event_tl_item: &EventTimelineItem) -> (String, u64) {
     if let Some(message) = event_tl_item.content().as_message() {
-        if let MessageType::Image(image_content) = message.msgtype() {
-            let name = image_content.filename().to_string();
-            let size = image_content.info.as_ref()
-                .and_then(|info| info.size)
-                .map_or(0, u64::from);
-            return (name, size);
+        match message.msgtype() {
+            MessageType::Image(image_content) => {
+                let name = image_content.filename().to_string();
+                let size = image_content
+                    .info
+                    .as_ref()
+                    .and_then(|info| info.size)
+                    .map_or(0, u64::from);
+                return (name, size);
+            }
+            MessageType::File(file_content) => {
+                let name = file_content.filename().to_string();
+                let size = file_content
+                    .info
+                    .as_ref()
+                    .and_then(|info| info.size)
+                    .map_or(0, u64::from);
+                return (name, size);
+            }
+            _ => {}
         }
+    }
+    if let matrix_sdk_ui::timeline::TimelineItemContent::MsgLike(msg_like) = event_tl_item.content()
+        && let matrix_sdk_ui::timeline::MsgLikeKind::Sticker(sticker) = &msg_like.kind
+    {
+        let content = sticker.content();
+        let name = if content.body.is_empty() {
+            "sticker".to_string()
+        } else {
+            content.body.clone()
+        };
+        let size = content.info.size.map_or(0, u64::from);
+        return (name, size);
     }
     ("Unknown Image".to_string(), 0)
 }

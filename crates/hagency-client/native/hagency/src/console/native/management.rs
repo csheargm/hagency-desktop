@@ -23,6 +23,11 @@ fn paginate_accounts(page:&mut service::AccountInventory,after:Option<&str>)->Re
 #[cfg(test)]
 mod account_page_tests {
     use super::*;
+    #[test]
+    fn locked_management_store_is_not_a_registry_handoff() {
+        let locked = store_error(hagency_store::Error::Locked);
+        assert_eq!((locked.status, locked.code.as_str()), (503, "management_unavailable"));
+    }
     fn page(ids:&[String])->service::AccountInventory {
         service::AccountInventory {protocol:service::PROTOCOL,observed_at_ms:1,account:None,resources:vec![],next_after:None,
             accounts:ids.iter().map(|id|service::AccountSummary {id:id.clone(),kind:"local_configuration",runtime:"octos".into(),state:"active".into(),ordinal:None,revision:None,profile:None,readiness:"unknown",identity_key:None,resource_count:0}).collect()}

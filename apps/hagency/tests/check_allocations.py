@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
-"""Run real shipped allocation helpers/subtrees in the pinned VM (not pixels)."""
+"""Run real shipped allocation helpers/subtrees in the pinned VM (not pixels).
+
+The whole shipped bundle is evaluated (check_agent_admission.prefix); the
+allocation page subtrees are drawn from their stable `if H.page == ...` anchors.
+"""
 import argparse
 import json
 from pathlib import Path
 import subprocess
-from check_agent_admission import PREFIX, APP
+from check_agent_admission import APP, LANGUAGES, prefix, page_slice
 
 
 def main():
@@ -14,9 +18,7 @@ def main():
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     src = (APP / 'bundle/main.splash').read_text()
-    helpers = src[src.index('A.allocations_enabled = fn('):src.index('A.agents_enabled = fn(')]
-    helpers+='\n'+'\n'.join(line for line in src.splitlines() if line.startswith(('A.name_not_applied = fn(', 'A.is_task_operation=fn(')))+'\n'
-    pages = src[src.index('        if H.page == "allocations" {'):src.index('        if H.page == "project_wizard" && A.projects_enabled()')]
+    pages = page_slice(src, '        if H.page == "allocations" {', '        if H.page == "project_wizard" && A.projects_enabled()')
     fixture = '''
 H.session={features:["project-allocation-review-v1"]}
 H.page="allocation_action" H.allocation_project="project" H.allocation_after=nil H.allocation_page=1 H.allocation_list=nil H.allocation_id="allocation" H.allocation_detail=nil H.allocation_confirmation="" H.allocation_from_inbox=false
@@ -39,11 +41,17 @@ assert(H.calls.len()==0)'''),
         'loading': ('H.busy=true', 'assert(has(A.t("Reading allocation records…","正在读取分配记录…")))\nassert(!button("allocation_refresh").enabled)'),
         'read_failure': ('', 'assert(has(A.t("The record could not be read. Refresh or recover the original saved request.","未能读取记录，请刷新或恢复原始保存的请求。")))'),
         'coordinator': ('H.allocation_detail=reply', '''assert(has("Project Alpha") && has("Owner workstation"))
-assert(has(A.t("Unknown","未知")+" / 700 token"))
+// Amounts are shown in millions (A.tokens); an unknown native balance stays "Unknown", never 0.
+assert(A.tokens(700)=="0.0007 M" && has(A.t("Unknown","未知")+" / 0.0007 M token"))
 assert(has(A.t("No applied native balance recorded","尚无已生效的原生余额记录")))
 assert(button("allocation_approve")!=nil && button("allocation_release")==nil)
+// Approving is one explicit click since its second confirmation was removed
+// (dcc506e8): it submits the decision bound to the request revision shown.
 button("allocation_approve").on_click()
-assert(H.allocation_confirmation=="approve" && H.calls.len()==0)'''),
+assert(H.allocation_confirmation=="" && H.calls.len()==1 && H.calls[0].service=="hagency.allocations.decide")
+assert(H.calls[0].args.expectedRevision==3 && H.calls[0].args.requestId=="request" && H.calls[0].args.approve)
+button("allocation_reject").on_click()
+assert(H.allocation_confirmation=="reject" && H.calls.len()==1)'''),
         'approve_exact_request_revision': ('H.allocation_detail=reply H.allocation_confirmation="approve"', '''button("allocation_confirm").on_click()
 assert(H.calls.len()==1 && H.calls[0].service=="hagency.allocations.decide")
 assert(H.calls[0].args.expectedRevision==3 && H.calls[0].args.requestId=="request" && H.calls[0].args.approve)
@@ -64,8 +72,9 @@ assert(H.calls.len()==0)'''),
         'saved_command_blocks_new': ('H.allocation_detail=reply H.command={commandId:"original"}', '''assert(button("allocation_approve")==nil)
 A.allocation_decide(true)
 assert(H.calls.len()==0 && H.command.commandId=="original")'''),
-        'release_blocked_retains_balance': ('H.allocation_detail=reply detail.allocation.state="release_blocked" detail.allocation.canDecide=false detail.request.canDecide=false detail.allocation.balance=balance detail.allocation.observedUsage={knownConsumedTokens:17 retainedTokensFloor:100 requiresReconciliation:true}', '''assert(has("100 token") && has("17 token"))
-assert(has(A.t("Retained tokens","保留 token")) && has(A.t("Known consumed","已知消耗")) && has(A.t("Retained lower bound","保留量下限")))
+        'release_blocked_retains_balance': ('H.allocation_detail=reply detail.allocation.state="release_blocked" detail.allocation.canDecide=false detail.request.canDecide=false detail.allocation.balance=balance detail.allocation.observedUsage={knownConsumedTokens:17 retainedTokensFloor:100 requiresReconciliation:true}', '''assert(A.tokens(100)=="0.0001 M" && A.tokens(17)=="0.000017 M")
+assert(has("0.0001 M token") && has("0.000017 M token"))
+assert(has(A.t("Retained tokens","保留 token")) && has(A.t("Server-confirmed consumption","服务端已确认消耗")) && has(A.t("Retained lower bound","保留量下限")))
 assert(has(A.t("Usage requires native reconciliation","用量需要原生核算")))
 assert(has(A.t("Release requires reconciliation","释放前需要核算")))'''),
         'expired_history': ('H.allocation_detail=reply detail.allocation.state="expired" detail.allocation.canDecide=false detail.request.canDecide=false', 'assert(has(A.t("Allocation expired","分配已过期")))\nassert(button("allocation_refresh")!=nil)'),
@@ -83,27 +92,27 @@ assert(H.allocation_page==2 && H.allocation_list==nil && H.command.commandId=="o
 assert(H.calls[0].service=="hagency.allocations.get" && H.calls[0].args.id=="allocation")'''),
     }
     results=[]
-    for lang in ['en','zh']:
+    bases={language:prefix(src,locale) for language,locale in LANGUAGES}
+    def run(name,script):
+        path=args.output/(name+'.splash');path.write_text(script)
+        result=subprocess.run([str(args.vm),'eval',str(path)],capture_output=True,text=True)
+        path.with_suffix('.log').write_text(result.stdout+result.stderr)
+        results.append({'case':name,'passed':result.returncode==0,'output':result.stdout+result.stderr})
+    for lang,_ in LANGUAGES:
         for name,(state,checks) in cases.items():
-            script=PREFIX+helpers+fixture
-            if lang=='zh': script+='A.t=fn(en,zh){return zh}\n'
+            script=bases[lang]+fixture
             script+=state+'\nlet root=View{'+pages+'}\ncollect(root)\n'+checks+'\n'
             script+='for id in ["execute","grant_approve","launch_agent","top_up"] {assert(button(id)==nil)}\ntrue\n'
-            path=args.output/(lang+'-'+name+'.splash');path.write_text(script)
-            result=subprocess.run([str(args.vm),'eval',str(path)],capture_output=True,text=True)
-            results.append({'case':lang+'-'+name,'passed':result.returncode==0,'output':result.stdout+result.stderr})
+            run(lang+'-'+name,script)
     # Real shipped retry handler preserves an unknown original, clears stale UI,
     # and uses the allocation's latest read only after a known native result.
-    retry=src[src.index('A.retry_command = fn('):src.index('A.enroll = fn(')]
+    # A.retry_command and A.recover_native are the shipped ones, evaluated in place.
     for error,cleared in [('management_outcome_unknown',False),('owner_authorization_required',False),('management_command_conflict',False),('allocation_exceeds_grant',True)]:
-        script=PREFIX+helpers+fixture+retry+'''H.allocation_detail=reply H.command={service:"hagency.allocations.decide" args:{commandId:"original" requestId:"request" expectedRevision:3 approve:true}}
+        script=bases['en']+fixture+'''H.allocation_detail=reply H.command={service:"hagency.allocations.decide" args:{commandId:"original" requestId:"request" expectedRevision:3 approve:true}}
 A.retry_command()
 '''+f'H.host_callback({{is_ok:false error:{json.dumps(error)}}})\nassert(H.allocation_detail==nil)\nassert((H.command==nil)=={str(cleared).lower()})\ntrue\n'
-        path=args.output/('retry-'+error+'.splash');path.write_text(script)
-        result=subprocess.run([str(args.vm),'eval',str(path)],capture_output=True,text=True)
-        results.append({'case':'retry-'+error,'passed':result.returncode==0,'output':result.stdout+result.stderr})
-    recovery=src[src.index('A.recover_native = fn('):src.index('A.saved_label = fn(')]
-    script=PREFIX+helpers+fixture+recovery+'''A.recover_native({commandId:"original" operation:"allocation_decide"})
+        run('retry-'+error,script)
+    script=bases['en']+fixture+'''A.recover_native({commandId:"original" operation:"allocation_decide"})
 assert(H.calls[0].service=="hagency.intent.retry" && H.calls[0].args.commandId=="original")
 H.callback({operation:"allocation_decide" data:{allocation:{id:"allocation" state:"released"}}})
 assert(H.ack=="original" && H.command==nil)
@@ -113,9 +122,7 @@ H.callback(reply)
 assert(H.allocation_detail.detail.allocation.id=="allocation")
 true
 '''
-    path=args.output/'recover-original.splash';path.write_text(script)
-    result=subprocess.run([str(args.vm),'eval',str(path)],capture_output=True,text=True)
-    results.append({'case':'recover-original','passed':result.returncode==0,'output':result.stdout+result.stderr})
+    run('recover-original',script)
     (args.output/'report.json').write_text(json.dumps(results,indent=2))
     bad=[v for v in results if not v['passed']]
     print(json.dumps({'passed':len(results)-len(bad),'failed':bad},indent=2))

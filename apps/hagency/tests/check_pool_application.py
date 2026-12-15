@@ -15,6 +15,7 @@ H.session={account:"@applicant:test" features:["resource-pool-agents-v1"]}
 H.page="pool_apply" H.calls=[] H.persisted="" H.ack=""
 let pool={id:"pool" label:"Codex" ownerMxid:"@owner:test" canRequest:true blockingReason:nil capabilities:["coding"] revision:7 grantRevision:1 publishedTokens:1000000 nativeAvailableTokens:nil}
 H.pool_draft={pool:pool name:"小蓝" description:"Assistant" capability:"coding" tokens:"8000000" roomCommand:"" roomId:"" review:false}
+let send_request=A.request
 A.request=fn(service,args,done){H.calls.push({service:service args:args}) H.callback=done}
 A.submit=fn(service,args){H.calls.push({service:service args:args})}
 A.acknowledge=fn(id){H.ack=id}
@@ -25,6 +26,17 @@ let collect=fn(value){if !value.is_object(){return} for i key child in value {bu
 '''
 
 CASES = {
+    "encrypted_room_disabled_keeps_the_same_request_for_retry": '''
+A.request=send_request
+H.pool_draft.tokens="1000" H.pool_draft.roomCommand="original-room" H.pool_draft.review=true
+A.pool_send_verified()
+assert(H.calls.len()==1 && H.calls[0].service=="hagency.pools.agents.room")
+H.host_callback({is_ok:false error:"shared_encryption_unavailable"})
+assert(H.notice==A.t("Ask your server admin to enable encrypted messages for pooled Agents, then try again.","请联系服务器管理员开启资源池 Agent 加密投递后重试。"))
+assert(!H.busy && H.pool_draft.roomId=="" && H.pool_draft.review && H.command==nil)
+A.pool_send_verified()
+assert(H.calls.len()==2 && H.calls[1].service=="hagency.pools.agents.room" && H.calls[1].args.commandId=="original-room")
+''',
     "recovery_explains_rooms_that_need_a_fresh_invitation": '''
 assert(A.pool_reinvite_notice({})=="")
 assert(A.pool_reinvite_notice({roomsRequiringReinvite:0})=="")

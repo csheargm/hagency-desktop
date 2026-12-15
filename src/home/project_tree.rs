@@ -266,6 +266,8 @@ pub struct ProjectTree {
     #[rust]
     rooms: Vec<TreeRoom>,
     #[rust]
+    room_index: HashMap<OwnedRoomId, usize>,
+    #[rust]
     rows: Vec<Row>,
     #[rust]
     expanded: HashSet<String>,
@@ -366,9 +368,10 @@ impl ProjectTree {
                 }
                 Some(Row::Invite(id)) => {
                     if let Some(room) = self
-                        .rooms
-                        .iter()
-                        .find(|room| room.invited && room.name.room_id() == &id)
+                        .room_index
+                        .get(&id)
+                        .and_then(|&index| self.rooms.get(index))
+                        .filter(|room| room.invited)
                         && get_client()
                             .and_then(|c| c.get_room(&id))
                             .is_some_and(|r| r.state() == matrix_sdk::RoomState::Invited)
@@ -382,7 +385,10 @@ impl ProjectTree {
                     }
                 }
                 Some(Row::Room(id)) => {
-                    if let Some(room) = self.rooms.iter().find(|room| room.name.room_id() == &id)
+                    if let Some(room) = self
+                        .room_index
+                        .get(&id)
+                        .and_then(|&index| self.rooms.get(index))
                         && get_client().and_then(|c| c.get_room(&id)).is_some_and(|r| {
                             r.state() == matrix_sdk::RoomState::Joined && !r.is_space()
                         })
@@ -406,6 +412,7 @@ impl ProjectTree {
         self.identity = None;
         self.error = None;
         self.rooms.clear();
+        self.room_index.clear();
         self.rows.clear();
         self.expanded.clear();
         self.query.clear();
@@ -545,6 +552,12 @@ impl ProjectTree {
         } else {
             Vec::new()
         };
+        self.room_index = self
+            .rooms
+            .iter()
+            .enumerate()
+            .map(|(index, room)| (room.name.room_id().clone(), index))
+            .collect();
         self.rows = workspace_rows(
             self.mode,
             self.snapshot
@@ -684,7 +697,9 @@ impl Widget for ProjectTree {
                     None
                 };
                 let room = if let Row::Room(id) | Row::Invite(id) = row {
-                    self.rooms.iter().find(|r| r.name.room_id() == id)
+                    self.room_index
+                        .get(id)
+                        .and_then(|&index| self.rooms.get(index))
                 } else {
                     None
                 };
@@ -719,11 +734,14 @@ impl Widget for ProjectTree {
                 item.navigation_bar_button(cx, ids!(disclosure))
                     .set_visible(cx, project.is_some());
                 let (unread, marked) = if let Some(p) = project {
-                    self.rooms
+                    p.rooms
                         .iter()
-                        .filter(|r| {
-                            !r.invited && !r.is_direct && p.rooms.contains(r.name.room_id())
+                        .filter_map(|room_id| {
+                            self.room_index
+                                .get(room_id)
+                                .and_then(|&index| self.rooms.get(index))
                         })
+                        .filter(|r| !r.invited && !r.is_direct)
                         .fold((0u64, false), |(n, m), r| {
                             (n.saturating_add(r.unread), m || r.marked)
                         })

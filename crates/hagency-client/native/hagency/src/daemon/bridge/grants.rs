@@ -51,7 +51,7 @@ impl OwnerOperation {
     // ambiguous transport failures still require their original receipt.
     #[cfg(any(unix, test))]
     pub(super) fn settled_prepare_denial(self, failure: &super::Failure) -> bool {
-        matches!(self, Self::PrepareGrant) && failure.status == 401
+        matches!(self, Self::PrepareGrant | Self::PrepareSuccessor) && failure.status == 401
             && matches!(failure.code.as_str(), "management_access_required" | "management_scope_changed")
     }
 

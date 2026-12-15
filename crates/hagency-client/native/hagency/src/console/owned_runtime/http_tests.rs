@@ -937,6 +937,9 @@ fn typed_http_runtime_intent_positive_restore_uses_isolated_fake_provider() {
             "--ignored",
             "--nocapture",
         ])
+        // The mock implements the dedicated profile. A developer or CI runner
+        // may already have a local Codex account, which selects shared auth.
+        .env("CODEX_HOME", root.join("unconfigured-codex"))
         .env("HAGENCY_CODEX_BINARY", &script)
         .env("HAGENCY_RESTORE_TEST_MARKER", &marker)
         .output()

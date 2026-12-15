@@ -76,14 +76,13 @@ async fn fixture_mode(rows:Vec<Value>,expired:bool,config:Value,resource:bool)->
     use std::os::unix::fs::PermissionsExt;
     let temp = hagency_platform::legacy_writer::test_support::initialized_tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
-    let paths = super::super::paths(
+    let paths = super::super::dedicated_fixture_paths(
         &root.join("state"),
         "https://server.example/",
         "https://server.example/auth/",
         "test-subject",
         "@owner:example",
-    )
-    .unwrap();
+    );
     let executable = root.join("fake-codex");
     if resource {std::fs::write(paths.home.join("resource-mode"),"").unwrap();}
     std::fs::write(
@@ -300,7 +299,7 @@ async fn idle_quota_probe_only_reads_metadata_and_drains_child_even_on_account_c
     for changed in [false,true] {
         let temp=hagency_platform::legacy_writer::test_support::initialized_tempdir().unwrap();
         let root=temp.path().canonicalize().unwrap();
-        let paths=super::super::paths(&root.join("state"),"https://server.example/","https://server.example/auth/","test-subject","@owner:example").unwrap();
+        let paths=super::super::dedicated_fixture_paths(&root.join("state"),"https://server.example/","https://server.example/auth/","test-subject","@owner:example");
         let executable=root.join("quota-fixture");
         let rows=vec![account("a@example.test"),usage("acct_original"),account("a@example.test"),usage(if changed {"acct_replacement"} else {"acct_original"}),account("a@example.test")];
         std::fs::write(paths.home.join("fixture.json"),serde_json::to_vec(&rows).unwrap()).unwrap();

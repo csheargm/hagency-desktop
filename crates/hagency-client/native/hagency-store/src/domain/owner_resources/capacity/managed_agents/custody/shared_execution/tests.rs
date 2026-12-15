@@ -116,3 +116,53 @@ fn shared_octos_root_has_a_distinct_closed_policy() {
     }
     assert_eq!(canonical::digest(&serde_json::to_value(&original).unwrap()).unwrap(), fixture["commandDigest"]);
 }
+
+#[test]
+fn shared_antigravity_root_policy_and_empty_reply_unknown_receipt_validate() {
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("management-shared-execution-v1.json")).unwrap();
+    let original: SharedRuntimeCommand = serde_json::from_value(fixture["command"].clone()).unwrap();
+    let mut agy = original.clone();
+    agy.version = 6;
+    agy.capability = SHARED_ANTIGRAVITY_CAPABILITY.into();
+    agy.policy = SHARED_ANTIGRAVITY_POLICY.into();
+    agy.validate(&agy.reserve_command.manager_mxid).unwrap();
+    assert_eq!(agy.runtime().unwrap(), "antigravity");
+    assert_eq!(
+        agy.execution_policy(false, None).unwrap(),
+        SHARED_ANTIGRAVITY_POLICY
+    );
+    assert_eq!(
+        agy.execution_policy(true, None).unwrap(),
+        "antigravity_text_live_web_v1"
+    );
+    assert_eq!(
+        agy.execution_policy(false, Some("standard")).unwrap(),
+        "antigravity_tools_standard_v1"
+    );
+    assert_eq!(
+        agy.execution_policy(true, Some("yolo")).unwrap(),
+        "antigravity_tools_yolo_web_v1"
+    );
+    assert!(agy.execution_policy(false, Some("arbitrary")).is_err());
+
+    let work_fixture: serde_json::Value =
+        serde_json::from_str(include_str!("management-shared-work-v1.json")).unwrap();
+    let work: SharedWorkItem = serde_json::from_value(work_fixture["work"].clone()).unwrap();
+    let mut receipt: SharedWorkReceipt =
+        serde_json::from_value(work_fixture["receipt"].clone()).unwrap();
+    // Completed with an empty body is rejected by wire validation.
+    use sha2::{Digest, Sha256};
+    receipt.state = "completed".into();
+    receipt.body = Some(String::new());
+    receipt.body_digest = Some(format!("{:x}", Sha256::digest(b"")));
+    assert!(receipt.validate_for(&work, &receipt.process_digest).is_err());
+    // Unknown with no body preserves complete terminal usage accounting.
+    receipt.state = "unknown".into();
+    receipt.body = None;
+    receipt.body_digest = None;
+    receipt.known_consumed_tokens = 17_258;
+    receipt.retained_tokens = Some(17_258);
+    receipt.usage_complete = true;
+    receipt.validate_for(&work, &receipt.process_digest).unwrap();
+}

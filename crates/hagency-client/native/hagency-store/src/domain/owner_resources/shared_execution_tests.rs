@@ -693,3 +693,200 @@ async fn shared_execution_wall_clock_only_shortens_a_start() {
     assert!(deliver(Instant::now() + Duration::from_secs(25)).is_err());
     f.registry.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn shared_antigravity_session_reuses_workspace_scope_across_turns_and_isolates_conversations() {
+    use sha2::{Digest, Sha256};
+
+    async fn antigravity_fixture() -> Fixture {
+        let temp = tempfile::tempdir().unwrap();
+        let registry = OwnerResourceRegistry::open_root(&temp.path().join("owner")).unwrap();
+        let profile = authority('a');
+        let provider = VerifiedProviderAccount::new(
+            "antigravity",
+            "https://provider.test",
+            "agy-quota-account-fixture",
+            Instant::now() + Duration::from_secs(60),
+        )
+        .unwrap();
+        let resource = registry
+            .prepare_enrollment(
+                profile.clone(),
+                "enroll_agy".into(),
+                provider,
+                "gemini-4-neon".into(),
+                Some("high".into()),
+                1000,
+                Instant::now() + Duration::from_secs(60),
+            )
+            .unwrap()
+            .approve()
+            .await
+            .unwrap()
+            .resource_id;
+        let grant = grant(&registry, &profile, &resource, "parent", 700)
+            .await
+            .unwrap();
+        let project = super::command(&grant, "project", 400);
+        let receipt = apply(&registry, &profile, project.clone()).await;
+        Fixture {
+            _temp: temp,
+            registry,
+            profile,
+            resource,
+            grant,
+            project,
+            receipt,
+        }
+    }
+
+    let f1 = antigravity_fixture().await;
+    let f2 = antigravity_fixture().await;
+    assert_eq!(f1.resource, f2.resource);
+    assert_eq!(f1.grant.resource_revision, f2.grant.resource_revision);
+
+    let reserve_command1 = agent(&f1, "agy_shared", 150);
+    let reserve_command2 = agent(&f2, "agy_shared", 150);
+    let saved1 = reserve(&f1, reserve_command1.clone()).await;
+    let saved2 = reserve(&f2, reserve_command2.clone()).await;
+    assert_eq!(saved1.state, "reserved", "{:?}", saved1.reason);
+    assert_eq!(saved2.state, "reserved", "{:?}", saved2.reason);
+    let now = graphs::now_ms().unwrap();
+    let make_cmd = |command_id: &str,
+                    reserve_command: &ManagedAgentReserveCommand,
+                    saved: &ManagedAgentReservationReceipt| SharedRuntimeCommand {
+        version: 6,
+        capability: SHARED_ANTIGRAVITY_CAPABILITY.into(),
+        operation: "agent.execution.provision".into(),
+        command_id: command_id.into(),
+        assignment_id: "agy_assignment".into(),
+        assignment_generation: 1,
+        agent_reservation_id: saved.agent_reservation_id.clone().unwrap(),
+        reserve_command_digest: digest(reserve_command),
+        reserve_receipt_digest: digest(saved),
+        reserve_command: reserve_command.clone(),
+        policy: SHARED_ANTIGRAVITY_POLICY.into(),
+        issued_at_ms: now,
+        expires_at_ms: now + 30_000,
+    };
+    let c1 = make_cmd("agy_cmd_1", &reserve_command1, &saved1);
+    let c2 = make_cmd("agy_cmd_2", &reserve_command2, &saved2);
+    let SharedRuntimeClaim::Issued(custody1) = f1
+        .registry
+        .claim_shared_runtime(proof(&f1, c1.clone()))
+        .await
+        .unwrap()
+    else {
+        panic!("expected fresh custody for c1");
+    };
+    let SharedRuntimeClaim::Issued(custody2) = f2
+        .registry
+        .claim_shared_runtime(proof(&f2, c2.clone()))
+        .await
+        .unwrap()
+    else {
+        panic!("expected fresh custody for c2");
+    };
+    let route_for = |cmd: &SharedRuntimeCommand,
+                     room_id: &str,
+                     requester: &str,
+                     event_id: &str,
+                     thread_root: &str| SharedSessionRoute {
+        version: 1,
+        runtime_command_id: cmd.command_id.clone(),
+        runtime_command_digest: digest(cmd),
+        assignment_id: cmd.assignment_id.clone(),
+        event_id: event_id.into(),
+        body_digest: format!("{:x}", Sha256::digest(event_id.as_bytes())),
+        room_id: room_id.into(),
+        requester_mxid: requester.into(),
+        thread_root: thread_root.into(),
+        room_binding: None,
+        encrypted: true,
+        native_context_version: None,
+    };
+    let settings = "c".repeat(64);
+    let other_settings = "d".repeat(64);
+
+    // Unrouted bootstrap uses the command digest and reports no route room.
+    let bootstrap = custody1
+        .prepare_antigravity_session(None, settings.clone())
+        .unwrap();
+    assert_eq!(bootstrap.storage_scope(), digest(&c1));
+    assert_eq!(bootstrap.route_room(), None);
+
+    // Two separate turns (different command_ids and event_ids) in the same room
+    // for the same requester must map to the exact same workspace scope.
+    let turn1 = custody1
+        .prepare_antigravity_session(
+            Some(route_for(&c1, "!room:a.test", "@alice:a.test", "$ev1", "$ev1")),
+            settings.clone(),
+        )
+        .unwrap();
+    let turn2 = custody2
+        .prepare_antigravity_session(
+            Some(route_for(&c2, "!room:a.test", "@alice:a.test", "$ev2", "$ev2")),
+            settings.clone(),
+        )
+        .unwrap();
+    assert_eq!(turn1.route_room(), Some("!room:a.test"));
+    assert_eq!(turn1.storage_scope(), turn2.storage_scope());
+    assert_ne!(turn1.storage_scope(), bootstrap.storage_scope());
+
+    // Two replies inside the same Matrix thread reuse one thread-scoped workspace,
+    // separate from flat room messages.
+    let thread_turn1 = custody1
+        .prepare_antigravity_session(
+            Some(route_for(&c1, "!room:a.test", "@alice:a.test", "$r1", "$thread1")),
+            settings.clone(),
+        )
+        .unwrap();
+    let thread_turn2 = custody2
+        .prepare_antigravity_session(
+            Some(route_for(&c2, "!room:a.test", "@alice:a.test", "$r2", "$thread1")),
+            settings.clone(),
+        )
+        .unwrap();
+    assert_eq!(thread_turn1.storage_scope(), thread_turn2.storage_scope());
+    assert_ne!(thread_turn1.storage_scope(), turn1.storage_scope());
+
+    // Distinct requesters, rooms, and settings remain strictly isolated.
+    let other_requester = custody2
+        .prepare_antigravity_session(
+            Some(route_for(&c2, "!room:a.test", "@bob:a.test", "$ev3", "$ev3")),
+            settings.clone(),
+        )
+        .unwrap();
+    assert_ne!(other_requester.storage_scope(), turn1.storage_scope());
+
+    let other_room = custody2
+        .prepare_antigravity_session(
+            Some(route_for(&c2, "!other:a.test", "@alice:a.test", "$ev4", "$ev4")),
+            settings.clone(),
+        )
+        .unwrap();
+    assert_ne!(other_room.storage_scope(), turn1.storage_scope());
+
+    let changed_settings = custody2
+        .prepare_antigravity_session(
+            Some(route_for(&c2, "!room:a.test", "@alice:a.test", "$ev5", "$ev5")),
+            other_settings,
+        )
+        .unwrap();
+    assert_ne!(changed_settings.storage_scope(), turn1.storage_scope());
+
+    // A route belonging to a different command is refused.
+    assert!(
+        custody2
+            .prepare_antigravity_session(
+                Some(route_for(&c1, "!room:a.test", "@alice:a.test", "$ev1", "$ev1")),
+                settings,
+            )
+            .is_err()
+    );
+
+    drop(custody1);
+    drop(custody2);
+    f1.registry.shutdown().await.unwrap();
+    f2.registry.shutdown().await.unwrap();
+}

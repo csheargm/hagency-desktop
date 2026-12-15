@@ -65,11 +65,14 @@ mod enabled {
         fn can_recover(&self) -> bool {
             self.idle()
                 && match &self.phase {
-                    Phase::Failed(_) => true,
+                    Phase::Failed(code) => !setup_refused_before_registration(code),
                     Phase::Progress(p) => p.state != "active",
                     _ => false,
                 }
         }
+    }
+    fn setup_refused_before_registration(code: &str) -> bool {
+        matches!(code, "owner_resource_registry_busy" | "native_owner_root_busy")
     }
     fn message(code: &str) -> &'static str {
         if let Some(message)=crate::host::hagency::errors::message(code){return message;}
@@ -117,6 +120,7 @@ mod enabled {
         match phase {
             Phase::Progress(progress) => serde_json::to_string(&progress)
                 .map_err(|_| "management_outcome_unknown".to_owned()),
+            Phase::Failed(code) if setup_refused_before_registration(&code) => Err(code),
             Phase::Failed(code) => Ok(json!({"state":"outcome_unknown","reason":code}).to_string()),
             _ => Ok(json!({"state":"review_closed"}).to_string()),
         }
@@ -417,6 +421,15 @@ mod enabled {
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[test]
+        fn locked_device_setup_closes_as_a_pre_registration_refusal() {
+            for code in ["owner_resource_registry_busy", "native_owner_root_busy"] {
+                assert_eq!(close_reply(Phase::Failed(code.into()), false, true), Err(code.into()));
+                assert!(crate::host::hagency::errors::message(code).is_some());
+            }
+            let unknown = close_reply(Phase::Failed("management_outcome_unknown".into()), false, true).unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&unknown).unwrap()["state"], "outcome_unknown");
+        }
         #[test]
         fn device_setup_preview_has_only_current_identity_and_no_quota() {
             let context = DeviceSetupContext {

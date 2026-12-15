@@ -573,8 +573,13 @@ script_mod! {
     }
     mod.widgets.MiniAppMessage = mod.widgets.Message {}
 
+    // Shared heap sizing objects for image thumbnails in chat timelines.
+    // Mutated in place by `AppPreferences::on_thumbnail_max_height_changed`.
+    mod.widgets.IMG_MSG_FIT = Fit{max: FitBound.Abs(112.0)}
+    mod.widgets.IMG_MSG_WIDTH_FILL = Fill{max: 168.0}
+
     let MobileImageContent = View {
-        width: 240 height: Fit flow: Down spacing: 4
+        width: 260 height: Fit flow: Down spacing: 4
         username_view := View {
             width: Fill height: Fit flow: Right
             username := Label {
@@ -590,7 +595,10 @@ script_mod! {
                 caption := HtmlOrPlaintext { selectable: true }
             }
             image := TextOrImage {
-                image_view +: {image +: {height: Fit{max: FitBound.Abs(280.0)}}}
+                image_view +: { image +: {
+                    width: (mod.widgets.IMG_MSG_WIDTH_FILL)
+                    height: (mod.widgets.IMG_MSG_FIT)
+                } }
             }
         }
         download_section := mod.widgets.MessageDownloadSection {}
@@ -620,7 +628,17 @@ script_mod! {
         body := View {
             width: Fill height: Fit flow: Right spacing: 10 padding: Inset{left: 12 right: 12 top: 8 bottom: 8}
             View {width: Fill height: 1}
-            content := MobileImageContent {username_view.visible: false}
+            content := MobileImageContent {
+                align: Align{x: 1.0}
+                username_view.visible: false
+                message +: {
+                    align: Align{x: 1.0}
+                    image +: {
+                        align: Align{x: 1.0}
+                        image_view +: { align: Align{x: 1.0} }
+                    }
+                }
+            }
             profile := MobileMessageProfile {}
         }
     }
@@ -630,7 +648,18 @@ script_mod! {
             width: Fill height: Fit flow: Right spacing: 10
             padding: Inset{top: 0, bottom: 10, left: (1.5 * mod.widgets.RINX_GUTTER), right: (1.5 * mod.widgets.RINX_GUTTER)}
             View {width: Fill height: 1}
-            content := MobileImageContent {margin: Inset{top: 4.5} username_view.visible: false}
+            content := MobileImageContent {
+                margin: Inset{top: 4.5}
+                align: Align{x: 1.0}
+                username_view.visible: false
+                message +: {
+                    align: Align{x: 1.0}
+                    image +: {
+                        align: Align{x: 1.0}
+                        image_view +: { align: Align{x: 1.0} }
+                    }
+                }
+            }
             profile := OwnMessageProfile {}
         }
     }
@@ -701,12 +730,6 @@ script_mod! {
         }
     }
 
-    // A single shared object on the script heap of type `Size::Fit{max: ...}`,
-    // which is used for the max image thumbnail height for every `Image` widget
-    // within a message widget.
-    // Also see: `AppPreferences::on_thumbnail_max_height_changed`).
-    mod.widgets.IMG_MSG_FIT = Fit{max: FitBound.Abs(300.0)}
-
     // The view used for each static image-based message event in a room's timeline.
     // This excludes stickers and other animated GIFs, video clips, audio clips, etc.
     mod.widgets.ImageMessage = mod.widgets.Message {
@@ -723,6 +746,7 @@ script_mod! {
                     }
                     image := TextOrImage {
                         image_view +: { image +: {
+                            width: (mod.widgets.IMG_MSG_WIDTH_FILL)
                             height: (mod.widgets.IMG_MSG_FIT)
                         } }
                     }
@@ -760,6 +784,7 @@ script_mod! {
                     }
                     image := TextOrImage {
                         image_view +: { image +: {
+                            width: (mod.widgets.IMG_MSG_WIDTH_FILL)
                             height: (mod.widgets.IMG_MSG_FIT)
                         } }
                     }
@@ -1196,8 +1221,13 @@ impl Widget for ChatTimeline {
 struct ReadReceiptState {
     timer: Timer,
     /// Whether the pending timer came from direct user input (`true`)
-    /// or programmatic movement (`false`). We only send read receipts if true.
+    /// or programmatic movement (`false`).
     from_user_input: bool,
+    /// What made an automatic (non-user) pending timer start, if it did.
+    /// Programmatic movement alone never sends receipts; only these triggers do.
+    automatic: Option<AutoReadTrigger>,
+    /// Decides when the visible messages count as read without direct interaction.
+    auto: AutoReadState,
     /// The timeline's `user_scroll_travel` when the timer was started.
     user_scroll_travel_at_timer_start: f64,
     /// The timeline's `user_scroll_travel` when we last sampled it.
@@ -1215,9 +1245,31 @@ impl ReadReceiptState {
         cx.stop_timer(self.timer);
         self.timer = cx.start_timeout(READ_RECEIPT_SEND_DELAY);
         self.from_user_input = true;
+        self.automatic = None;
         if !was_already_pending {
             self.user_scroll_travel_at_timer_start = portal_list.user_scroll_travel();
         }
+    }
+
+    /// Starts the read receipt timer for an automatic trigger, see [`AutoReadState`].
+    ///
+    /// A pending user interaction keeps its own send and scroll travel baseline;
+    /// its timer only restarts, as a timer this widget missed would otherwise stay pending.
+    fn start_auto_timer(&mut self, cx: &mut Cx, portal_list: &PortalListRef, trigger: AutoReadTrigger) {
+        cx.stop_timer(self.timer);
+        self.timer = cx.start_timeout(READ_RECEIPT_SEND_DELAY);
+        if self.from_user_input {
+            return;
+        }
+        if self.automatic.is_none() {
+            self.user_scroll_travel_at_timer_start = portal_list.user_scroll_travel();
+        }
+        self.automatic = Some(self.automatic.unwrap_or_default().merge(trigger));
+    }
+
+    /// Whether a read receipt send is waiting for its timer.
+    fn has_pending_send(&self) -> bool {
+        !self.timer.is_empty() && (self.from_user_input || self.automatic.is_some())
     }
 
     /// Cancels any pending read receipt send.
@@ -1230,6 +1282,7 @@ impl ReadReceiptState {
     fn clear(&mut self) {
         self.timer = Timer::empty();
         self.from_user_input = false;
+        self.automatic = None;
     }
 
     /// Reacts to the timeline having scrolled, based on whether the user
@@ -1248,9 +1301,11 @@ impl ReadReceiptState {
             // Scrolling up to earlier messages doesn't mean the user read them!
             // they might've just been scrolling up to find an old message quickly.
             self.cancel_timer(cx);
+            self.auto.on_history_view();
         }
         else if did_scroll_down {
             self.start_timer(cx, portal_list);
+            self.auto.on_user_returned();
         }
         // If this movement wasn't from a user interaction, restart the timer
         // unless we're at the bottom of a room where new messages are being appended.
@@ -1262,20 +1317,202 @@ impl ReadReceiptState {
 
     /// If this is a timer event, clears the pending send and returns whether
     /// read receipts should actually be sent for the currently-visible events.
-    fn should_send_on_timer_event(&mut self, event: &Event, portal_list: &PortalListRef) -> bool {
-        if self.timer.is_event(event).is_none() {
-            return false;
-        }
-        let from_user_input = self.from_user_input;
+    ///
+    /// An automatic send is returned as such, so the caller can check that
+    /// the conditions for it still hold.
+    fn should_send_on_timer_event(&mut self, event: &Event, portal_list: &PortalListRef) -> Option<ReceiptSendReason> {
+        self.timer.is_event(event)?;
+        let reason = if self.from_user_input {
+            Some(ReceiptSendReason::UserInput)
+        } else {
+            self.automatic.map(ReceiptSendReason::Automatic)
+        };
         let did_scroll_up = portal_list.user_scroll_travel() > self.user_scroll_travel_at_timer_start;
         self.clear();
-        from_user_input && !did_scroll_up
+        reason.filter(|_| !did_scroll_up)
     }
 
     /// Reads the last user scroll travel when a new timeline is first shown.
     fn on_timeline_shown(&mut self, portal_list: &PortalListRef) {
         self.last_user_scroll_travel = portal_list.user_scroll_travel();
         self.last_drawn_position = (portal_list.first_id(), portal_list.scroll_position());
+        self.auto.on_shown();
+    }
+}
+
+/// Why a read receipt timer fired with receipts to send.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReceiptSendReason {
+    UserInput,
+    Automatic(AutoReadTrigger),
+}
+
+/// What asks for the visible messages to be marked as read without a direct interaction.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum AutoReadTrigger {
+    #[default]
+    None,
+    /// New messages arrived; they count as read only while the view is at the bottom.
+    NewItems,
+    /// The timeline was opened; whatever it shows first counts as read.
+    Opened,
+}
+
+impl AutoReadTrigger {
+    /// Combines two pending triggers, keeping the less restrictive one.
+    fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Opened, _) | (_, Self::Opened) => Self::Opened,
+            (Self::NewItems, _) | (_, Self::NewItems) => Self::NewItems,
+            _ => Self::None,
+        }
+    }
+}
+
+/// What the timeline looks like at the moment an automatic read receipt is considered.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct AutoReadView {
+    /// The user only marks rooms as read by hand.
+    manual: bool,
+    /// Something covers the messages or moves them: a pane, menu or modal,
+    /// a jump or search through history, or the room isn't the selected one.
+    blocked: bool,
+    /// This timeline's own items have been laid out and at least one is visible.
+    has_visible_items: bool,
+    /// The newest message is in view.
+    at_end: bool,
+}
+
+/// Marks a timeline as read when the user is plainly looking at it: when it opens
+/// and when new messages arrive at its bottom, but only while the window has focus.
+///
+/// Every decision is made after a draw of this timeline, so a receipt never
+/// relies on another room's layout or on a timeline that isn't loaded yet.
+struct AutoReadState {
+    /// Whether the window showing this timeline has focus.
+    window_focused: bool,
+    /// The pending automatic trigger, kept until a draw can act on it.
+    trigger: AutoReadTrigger,
+    /// The user (or a jump) moved to earlier messages; this suppresses automatic
+    /// receipts until the user scrolls back down or clicks the messages.
+    viewing_history: bool,
+    /// The last draw showed this timeline's items, unobstructed, in a focused window,
+    /// and no messages have arrived since. Only then may hiding it send receipts.
+    seen_at_last_draw: bool,
+}
+
+impl Default for AutoReadState {
+    fn default() -> Self {
+        // Focus events only arrive on a change, so assume focus until told otherwise.
+        Self { window_focused: true, trigger: AutoReadTrigger::None, viewing_history: false, seen_at_last_draw: false }
+    }
+}
+
+impl AutoReadState {
+    /// The timeline was shown (opened, or switched to).
+    fn on_shown(&mut self) {
+        self.trigger = AutoReadTrigger::Opened;
+        self.viewing_history = false;
+        self.seen_at_last_draw = false;
+    }
+
+    /// The timeline was hidden; nothing carries over to the next one.
+    fn on_hidden(&mut self) {
+        self.trigger = AutoReadTrigger::None;
+        self.viewing_history = false;
+        self.seen_at_last_draw = false;
+    }
+
+    /// New messages were appended to the timeline.
+    fn on_new_items(&mut self) {
+        self.trigger = self.trigger.merge(AutoReadTrigger::NewItems);
+        self.seen_at_last_draw = false;
+    }
+
+    /// The user scrolled up, or the view jumped to an earlier message.
+    fn on_history_view(&mut self) {
+        self.viewing_history = true;
+    }
+
+    /// The user scrolled down or clicked the messages.
+    fn on_user_returned(&mut self) {
+        self.viewing_history = false;
+    }
+
+    /// Updates the window focus from `event`; returns `true` if focus came back
+    /// while an automatic receipt is still waiting, so the caller should redraw.
+    fn on_window_event(&mut self, event: &Event, own_window: Option<WindowId>) -> bool {
+        let was_focused = self.window_focused;
+        self.window_focused = window_focus_after(event, own_window, was_focused);
+        !was_focused && self.window_focused && self.trigger != AutoReadTrigger::None
+    }
+
+    /// Whether an automatic receipt may be sent now, given the view.
+    fn may_send(&self, view: AutoReadView) -> bool {
+        !view.manual && self.window_focused && !view.blocked && !self.viewing_history
+    }
+
+    /// Considers the pending trigger after a draw of this timeline.
+    /// Returns the trigger to schedule a receipt for, consuming it.
+    fn on_drawn(&mut self, view: AutoReadView) -> Option<AutoReadTrigger> {
+        self.seen_at_last_draw = view.has_visible_items && self.may_send(view);
+        if view.manual {
+            self.trigger = AutoReadTrigger::None;
+            return None;
+        }
+        let trigger = self.trigger;
+        let ready = match trigger {
+            AutoReadTrigger::None => false,
+            AutoReadTrigger::NewItems => view.at_end,
+            AutoReadTrigger::Opened => true,
+        };
+        if !ready || !view.has_visible_items || !self.may_send(view) {
+            return None;
+        }
+        self.trigger = AutoReadTrigger::None;
+        Some(trigger)
+    }
+
+    /// A timer for an automatic receipt fired but the receipt couldn't be sent;
+    /// keep its trigger for the next draw.
+    fn on_auto_send_deferred(&mut self, trigger: AutoReadTrigger) {
+        self.trigger = self.trigger.merge(trigger);
+    }
+
+    /// Whether to send the receipts for the visible messages right before
+    /// this timeline is hidden, so a quick switch doesn't lose them:
+    /// a send was still waiting for its timer, or the user was looking at the bottom.
+    fn should_flush_on_hide(&self, view: AutoReadView, send_pending: bool) -> bool {
+        self.seen_at_last_draw
+            && view.has_visible_items
+            && self.may_send(view)
+            && (send_pending || view.at_end)
+    }
+}
+
+/// Whether the room `room_id` is the one in view, given the app's selection and layout.
+///
+/// On desktop, another top-level tab (Contacts, Moments, Settings, ...) covers the chat
+/// pane, so Home or a Space must be selected too. On mobile, a room opened from any tab
+/// is pushed onto the navigation stack without changing the selected tab, and going
+/// back changes the selected room, so the selected room alone tells.
+fn room_in_view(app: &crate::app::AppState, room_id: Option<&OwnedRoomId>, desktop: bool) -> bool {
+    use crate::home::navigation_tab_bar::SelectedTab;
+    app.selected_room.as_ref().is_some_and(|r| Some(r.room_id()) == room_id)
+        && (!desktop || matches!(app.selected_tab, SelectedTab::Home | SelectedTab::Space { .. }))
+}
+
+/// Returns whether the window showing a timeline has focus after `event`.
+///
+/// `own_window` is that window, if known yet; until then, any window counts.
+fn window_focus_after(event: &Event, own_window: Option<WindowId>, focused: bool) -> bool {
+    let is_own = |id: &WindowId| own_window.is_none_or(|own| own == *id);
+    match event {
+        Event::WindowGotFocus(id) => is_own(id),
+        Event::WindowLostFocus(id) if is_own(id) => false,
+        Event::Foreground => true,
+        Event::Background => false,
+        _ => focused,
     }
 }
 
@@ -1408,6 +1645,13 @@ impl ScriptHook for RoomScreen {
 impl Widget for RoomScreen {
     // Handle events and actions for the RoomScreen widget and its inner Timeline view.
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, _scope: &mut Scope) {
+        if matches!(event, Event::WindowGotFocus(_) | Event::WindowLostFocus(_) | Event::Foreground | Event::Background) {
+            let own_window = self.cached_refs.as_ref().and_then(|refs| cx.get_window_id_of(&refs.portal_list.area()));
+            // Focus came back to a timeline with messages it has yet to mark as read.
+            if self.read_receipt_state.auto.on_window_event(event, own_window) {
+                self.redraw(cx);
+            }
+        }
         // Skip event handling if this RoomScreen is uninitialized (a background dock tab after dock restore).
         if self.tl_state.is_none() && self.room_name_id.is_none() {
             return;
@@ -1500,14 +1744,28 @@ impl Widget for RoomScreen {
             && cx.is_scrolling_allowed_within(&portal_list.area())
         {
             self.read_receipt_state.start_timer(cx, &portal_list);
+            // Clicking the messages means the user is reading what they show.
+            if !matches!(event, Event::Scroll(_)) {
+                self.read_receipt_state.auto.on_user_returned();
+            }
         }
-        // we wanna make sure to check that direct user input occurred to avoid
-        // sending read receipts for auto-tailed messages that appeared on screen
-        // but that the user may not have necessarily seen.
-        if self.read_receipt_state.should_send_on_timer_event(event, &portal_list)
-            && !loading_pane.is_currently_shown(cx)
-        {
-            self.send_read_receipts_for_visible_events(cx, &portal_list);
+        // Programmatic movement alone (e.g. auto-tailing new messages) never sends receipts:
+        // only direct user input does, or an automatic trigger whose conditions still hold.
+        match self.read_receipt_state.should_send_on_timer_event(event, &portal_list) {
+            Some(ReceiptSendReason::UserInput) if !loading_pane.is_currently_shown(cx) => {
+                self.send_read_receipts_for_visible_events(cx, &portal_list);
+            }
+            Some(ReceiptSendReason::Automatic(trigger)) => {
+                let selected = self.shows_selected_room(cx, _scope);
+                let view = self.auto_read_view(cx, &portal_list, selected);
+                let at_bottom_if_needed = trigger != AutoReadTrigger::NewItems || view.at_end;
+                if view.has_visible_items && at_bottom_if_needed && self.read_receipt_state.auto.may_send(view) {
+                    self.send_read_receipts_for_visible_events(cx, &portal_list);
+                } else {
+                    self.read_receipt_state.auto.on_auto_send_deferred(trigger);
+                }
+            }
+            _ => {}
         }
 
         // If pagination has completed, we wait for a bit to ensure that the new events get delivered to this timeline.
@@ -1615,17 +1873,24 @@ impl Widget for RoomScreen {
                     );
                 }
 
-                // Handle an image within the message being clicked.
+                // Handle an image or undownloaded image card within the message being clicked.
                 let content_message = wr.text_or_image(cx, ids!(content.message.image));
-                if let TextOrImageAction::Clicked(mxc_uri) = actions.find_widget_action(content_message.widget_uid()).cast() {
-                    let texture = content_message.get_texture(cx);
-                    self.handle_image_click(
-                        cx,
-                        mxc_uri,
-                        texture,
-                        index,
-                    );
-                    continue;
+                match actions.find_widget_action(content_message.widget_uid()).cast() {
+                    TextOrImageAction::Clicked(mxc_uri) => {
+                        let texture = content_message.get_texture(cx);
+                        self.handle_image_click(
+                            cx,
+                            mxc_uri,
+                            texture,
+                            index,
+                        );
+                        continue;
+                    }
+                    TextOrImageAction::LoadRequested(media_source) => {
+                        self.load_image_in_place(cx, &portal_list, media_source, Some(index));
+                        continue;
+                    }
+                    TextOrImageAction::None => {}
                 }
 
                 // Handle the invite_user_button (in a SmallStateEvent) being clicked.
@@ -1695,6 +1960,16 @@ impl Widget for RoomScreen {
                 if matches!(action.downcast_ref::<crate::agent_access::AgentAccessAction>(), Some(crate::agent_access::AgentAccessAction::Changed)) {
                     if let Some(tl)=self.tl_state.as_mut() {tl.profile_drawn_since_last_update.clear();tl.content_drawn_since_last_update.clear();}
                     self.view.redraw(cx);
+                }
+                if matches!(
+                    action.downcast_ref::<crate::settings::app_preferences::AppPreferencesAction>(),
+                    Some(crate::settings::app_preferences::AppPreferencesAction::AutoDownloadImagesChanged(_))
+                ) {
+                    if let Some(tl) = self.tl_state.as_mut() {
+                        tl.content_drawn_since_last_update.clear();
+                    }
+                    timeline_state_store::clear_drawn_content_for_all_stored();
+                    portal_list.redraw(cx);
                 }
                 #[cfg(feature = "agent_chat")]
                 if let Some(changed) = action.downcast_ref::<crate::agent_access::room_roster::RoomRosterChanged>()
@@ -2101,6 +2376,7 @@ impl Widget for RoomScreen {
                                                 &self.pinned_events,
                                                 &tl_state.pending_downloads,
                                                 &tl_state.expanded_reply_previews,
+                                                &tl_state.explicitly_requested_images,
                                                 #[cfg(feature = "agent_chat")]
                                                 &mut tl_state.agent_chat_approvals,
                                                 is_newest_sent,
@@ -2286,6 +2562,12 @@ impl Widget for RoomScreen {
         if drew_timeline {
             self.read_receipt_state.handle_scroll(cx, &list);
             jump_to_bottom_button.update_visibility_after_draw(cx, &list);
+            // Only now is the list laid out for this timeline's own items.
+            let selected = self.shows_selected_room(cx, scope);
+            let view = self.auto_read_view(cx, &list, selected);
+            if let Some(trigger) = self.read_receipt_state.auto.on_drawn(view) {
+                self.read_receipt_state.start_auto_timer(cx, &list, trigger);
+            }
         }
 
         // Arm (or re-arm) the timer for the earliest live approval card just drawn.
@@ -2402,6 +2684,7 @@ impl RoomScreen {
         let mut identity_resets = None;
         let mut jump_to_read_receipt = None;
         let mut num_updates = 0;
+        let mut appended = false;
         while let Ok(update) = tl.update_receiver.try_recv() {
             num_updates += 1;
             let update = match update {
@@ -2568,6 +2851,7 @@ impl RoomScreen {
                         portal_list.position_of_item(cx, last_id).is_some_and(|pos| pos < list_height)
                     );
                     if is_append {
+                        appended = true;
                         if bottom_was_visible {
                             portal_list.smooth_scroll_to_end(cx, SCROLL_TO_BOTTOM_SPEED, None);
                         }
@@ -2974,6 +3258,9 @@ impl RoomScreen {
             (tl.index_of_last_own_sent, tl.index_of_first_own_failed) =
                 own_send_indices(&tl.items, tl.kind.thread_root_event_id().is_none());
         }
+        if appended {
+            self.read_receipt_state.auto.on_new_items();
+        }
 
         let blocked_send = tl.index_of_first_own_failed
             .and_then(|i| tl.items.get(i))
@@ -3116,6 +3403,26 @@ impl RoomScreen {
         }
     }
 
+    /// Loads an undownloaded image in-place into `MediaCache` + SQLite without opening an OS Save-As dialog.
+    fn load_image_in_place(
+        &mut self,
+        cx: &mut Cx,
+        portal_list: &PortalListRef,
+        media_source: MediaSource,
+        item_id: Option<usize>,
+    ) {
+        let Some(tl) = self.tl_state.as_mut() else { return };
+        let mxc = media_source_mxc(&media_source).clone();
+        tl.explicitly_requested_images.insert(mxc);
+        tl.media_cache.force_fetch_full_file(&media_source);
+        if let Some(id) = item_id {
+            tl.content_drawn_since_last_update.remove(id..id.saturating_add(1));
+        } else {
+            tl.content_drawn_since_last_update.clear();
+        }
+        portal_list.redraw(cx);
+    }
+
     /// Handles image clicks in message content by opening the image viewer.
     fn handle_image_click(
         &mut self,
@@ -3132,6 +3439,7 @@ impl RoomScreen {
 
         let timestamp_millis = event_tl_item.timestamp();
         let (image_name, image_file_size) = get_image_name_and_filesize(event_tl_item);
+        let cached_full_bytes = tl_state.media_cache.get_loaded_file(&media_source);
         let downloadable = Some(DownloadableAttachment {
             media_source: media_source.clone(),
             filename: image_name.clone(),
@@ -3152,7 +3460,12 @@ impl RoomScreen {
             }),
         )));
 
-        fetch_full_image_for_viewer(media_source);
+        if let Some(bytes) = cached_full_bytes {
+            // Already loaded in RAM under MediaFormat::File: decode & display immediately with 0 network calls.
+            cx.action(ImageViewerAction::Show(LoadState::Loaded(bytes)));
+        } else {
+            fetch_full_image_for_viewer(media_source);
+        }
     }
 
     /// Looks up the event specified by the given message details in the given timeline.
@@ -3597,7 +3910,17 @@ impl RoomScreen {
                 }
 
                 MessageAction::DownloadAttachment(info) => {
-                    self.begin_media_transfer(cx, portal_list, info, TransferKind::Download, start_attachment_download);
+                    let is_previewable_image = info.kind == DownloadKind::Image
+                        && info.size.is_none_or(|s| s <= crate::memory_budget::IMAGE_FILE_BYTES as u64)
+                        && !self.tl_state.as_ref().is_some_and(|tl| {
+                            tl.media_cache.is_failed_too_large(&info.media_source)
+                                || tl.media_cache.get_loaded_file(&info.media_source).is_some()
+                        });
+                    if is_previewable_image {
+                        self.load_image_in_place(cx, portal_list, info.media_source.clone(), None);
+                    } else {
+                        self.begin_media_transfer(cx, portal_list, info, TransferKind::Download, start_attachment_download);
+                    }
                 }
                 MessageAction::PreviewAttachment(info) => {
                     use crate::shared::attachment_download::{start_document_preview, start_markdown_preview, start_media_playback, start_theme_preview};
@@ -3651,6 +3974,7 @@ impl RoomScreen {
     ) {
         // Jumping to an event isn't really a user scroll action, so don't send read receipts based on jumps.
         self.read_receipt_state.cancel_timer(cx);
+        self.read_receipt_state.auto.on_history_view();
         let Some(tl) = self.tl_state.as_mut() else { return };
         let max_tl_idx = max_tl_idx.unwrap_or_else(|| tl.items.len());
 
@@ -3807,6 +4131,7 @@ impl RoomScreen {
                     tombstone_info,
                     pending_downloads: SmallVec::new(),
                     expanded_reply_previews: HashSet::new(),
+                    explicitly_requested_images: HashSet::new(),
                     expanded_system_updates: HashSet::new(),
                     system_update_groups: None,
                     #[cfg(feature = "agent_chat")]
@@ -3884,6 +4209,8 @@ impl RoomScreen {
             }
         }
 
+        let restored_in_history = tl_state.saved_state.first_index_and_scroll.is_some()
+            && !tl_state.saved_state.was_at_end;
         // Now, restore the visual state of this timeline from its previously-saved state.
         self.restore_state(cx, &mut tl_state);
 
@@ -3898,6 +4225,10 @@ impl RoomScreen {
 
         let list = self.portal_list(cx, ids!(list));
         self.read_receipt_state.on_timeline_shown(&list);
+        // Reopening where the user left off in earlier messages isn't reading the new ones.
+        if restored_in_history || self.pending_history_jump.is_some() {
+            self.read_receipt_state.auto.on_history_view();
+        }
 
         // Now that we have restored the TimelineUiState into this RoomScreen widget,
         // we can proceed to processing pending background updates.
@@ -4014,7 +4345,9 @@ impl RoomScreen {
         }
 
         // Don't send read receipts if we're hiding the timeline.
+        // (Callers with a `cx` flush the due ones first, see `flush_read_receipts_before_hide`.)
         self.read_receipt_state.clear();
+        self.read_receipt_state.auto.on_hidden();
         // Closing/hiding the room should cancel any pending jump/search.
         self.pending_read_receipt_jump = None;
         self.matrix_link_ticket = None;
@@ -4307,6 +4640,8 @@ impl RoomScreen {
             self.room_name_id = Some(room_name_id.clone());
             return;
         }
+        // Before anything of this timeline is torn down, send what it showed.
+        self.flush_read_receipts_before_hide(cx);
         // Another room's history has no place over this one.
         self.close_room_history(cx);
 
@@ -4355,6 +4690,7 @@ impl RoomScreen {
     }
 
     pub fn hide_displayed_room(&mut self, cx: &mut Cx) {
+        self.flush_read_receipts_before_hide(cx);
         self.close_room_history(cx);
         crate::memory_budget::release_tree(cx, &self.child_by_path(ids!(timeline.list)));
         self.view.typing_notice(cx, ids!(typing_notice)).clear(cx);
@@ -4372,9 +4708,56 @@ impl RoomScreen {
         self.redraw(cx);
     }
 
+    /// Whether this RoomScreen shows the app's selected room; `true` without app state.
+    fn shows_selected_room(&self, cx: &mut Cx, scope: &mut Scope) -> bool {
+        let desktop = super::home_screen::effective_is_desktop(cx);
+        let Some(app) = scope.data.get::<crate::app::AppState>() else { return true };
+        room_in_view(app, self.room_name_id.as_ref().map(|r| r.room_id()), desktop)
+    }
+
+    /// Describes this timeline for [`AutoReadState`], from its last layout.
+    fn auto_read_view(&mut self, cx: &mut Cx, portal_list: &PortalListRef, selected: bool) -> AutoReadView {
+        let RoomScreenWidgetRefs { user_profile_sliding_pane, loading_pane, room_input_popup_menu, .. } =
+            self.cached_widget_refs(cx);
+        let manual = cx.global::<AppPreferencesGlobal>().0.mark_as_read_behavior == MarkAsReadBehavior::Manual;
+        let blocked = !selected
+            || loading_pane.is_currently_shown(cx)
+            || loading_pane.is_searching()
+            || user_profile_sliding_pane.is_currently_shown(cx)
+            || room_input_popup_menu.is_open()
+            || self.pending_history_jump.is_some()
+            || self.view.action_room_board(cx, ids!(actions_board)).active()
+            || !cx.is_scrolling_allowed_within(&portal_list.area());
+        let has_items = self.tl_state.as_ref().is_some_and(|tl| !tl.items.is_empty());
+        AutoReadView {
+            manual,
+            blocked,
+            has_visible_items: has_items && portal_list.visible_items() > 0,
+            at_end: portal_list.is_at_end(),
+        }
+    }
+
+    /// Sends the receipts this timeline is due before it gets hidden: a pending
+    /// timer's, or those for a bottom the user is looking at. A timeline that was
+    /// never drawn with its items sends nothing, as its layout isn't its own yet.
+    fn flush_read_receipts_before_hide(&mut self, cx: &mut Cx) {
+        if self.tl_state.is_none() {
+            return;
+        }
+        let portal_list = self.cached_widget_refs(cx).portal_list;
+        // The room is being left, so whether it was the selected one no longer applies.
+        let view = self.auto_read_view(cx, &portal_list, true);
+        let send_pending = self.read_receipt_state.has_pending_send();
+        if self.read_receipt_state.auto.should_flush_on_hide(view, send_pending) {
+            self.send_read_receipts_for_visible_events(cx, &portal_list);
+        }
+        self.read_receipt_state.cancel_timer(cx);
+    }
+
     /// Sends read receipts for the events the user has seen in the timeline.
     ///
-    /// This should only be called if a user's direct timeline interaction has finished.
+    /// This should only be called once the user has plainly seen them:
+    /// after a direct timeline interaction, or for an [`AutoReadState`] trigger.
     fn send_read_receipts_for_visible_events(
         &mut self,
         cx: &mut Cx,
@@ -4725,6 +5108,13 @@ impl RoomScreenRef {
     ) {
         let Some(mut inner) = self.borrow_mut() else { return };
         inner.set_displayed_room(cx, room_name_id, thread_root_event_id);
+    }
+
+    /// Sends the read receipts this room is due before its dock tab is hidden or closed,
+    /// which, unlike switching rooms within it, doesn't otherwise tell the RoomScreen.
+    pub fn flush_read_receipts_before_hide(&self, cx: &mut Cx) {
+        let Some(mut inner) = self.borrow_mut() else { return };
+        inner.flush_read_receipts_before_hide(cx);
     }
 
     pub fn hide_displayed_room(&self, cx: &mut Cx) {
@@ -5122,6 +5512,18 @@ mod timeline_state_store {
         });
     }
 
+    /// Clears `content_drawn_since_last_update` on every cached timeline state so image/media
+    /// preference toggles take effect immediately when switching rooms.
+    pub(super) fn clear_drawn_content_for_all_stored() {
+        TIMELINE_STATES.with_borrow_mut(|states| {
+            for entry in states.values_mut() {
+                if let StateEntry::Stored(tl) = entry {
+                    tl.content_drawn_since_last_update.clear();
+                }
+            }
+        });
+    }
+
     /// Returns `true` if the given timeline's state was invalidated while a RoomScreen was still displaying it,
     /// meaning we deliberately destructed it (and therefore it shouldn't be auto-reconnected to new endpoints).
     pub(super) fn is_invalidated(kind: &TimelineKind) -> bool {
@@ -5207,6 +5609,8 @@ struct TimelineUiState {
 
     /// Cache for link preview data indexed by URL to avoid redundant network requests.
     link_preview_cache: LinkPreviewCache,
+    /// MXC URIs the user explicitly clicked to load in-place during this session.
+    explicitly_requested_images: HashSet<OwnedMxcUri>,
     /// Cached fetched thread-summary details, keyed by thread-root event ID.
     fetched_thread_summaries: HashMap<OwnedEventId, FetchedThreadSummary>,
     /// Set of thread roots currently being fetched to avoid duplicate in-flight requests.
@@ -5451,6 +5855,7 @@ fn populate_message_view(
     pinned_events: &[OwnedEventId],
     pending_downloads: &[PendingDownload],
     expanded_reply_previews: &HashSet<TimelineEventItemId>,
+    explicitly_requested_images: &HashSet<OwnedMxcUri>,
     #[cfg(feature = "agent_chat")]
     agent_chat_approvals: &mut ApprovalUiState,
     is_newest_sent: bool,
@@ -5783,7 +6188,7 @@ fn populate_message_view(
                             kind: DownloadKind::Image,
                         })
                     } else {
-                        let (is_image_fully_drawn, fallback) = populate_image_message_content_with_fallback(
+                        let (is_image_fully_drawn, fallback) = populate_timeline_image_content(
                             cx,
                             &text_or_image_ref,
                             image.info.as_deref(),
@@ -5793,6 +6198,8 @@ fn populate_message_view(
                             image.filename(),
                             image.info.as_ref().and_then(|i| i.size).map(u64::from),
                             DownloadKind::Image,
+                            event_tl_item.is_own(),
+                            explicitly_requested_images,
                         );
                         new_drawn_status.content_drawn = is_image_fully_drawn;
                         populate_media_caption(cx, &item, image.formatted_caption(), image.caption());
@@ -5830,41 +6237,100 @@ fn populate_message_view(
                 }
                 MessageType::File(file_content) => {
                     has_html_body = file_content.formatted.as_ref().is_some_and(|f| f.format == MessageFormat::Html);
-                    download_info = Some(DownloadableAttachment {
-                        media_source: file_content.source.clone(),
-                        filename: file_content.filename().to_owned(),
-                        size: file_content
-                            .info
-                            .as_ref()
-                            .and_then(|i| i.size)
-                            .map(u64::from),
-                        kind: DownloadKind::for_file(
-                            file_content.filename(),
-                            file_content.info.as_ref().and_then(|info| info.mimetype.as_deref()),
-                        ),
-                    });
-                    let template = if mobile {
-                        if event_tl_item.is_own() { id!(MobileOwnMessage) } else { id!(MobileMessage) }
-                    } else if own_on_right {
-                        id!(OwnMessage)
-                    } else if use_compact_view {
-                        id!(CondensedMessage)
+                    let file_size = file_content
+                        .info
+                        .as_ref()
+                        .and_then(|i| i.size)
+                        .map(u64::from);
+                    let file_mimetype = file_content
+                        .info
+                        .as_ref()
+                        .and_then(|info| info.mimetype.as_deref());
+                    let file_kind = DownloadKind::for_file(file_content.filename(), file_mimetype);
+                    if file_kind == DownloadKind::Image
+                        && file_size.is_none_or(|s| s <= crate::memory_budget::IMAGE_FILE_BYTES as u64)
+                    {
+                        let template = if mobile {
+                            if event_tl_item.is_own() { id!(MobileOwnImageMessage) } else { id!(MobileImageMessage) }
+                        } else if own_on_right {
+                            id!(OwnImageMessage)
+                        } else if use_compact_view {
+                            id!(CondensedImageMessage)
+                        } else {
+                            id!(ImageMessage)
+                        };
+                        let (item, existed) = list.item_with_existed(cx, item_id, template);
+                        let was_cached = existed && item_drawn_status.content_drawn;
+                        let text_or_image_ref = item.text_or_image(cx, ids!(content.message.image));
+                        let fallback = if was_cached {
+                            text_or_image_ref.status().is_text().then(|| DownloadableAttachment {
+                                media_source: file_content.source.clone(),
+                                filename: file_content.filename().to_owned(),
+                                size: file_size,
+                                kind: DownloadKind::Image,
+                            })
+                        } else {
+                            let mut image_info = ImageInfo::new();
+                            if let Some(info) = file_content.info.as_deref() {
+                                image_info.mimetype = info.mimetype.clone();
+                                image_info.size = info.size;
+                                image_info.thumbnail_source = info.thumbnail_source.clone();
+                                image_info.thumbnail_info = info.thumbnail_info.clone();
+                            }
+                            let (is_image_fully_drawn, fallback) = populate_timeline_image_content(
+                                cx,
+                                &text_or_image_ref,
+                                Some(&image_info),
+                                file_content.source.clone(),
+                                msg.body(),
+                                media_cache,
+                                file_content.filename(),
+                                file_size,
+                                DownloadKind::Image,
+                                event_tl_item.is_own(),
+                                explicitly_requested_images,
+                            );
+                            new_drawn_status.content_drawn = is_image_fully_drawn;
+                            populate_media_caption(
+                                cx,
+                                &item,
+                                file_content.formatted_caption(),
+                                file_content.caption(),
+                            );
+                            fallback
+                        };
+                        download_info = fallback;
+                        (item, was_cached)
                     } else {
-                        id!(Message)
-                    };
-                    let (item, existed) = list.item_with_existed(cx, item_id, template);
-                    if existed && item_drawn_status.content_drawn {
-                        (item, true)
-                    } else {
-                        let html_or_plaintext_ref =
-                            item.html_or_plaintext(cx, ids!(content.message));
-                        item.link_preview(cx, ids!(content.link_preview_view)).clear(cx);
-                        new_drawn_status.content_drawn = populate_file_message_content(
-                            cx,
-                            &html_or_plaintext_ref,
-                            file_content,
-                        );
-                        (item, false)
+                        download_info = Some(DownloadableAttachment {
+                            media_source: file_content.source.clone(),
+                            filename: file_content.filename().to_owned(),
+                            size: file_size,
+                            kind: file_kind,
+                        });
+                        let template = if mobile {
+                            if event_tl_item.is_own() { id!(MobileOwnMessage) } else { id!(MobileMessage) }
+                        } else if own_on_right {
+                            id!(OwnMessage)
+                        } else if use_compact_view {
+                            id!(CondensedMessage)
+                        } else {
+                            id!(Message)
+                        };
+                        let (item, existed) = list.item_with_existed(cx, item_id, template);
+                        if existed && item_drawn_status.content_drawn {
+                            (item, true)
+                        } else {
+                            let html_or_plaintext_ref =
+                                item.html_or_plaintext(cx, ids!(content.message));
+                            item.link_preview(cx, ids!(content.link_preview_view)).clear(cx);
+                            new_drawn_status.content_drawn = populate_file_message_content(
+                                cx,
+                                &html_or_plaintext_ref,
+                                file_content,
+                            );
+                            (item, false)
+                        }
                     }
                 }
                 MessageType::Audio(audio) => {
@@ -6042,7 +6508,7 @@ fn populate_message_view(
                     kind: DownloadKind::Image,
                 })
             } else {
-                let (is_image_fully_drawn, fallback) = populate_image_message_content_with_fallback(
+                let (is_image_fully_drawn, fallback) = populate_timeline_image_content(
                     cx,
                     &text_or_image_ref,
                     Some(info),
@@ -6052,6 +6518,8 @@ fn populate_message_view(
                     filename,
                     size,
                     DownloadKind::Image,
+                    event_tl_item.is_own(),
+                    explicitly_requested_images,
                 );
                 new_drawn_status.content_drawn = is_image_fully_drawn;
                 populate_media_caption(cx, &item, None, None);
@@ -6500,7 +6968,7 @@ fn populate_shared_permission_card(
     let Some(pending) = pending_approvals::for_event(timeline_kind.room_id(), event_id.as_str(), in_room_timeline) else {
         return false;
     };
-    let (title, summary) = pending_approvals::describe(&pending.row);
+    let (title, summary) = pending_approvals::describe_for_review(&pending.row);
     // The same words as the notice at the end of the timeline; the card
     // translates labels and statuses through the catalog.
     let button = |id: &str, style: ActionStyle| ApprovalAction { id: id.into(), label: pending_approvals::decision_label(id).into(), style };
@@ -6717,9 +7185,90 @@ fn populate_media_caption(
     caption_view.set_visible(cx, should_show);
 }
 
-/// Like `populate_image_message_content`, but also returns metadata
-/// about how to download the image if we were unable to show a preview of it.
-fn populate_image_message_content_with_fallback(
+fn decode_blurhash_into_image(
+    cx: &mut Cx,
+    image_info: Option<&ImageInfo>,
+    img: ImageRef,
+) -> Result<(usize, usize), image_cache::ImageError> {
+    let Some(image_info) = image_info else {
+        return Err(image_cache::ImageError::EmptyData);
+    };
+    let (Some(blurhash), Some(width), Some(height)) = (
+        image_info.blurhash.as_deref(),
+        image_info.width,
+        image_info.height,
+    ) else {
+        return Err(image_cache::ImageError::EmptyData);
+    };
+    let (Ok(width), Ok(height)) = (u32::try_from(width), u32::try_from(height)) else {
+        return Err(image_cache::ImageError::EmptyData);
+    };
+    if width == 0 || height == 0 {
+        warning!("Image had an invalid aspect ratio (width or height of 0).");
+        return Err(image_cache::ImageError::EmptyData);
+    }
+    let aspect_ratio: f32 = width as f32 / height as f32;
+    // Cap the blurhash to a max size of 500 pixels in each dimension
+    // because the `blurhash::decode()` function can be rather expensive.
+    let (mut capped_width, mut capped_height) = (width, height);
+    if capped_height > BLURHASH_IMAGE_MAX_SIZE {
+        capped_height = BLURHASH_IMAGE_MAX_SIZE;
+        capped_width = (capped_height as f32 * aspect_ratio).floor().max(1.0) as u32;
+    }
+    if capped_width > BLURHASH_IMAGE_MAX_SIZE {
+        capped_width = BLURHASH_IMAGE_MAX_SIZE;
+        capped_height = (capped_width as f32 / aspect_ratio).floor().max(1.0) as u32;
+    }
+    match blurhash::decode(blurhash, capped_width, capped_height, 1.0) {
+        Ok(data) => ImageBuffer::new(&data, capped_width as usize, capped_height as usize).map(|img_buff| {
+            let texture = Some(img_buff.into_new_texture(cx));
+            img.set_texture(cx, texture);
+            img.size_in_pixels(cx).unwrap_or_default()
+        }),
+        Err(e) => {
+            error!("Failed to decode blurhash {e:?}");
+            Err(image_cache::ImageError::EmptyData)
+        }
+    }
+}
+
+fn show_loaded_timeline_image(
+    cx: &mut Cx,
+    text_or_image_ref: &TextOrImageRef,
+    click_source: MediaSource,
+    cache_source: &MediaSource,
+    data: &Arc<[u8]>,
+    media_format: &MediaFormat,
+    body: &str,
+) -> bool {
+    let variant = if matches!(media_format, MediaFormat::File) { "full" } else { "thumb" };
+    let cache_key = format!("{}#{variant}", media_source_mxc(cache_source));
+    let show_image_result = text_or_image_ref.show_image(cx, Some(click_source), |cx, img| {
+        crate::memory_budget::load_thumbnail_image(
+            &img,
+            cx,
+            std::path::Path::new(&cache_key),
+            Arc::clone(data),
+            crate::memory_budget::TIMELINE_THUMBNAIL_MAX_SIDE,
+        )
+        .map(|()| img.size_in_pixels(cx).unwrap_or_default())
+    });
+    if let Err(e) = show_image_result {
+        let err_str = crate::i18n::format(
+            "{body}\n\nFailed to display image: {e}",
+            &[("body", body.to_string()), ("e", format!("{:?}", e))],
+        );
+        error!("{err_str}");
+        text_or_image_ref.show_text(cx, &err_str);
+        return false;
+    }
+    true
+}
+
+/// Policy-aware timeline image renderer supporting `auto_download_images`, SQLite cache-only probes,
+/// clickable undownloaded cards, and in-place explicit loads.
+#[allow(clippy::too_many_arguments)]
+fn populate_timeline_image_content(
     cx: &mut Cx,
     text_or_image_ref: &TextOrImageRef,
     image_info_source: Option<&ImageInfo>,
@@ -6729,25 +7278,319 @@ fn populate_image_message_content_with_fallback(
     filename: &str,
     size: Option<u64>,
     kind: DownloadKind,
+    is_own: bool,
+    explicitly_requested_images: &HashSet<OwnedMxcUri>,
 ) -> (bool, Option<DownloadableAttachment>) {
-    let fully_drawn = populate_image_message_content(
-        cx,
-        text_or_image_ref,
-        image_info_source,
-        original_source.clone(),
-        body,
-        media_cache,
-    );
-    let fallback = text_or_image_ref.status().is_text().then(|| DownloadableAttachment {
-        media_source: original_source,
+    let mimetype = image_info_source.and_then(|info| info.mimetype.as_deref());
+    let effective_size = size.or_else(|| image_info_source.and_then(|i| i.size).map(u64::from));
+    let make_fallback = || DownloadableAttachment {
+        media_source: original_source.clone(),
         filename: filename.to_owned(),
-        size,
+        size: effective_size,
         kind,
-    });
-    (fully_drawn, fallback)
+    };
+
+    if let Some(mime) = mimetype {
+        if !utils::is_supported_raster_image_mimetype(mime) {
+            text_or_image_ref.show_text(
+                cx,
+                format!(
+                    "{}{}Unsupported type {:?}",
+                    body,
+                    if body.trim().is_empty() { "" } else { "\n" },
+                    mime,
+                ),
+            );
+            return (
+                true,
+                Some(DownloadableAttachment {
+                    kind: DownloadKind::File,
+                    ..make_fallback()
+                }),
+            );
+        }
+    }
+
+    let thumbnail_source = image_info_source.and_then(|info| info.thumbnail_source.as_ref());
+    // Oversized guard (> IMAGE_FILE_BYTES without a separate thumbnail): offer OS Save-As.
+    if let Some(sz) = effective_size
+        && sz > crate::memory_budget::IMAGE_FILE_BYTES as u64
+        && thumbnail_source.is_none()
+    {
+        text_or_image_ref.show_text(
+            cx,
+            crate::i18n::format(
+                "Image is too large to preview ({size})",
+                &[("size", utils::format_decimal_file_size(sz))],
+            ),
+        );
+        return (true, Some(make_fallback()));
+    }
+
+    let orig_mxc = media_source_mxc(&original_source);
+    let is_local_echo = orig_mxc
+        .server_name()
+        .is_ok_and(|name| name == "send-queue.localhost");
+    let is_explicit = explicitly_requested_images.contains(orig_mxc);
+    let allow_network =
+        is_own || is_local_echo || is_explicit || crate::settings::app_preferences::auto_download_images();
+
+    let show_card = |cx: &mut Cx, is_loading: bool| {
+        text_or_image_ref.show_undownloaded_card(
+            cx,
+            original_source.clone(),
+            filename,
+            effective_size,
+            is_loading,
+            Some(|cx: &mut Cx, img: ImageRef| decode_blurhash_into_image(cx, image_info_source, img).is_ok()),
+        );
+    };
+
+    let (source_to_fetch, requested_format) =
+        if is_explicit || (thumbnail_source.is_none() && matches!(original_source, MediaSource::Encrypted(_))) {
+            (original_source.clone(), MediaFormat::File)
+        } else if let Some(thumb_src) = thumbnail_source {
+            (thumb_src.clone(), MEDIA_THUMBNAIL_FORMAT.into())
+        } else {
+            (original_source.clone(), MEDIA_THUMBNAIL_FORMAT.into())
+        };
+
+    // Case 1: `auto_download_images == false` for incoming unrequested image.
+    // Probe RAM + SQLite cache only (zero network requests).
+    if !allow_network {
+        let mut cache_source = source_to_fetch.clone();
+        let (mut entry, mut fmt) =
+            media_cache.try_get_media_or_fetch_with_policy(&source_to_fetch, requested_format, false);
+        if matches!(entry, MediaCacheEntry::NotCached) && thumbnail_source.is_some() {
+            let (full_entry, full_fmt) =
+                media_cache.try_get_media_or_fetch_with_policy(&original_source, MediaFormat::File, false);
+            if !matches!(full_entry, MediaCacheEntry::NotCached) {
+                cache_source = original_source.clone();
+                entry = full_entry;
+                fmt = full_fmt;
+            }
+        }
+        return match entry {
+            MediaCacheEntry::Loaded(data) => {
+                let displayed = show_loaded_timeline_image(
+                    cx,
+                    text_or_image_ref,
+                    original_source.clone(),
+                    &cache_source,
+                    &data,
+                    &fmt,
+                    body,
+                );
+                let fallback = (!displayed).then(|| DownloadableAttachment {
+                    kind: DownloadKind::File,
+                    ..make_fallback()
+                });
+                (true, fallback)
+            }
+            MediaCacheEntry::Requested => {
+                show_card(cx, true);
+                (false, None)
+            }
+            MediaCacheEntry::NotCached | MediaCacheEntry::Failed(_) => {
+                show_card(cx, false);
+                (true, None)
+            }
+        };
+    }
+
+    // Case 2: Auto-download allowed (or explicit click / own message / local echo).
+    const MAX_FULL_IMAGE_SIZE: u64 = 1024 * 1024; // 1 MiB
+    let over_auto_full_limit = thumbnail_source.is_none()
+        && effective_size.is_some_and(|s| s > MAX_FULL_IMAGE_SIZE)
+        && !is_explicit
+        && !is_own
+        && !is_local_echo;
+
+    if over_auto_full_limit && matches!(original_source, MediaSource::Encrypted(_)) {
+        // Encrypted images > 1 MiB without a thumbnail: probe local SQLite cache first;
+        // if uncached, show the clickable card so clicking loads in-place up to 8 MiB.
+        return match media_cache.try_get_media_or_fetch_with_policy(&original_source, MediaFormat::File, false) {
+            (MediaCacheEntry::Loaded(data), fmt) => {
+                let displayed = show_loaded_timeline_image(
+                    cx,
+                    text_or_image_ref,
+                    original_source.clone(),
+                    &original_source,
+                    &data,
+                    &fmt,
+                    body,
+                );
+                let fallback = (!displayed).then(|| DownloadableAttachment {
+                    kind: DownloadKind::File,
+                    ..make_fallback()
+                });
+                (true, fallback)
+            }
+            (MediaCacheEntry::Requested, _) => {
+                show_card(cx, true);
+                (false, None)
+            }
+            (MediaCacheEntry::NotCached | MediaCacheEntry::Failed(_), _) => {
+                show_card(cx, false);
+                (true, None)
+            }
+        };
+    }
+
+    let (entry, media_format) =
+        media_cache.try_get_media_or_fetch_with_policy(&source_to_fetch, requested_format, true);
+    match entry {
+        MediaCacheEntry::Loaded(data) => {
+            let displayed = show_loaded_timeline_image(
+                cx,
+                text_or_image_ref,
+                original_source.clone(),
+                &source_to_fetch,
+                &data,
+                &media_format,
+                body,
+            );
+            let fallback = (!displayed).then(|| DownloadableAttachment {
+                kind: DownloadKind::File,
+                ..make_fallback()
+            });
+            (true, fallback)
+        }
+        MediaCacheEntry::Requested => {
+            if is_explicit {
+                show_card(cx, true);
+            } else if image_info_source.and_then(|i| i.blurhash.as_deref()).is_some() {
+                let _ = text_or_image_ref.show_image(cx, Some(original_source.clone()), |cx, img| {
+                    decode_blurhash_into_image(cx, image_info_source, img)
+                });
+            } else {
+                show_card(cx, true);
+            }
+            (false, None)
+        }
+        MediaCacheEntry::NotCached => {
+            show_card(cx, false);
+            (true, None)
+        }
+        MediaCacheEntry::Failed(status_code)
+            if matches!(media_format, MediaFormat::Thumbnail(_))
+                && status_code != StatusCode::NOT_FOUND =>
+        {
+            if over_auto_full_limit {
+                // Plain server thumbnail failed for a > 1 MiB image: check local cache first,
+                // else render clickable card so the user can load in-place up to 8 MiB.
+                return match media_cache.try_get_media_or_fetch_with_policy(
+                    &original_source,
+                    MediaFormat::File,
+                    false,
+                ) {
+                    (MediaCacheEntry::Loaded(data), fmt) => {
+                        let displayed = show_loaded_timeline_image(
+                            cx,
+                            text_or_image_ref,
+                            original_source.clone(),
+                            &original_source,
+                            &data,
+                            &fmt,
+                            body,
+                        );
+                        let fallback = (!displayed).then(|| DownloadableAttachment {
+                            kind: DownloadKind::File,
+                            ..make_fallback()
+                        });
+                        (true, fallback)
+                    }
+                    (MediaCacheEntry::Requested, _) => {
+                        show_card(cx, true);
+                        (false, None)
+                    }
+                    (MediaCacheEntry::NotCached | MediaCacheEntry::Failed(_), _) => {
+                        show_card(cx, false);
+                        (true, None)
+                    }
+                };
+            }
+            match media_cache.try_get_media_or_fetch_with_policy(&original_source, MediaFormat::File, true) {
+                (MediaCacheEntry::Loaded(data), fmt) => {
+                    let displayed = show_loaded_timeline_image(
+                        cx,
+                        text_or_image_ref,
+                        original_source.clone(),
+                        &original_source,
+                        &data,
+                        &fmt,
+                        body,
+                    );
+                    let fallback = (!displayed).then(|| DownloadableAttachment {
+                        kind: DownloadKind::File,
+                        ..make_fallback()
+                    });
+                    (true, fallback)
+                }
+                (MediaCacheEntry::Requested, _) => {
+                    show_card(cx, true);
+                    (false, None)
+                }
+                (MediaCacheEntry::NotCached, _) => {
+                    show_card(cx, false);
+                    (true, None)
+                }
+                (MediaCacheEntry::Failed(full_status), _) => {
+                    if full_status == StatusCode::PAYLOAD_TOO_LARGE
+                        && let Some(sz) = effective_size
+                    {
+                        text_or_image_ref.show_text(
+                            cx,
+                            crate::i18n::format(
+                                "Image is too large to preview ({size})",
+                                &[("size", utils::format_decimal_file_size(sz))],
+                            ),
+                        );
+                    } else {
+                        text_or_image_ref.show_text(
+                            cx,
+                            crate::i18n::format(
+                                "{body}\n\nFailed to fetch image from {0}",
+                                &[
+                                    ("body", body.to_string()),
+                                    ("0", format!("{:?}", media_source_mxc(&original_source))),
+                                ],
+                            ),
+                        );
+                    }
+                    (true, Some(make_fallback()))
+                }
+            }
+        }
+        MediaCacheEntry::Failed(status_code) => {
+            if status_code == StatusCode::PAYLOAD_TOO_LARGE
+                && let Some(sz) = effective_size
+            {
+                text_or_image_ref.show_text(
+                    cx,
+                    crate::i18n::format(
+                        "Image is too large to preview ({size})",
+                        &[("size", utils::format_decimal_file_size(sz))],
+                    ),
+                );
+            } else {
+                text_or_image_ref.show_text(
+                    cx,
+                    crate::i18n::format(
+                        "{body}\n\nFailed to fetch image from {0}",
+                        &[
+                            ("body", body.to_string()),
+                            ("0", format!("{:?}", media_source_mxc(&source_to_fetch))),
+                        ],
+                    ),
+                );
+            }
+            (true, Some(make_fallback()))
+        }
+    }
 }
 
-/// Draws an image into the given `text_or_image_ref`.
+/// Draws an image into the given `text_or_image_ref` (used by `link_preview.rs`).
 ///
 /// Returns whether it was fully drawn (meaning its content was fully loaded/available).
 pub(super) fn populate_image_message_content(
@@ -6758,144 +7601,20 @@ pub(super) fn populate_image_message_content(
     body: &str,
     media_cache: &mut MediaCache,
 ) -> bool {
-    let (mimetype, _width, _height) = image_info_source
-        .map(|info| (info.mimetype.as_deref(), info.width, info.height))
-        .unwrap_or_default();
-
-    // If the mimetype is known but isn't an image format makepad can decode,
-    // show a message that it's unsupported.
-    if let Some(mime) = mimetype.as_ref() {
-        if !utils::is_supported_image_mimetype(mime) {
-            text_or_image_ref.show_text(
-                cx,
-                format!("{}{}Unsupported type {:?}",
-                    body,
-                    if body.trim().is_empty() { "" } else { "\n" },
-                    mime,
-                ),
-            );
-            return true; // consider this as fully drawn
-        }
-    }
-
-    let mut fully_drawn = false;
-
-    // Fall back to fetching the full-size image instead of a failed thumbnail if it's not too big.
-    const MAX_FULL_IMAGE_SIZE: u64 = 1024 * 1024; // 1MiB
-    let should_fetch_full_size = image_info_source
-        .and_then(|info| info.size)
-        .is_none_or(|size| u64::from(size) <= MAX_FULL_IMAGE_SIZE);
-
-    let mut fetch_and_show_media_source = |cx: &mut Cx, media_source: MediaSource, image_info: &ImageInfo| {
-        match media_cache.try_get_media_or_fetch(&media_source, MEDIA_THUMBNAIL_FORMAT.into()) {
-            (MediaCacheEntry::Loaded(data), media_format) => {
-                // Include the file type (full or thumbnail) in the cache key to disambiguate.
-                let variant = if matches!(media_format, MediaFormat::File) { "full" } else { "thumb" };
-                let cache_key = format!("{}#{variant}", media_source_mxc(&media_source));
-                let show_image_result = text_or_image_ref.show_image(cx, Some(media_source), |cx, img| {
-                    utils::load_image_with_cache_key(&img, cx, std::path::Path::new(&cache_key), Arc::clone(&data))
-                        .map(|()| img.size_in_pixels(cx).unwrap_or_default())
-                });
-                if let Err(e) = show_image_result {
-                    let err_str = crate::i18n::format("{body}\n\nFailed to display image: {e}", &[("body", (body).to_string()), ("e", format!("{:?}", e))]);
-                    error!("{err_str}");
-                    text_or_image_ref.show_text(cx, &err_str);
-                }
-
-                // We're done drawing the image, so mark it as fully drawn.
-                fully_drawn = true;
-            }
-            (MediaCacheEntry::Requested, _media_format) => {
-                // If the image is being fetched, we try to show its blurhash.
-                if let (Some(blurhash), Some(width), Some(height)) = (image_info.blurhash.as_deref(), image_info.width, image_info.height) {
-                    let show_image_result = text_or_image_ref.show_image(cx, Some(media_source), |cx, img| {
-                        let (Ok(width), Ok(height)) = (width.try_into(), height.try_into()) else {
-                            return Err(image_cache::ImageError::EmptyData)
-                        };
-                        let (width, height): (u32, u32) = (width, height);
-                        if width == 0 || height == 0 {
-                            warning!("Image had an invalid aspect ratio (width or height of 0).");
-                            return Err(image_cache::ImageError::EmptyData);
-                        }
-                        let aspect_ratio: f32 = width as f32 / height as f32;
-                        // Cap the blurhash to a max size of 500 pixels in each dimension
-                        // because the `blurhash::decode()` function can be rather expensive.
-                        let (mut capped_width, mut capped_height) = (width, height);
-                        if capped_height > BLURHASH_IMAGE_MAX_SIZE {
-                            capped_height = BLURHASH_IMAGE_MAX_SIZE;
-                            capped_width = (capped_height as f32 * aspect_ratio).floor() as u32;
-                        }
-                        if capped_width > BLURHASH_IMAGE_MAX_SIZE {
-                            capped_width = BLURHASH_IMAGE_MAX_SIZE;
-                            capped_height = (capped_width as f32 / aspect_ratio).floor() as u32;
-                        }
-
-                        match blurhash::decode(blurhash, capped_width, capped_height, 1.0) {
-                            Ok(data) => {
-                                ImageBuffer::new(&data, capped_width as usize, capped_height as usize).map(|img_buff| {
-                                    let texture = Some(img_buff.into_new_texture(cx));
-                                    img.set_texture(cx, texture);
-                                    img.size_in_pixels(cx).unwrap_or_default()
-                                })
-                            }
-                            Err(e) => {
-                                error!("Failed to decode blurhash {e:?}");
-                                Err(image_cache::ImageError::EmptyData)
-                            }
-                        }
-                    });
-                    if let Err(e) = show_image_result {
-                        let err_str = crate::i18n::format("{body}\n\nFailed to display image: {e}", &[("body", (body).to_string()), ("e", format!("{:?}", e))]);
-                        error!("{err_str}");
-                        text_or_image_ref.show_text(cx, &err_str);
-                    }
-                }
-                fully_drawn = false;
-            }
-            (MediaCacheEntry::Failed(status_code), MediaFormat::Thumbnail(_))
-                if should_fetch_full_size && status_code != StatusCode::NOT_FOUND =>
-            {
-                match media_cache.try_get_media_or_fetch(&media_source, MediaFormat::File) {
-                    (MediaCacheEntry::Loaded(data), _) => {
-                        let cache_key = format!("{}#full", media_source_mxc(&media_source));
-                        let res = text_or_image_ref.show_image(cx, Some(media_source.clone()), |cx, img| {
-                            utils::load_image_with_cache_key(&img, cx, std::path::Path::new(&cache_key), Arc::clone(&data))
-                                .map(|()| img.size_in_pixels(cx).unwrap_or_default())
-                        });
-                        if let Err(e) = res {
-                            error!("Failed to display full-size image: {e:?}");
-                        }
-                        fully_drawn = true;
-                    }
-                    (MediaCacheEntry::Requested, _) => fully_drawn = false,
-                    (MediaCacheEntry::Failed(_), _) => fully_drawn = true,
-                }
-            }
-            (MediaCacheEntry::Failed(_status_code), _media_format) => {
-                text_or_image_ref.show_text(
-                    cx,
-                    crate::i18n::format("{body}\n\nFailed to fetch image from {0}", &[("body", (body).to_string()), ("0", format!("{:?}", media_source_mxc(&media_source)))]),
-                );
-                // For now, we consider this as being "complete". In the future, we could support
-                // retrying to fetch thumbnail of the image on a user click/tap.
-                fully_drawn = true;
-            }
-        }
-    };
-
-    match image_info_source {
-        Some(image_info) => {
-            // Use the provided thumbnail URI if it exists; otherwise use the original URI.
-            let media_source = image_info.thumbnail_source.clone()
-                .unwrap_or(original_source);
-            fetch_and_show_media_source(cx, media_source, image_info);
-        }
-        None => {
-            text_or_image_ref.show_text(cx, crate::i18n::format("{body}\n\nImage message had no source URL.", &[("body", (body).to_string())]));
-            fully_drawn = true;
-        }
-    }
-
+    let empty_explicit = HashSet::new();
+    let (fully_drawn, _) = populate_timeline_image_content(
+        cx,
+        text_or_image_ref,
+        image_info_source,
+        original_source,
+        body,
+        media_cache,
+        body,
+        image_info_source.and_then(|i| i.size).map(u64::from),
+        DownloadKind::Image,
+        false,
+        &empty_explicit,
+    );
     fully_drawn
 }
 
@@ -7780,6 +8499,8 @@ pub struct Message {
 
     #[rust]
     details: Option<MessageDetails>,
+    #[rust]
+    is_own: bool,
     /// `True` while a context menu that we opened is being shown.
     #[rust] is_context_menu_open: bool,
     /// Set on file/image/audio/video messages so the download button knows
@@ -8114,8 +8835,15 @@ impl Widget for Message {
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+        let _own_guard = crate::shared::inline_image::enter_message_draw(self.is_own);
         if self.mobile_media {
-            let width = (cx.turtle().rect().size.x - 100.0).clamp(80.0, 240.0);
+            let thumb_px = cx
+                .global::<crate::settings::app_preferences::AppPreferencesGlobal>()
+                .0
+                .thumbnail_max_height
+                .to_pixels() as f64;
+            let max_media_w = (thumb_px * 1.5).clamp(260.0, 680.0);
+            let width = (cx.turtle().rect().size.x - 100.0).clamp(80.0, max_media_w);
             if let Some(mut content) = self.view.view(cx, ids!(body.content)).borrow_mut() {
                 content.walk.width = Size::Fixed(width);
             }
@@ -8302,6 +9030,7 @@ impl Message {
         }
 
         self.details = Some(details);
+        self.is_own = event_tl_item.is_own();
         self.download_info = download_info;
         self.send_status_indicator(cx).set_from_event(cx, event_tl_item, is_newest_sent, is_blocked_by_failed_send, is_room_encrypted);
 
@@ -8627,7 +9356,7 @@ mod desktop_information_columns_tests {
         }
         assert!((right_edges[0]-right_edges[1]).abs()<1.0,"normal and condensed receipts share one right edge");
     }
-    fn screen() -> (Cx, RoomScreen) {
+    pub(super) fn screen() -> (Cx, RoomScreen) {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         let screen = cx.with_vm(|vm| {
             makepad_widgets::script_mod(vm);
@@ -8924,6 +9653,7 @@ pub(crate) mod crypto_recovery_resume_tests {
                     tombstone_info: None,
                     pending_downloads: SmallVec::new(),
                     expanded_reply_previews: HashSet::new(),
+                    explicitly_requested_images: HashSet::new(),
                     expanded_system_updates: HashSet::new(),
                     system_update_groups: None,
                     #[cfg(feature = "agent_chat")]
@@ -9060,5 +9790,265 @@ mod retention_ui_tests {
         assert!(parked.content_drawn_since_last_update.contains(&0));
         drop(newer);
         timeline_state_store::clear_all(&mut cx);
+    }
+}
+
+#[cfg(test)]
+mod auto_read_tests {
+    use super::*;
+
+    const OWN: WindowId = WindowId(0, 0);
+    const OTHER: WindowId = WindowId(1, 0);
+
+    fn view(at_end: bool) -> AutoReadView {
+        AutoReadView { manual: false, blocked: false, has_visible_items: true, at_end }
+    }
+
+    /// A timeline that was opened and has already sent its opening receipt.
+    fn settled() -> AutoReadState {
+        let mut state = AutoReadState::default();
+        state.on_shown();
+        assert_eq!(state.on_drawn(view(true)), Some(AutoReadTrigger::Opened));
+        state
+    }
+
+    #[test]
+    fn an_opened_timeline_is_read_once_its_own_items_are_drawn() {
+        let mut state = AutoReadState::default();
+        state.on_shown();
+        // A first open draws before the timeline's items arrive, with nothing of its own to read.
+        let empty = AutoReadView { has_visible_items: false, ..view(false) };
+        assert_eq!(state.on_drawn(empty), None);
+        assert_eq!(state.on_drawn(empty), None);
+        // The items arrive asynchronously; their first draw schedules the receipt.
+        state.on_new_items();
+        assert_eq!(state.on_drawn(view(false)), Some(AutoReadTrigger::Opened));
+        // Only once.
+        assert_eq!(state.on_drawn(view(true)), None);
+    }
+
+    #[test]
+    fn new_messages_are_read_when_they_reach_the_bottom_of_a_focused_window() {
+        let mut state = settled();
+        state.on_new_items();
+        // Still scrolling towards the new message.
+        assert_eq!(state.on_drawn(view(false)), None);
+        assert_eq!(state.on_drawn(view(true)), Some(AutoReadTrigger::NewItems));
+        assert_eq!(state.on_drawn(view(true)), None);
+    }
+
+    #[test]
+    fn an_unfocused_window_reads_nothing_until_focus_returns() {
+        let mut state = settled();
+        assert!(!state.on_window_event(&Event::WindowLostFocus(OWN), Some(OWN)));
+        state.on_new_items();
+        assert_eq!(state.on_drawn(view(true)), None);
+        assert!(!state.should_flush_on_hide(view(true), false));
+        // Focus elsewhere in the app is not focus on the timeline.
+        assert!(!state.on_window_event(&Event::WindowGotFocus(OTHER), Some(OWN)));
+        assert_eq!(state.on_drawn(view(true)), None);
+        // Getting focus back asks for the draw that sends the receipt.
+        assert!(state.on_window_event(&Event::WindowGotFocus(OWN), Some(OWN)));
+        assert_eq!(state.on_drawn(view(true)), Some(AutoReadTrigger::NewItems));
+        // Nothing waits any more, so a later focus change needs no redraw.
+        assert!(!state.on_window_event(&Event::Background, Some(OWN)));
+        assert!(!state.on_window_event(&Event::Foreground, Some(OWN)));
+    }
+
+    #[test]
+    fn an_app_in_the_background_reads_nothing() {
+        let mut state = AutoReadState::default();
+        assert!(!state.on_window_event(&Event::Background, None));
+        state.on_shown();
+        assert_eq!(state.on_drawn(view(true)), None);
+        assert!(state.on_window_event(&Event::Foreground, None));
+        assert_eq!(state.on_drawn(view(true)), Some(AutoReadTrigger::Opened));
+    }
+
+    #[test]
+    fn window_focus_follows_the_timelines_own_window() {
+        assert!(window_focus_after(&Event::WindowGotFocus(OWN), Some(OWN), false));
+        assert!(!window_focus_after(&Event::WindowGotFocus(OTHER), Some(OWN), true));
+        assert!(!window_focus_after(&Event::WindowLostFocus(OWN), Some(OWN), true));
+        assert!(window_focus_after(&Event::WindowLostFocus(OTHER), Some(OWN), true));
+        // Before the timeline is drawn its window is unknown, so any window counts.
+        assert!(window_focus_after(&Event::WindowGotFocus(OTHER), None, false));
+        assert!(!window_focus_after(&Event::WindowLostFocus(OTHER), None, true));
+        assert!(window_focus_after(&Event::Foreground, Some(OWN), false));
+        assert!(!window_focus_after(&Event::Background, Some(OWN), true));
+        assert!(window_focus_after(&Event::Signal, Some(OWN), true));
+        assert!(!window_focus_after(&Event::Signal, Some(OWN), false));
+        // Startup and headless tests get no focus event at all.
+        assert!(AutoReadState::default().window_focused);
+    }
+
+    #[test]
+    fn scrolling_up_suppresses_automatic_receipts_until_the_user_returns() {
+        let mut state = settled();
+        state.on_history_view();
+        state.on_new_items();
+        assert_eq!(state.on_drawn(view(true)), None);
+        assert!(!state.may_send(view(true)));
+        assert!(!state.should_flush_on_hide(view(true), true));
+        state.on_user_returned();
+        assert_eq!(state.on_drawn(view(true)), Some(AutoReadTrigger::NewItems));
+    }
+
+    #[test]
+    fn reopening_in_earlier_messages_reads_nothing_until_the_user_returns() {
+        let mut state = AutoReadState::default();
+        state.on_shown();
+        state.on_history_view();
+        assert_eq!(state.on_drawn(view(false)), None);
+        state.on_user_returned();
+        assert_eq!(state.on_drawn(view(false)), Some(AutoReadTrigger::Opened));
+    }
+
+    #[test]
+    fn a_jump_or_a_covering_pane_defers_automatic_receipts() {
+        let mut state = AutoReadState::default();
+        state.on_shown();
+        let blocked = AutoReadView { blocked: true, ..view(true) };
+        assert_eq!(state.on_drawn(blocked), None);
+        assert!(!state.may_send(blocked));
+        assert!(!state.should_flush_on_hide(blocked, true));
+        assert_eq!(state.on_drawn(view(true)), Some(AutoReadTrigger::Opened));
+        // A jump into history (search result, reply, read receipt) suppresses like scrolling up.
+        state.on_history_view();
+        state.on_new_items();
+        assert_eq!(state.on_drawn(view(true)), None);
+    }
+
+    #[test]
+    fn manual_marking_never_reads_automatically() {
+        let manual = AutoReadView { manual: true, ..view(true) };
+        let mut state = AutoReadState::default();
+        state.on_shown();
+        assert_eq!(state.on_drawn(manual), None);
+        state.on_new_items();
+        assert_eq!(state.on_drawn(manual), None);
+        assert!(!state.may_send(manual));
+        assert!(!state.should_flush_on_hide(manual, true));
+        // The triggers seen under manual marking are gone, not merely deferred.
+        assert_eq!(state.trigger, AutoReadTrigger::None);
+    }
+
+    #[test]
+    fn a_fired_automatic_send_that_cannot_be_sent_is_retried_on_a_later_draw() {
+        let mut state = AutoReadState::default();
+        state.on_shown();
+        assert_eq!(state.on_drawn(view(true)), Some(AutoReadTrigger::Opened));
+        // The timer fired while a pane covered the messages.
+        state.on_auto_send_deferred(AutoReadTrigger::Opened);
+        assert_eq!(state.on_drawn(view(false)), Some(AutoReadTrigger::Opened));
+    }
+
+    #[test]
+    fn switching_away_flushes_only_what_the_user_was_shown() {
+        let mut state = AutoReadState::default();
+        state.on_shown();
+        // A timeline that was never drawn with its own items sends nothing, even with a timer.
+        assert!(!state.should_flush_on_hide(view(true), true));
+        state.on_drawn(view(true));
+        // A quick switch before the timer fires, or a bottom in view, sends the receipts.
+        assert!(state.should_flush_on_hide(view(true), true));
+        assert!(state.should_flush_on_hide(view(true), false));
+        assert!(state.should_flush_on_hide(view(false), true));
+        // Earlier messages with nothing pending were already handled by scrolling.
+        assert!(!state.should_flush_on_hide(view(false), false));
+        // Messages that arrived after the last draw were never shown.
+        state.on_new_items();
+        assert!(!state.should_flush_on_hide(view(true), true));
+        state.on_drawn(view(true));
+        assert!(state.should_flush_on_hide(view(true), false));
+        // A timeline drawn while covered wasn't seen.
+        state.on_drawn(AutoReadView { blocked: true, ..view(true) });
+        assert!(!state.should_flush_on_hide(view(true), true));
+        state.on_drawn(view(true));
+        state.on_hidden();
+        assert!(!state.should_flush_on_hide(view(true), true));
+    }
+
+    fn app_viewing(room: &OwnedRoomId, tab: crate::home::navigation_tab_bar::SelectedTab) -> crate::app::AppState {
+        crate::app::AppState {
+            selected_room: Some(crate::app::SelectedRoom::JoinedRoom { room_name_id: RoomNameId::empty(room.clone()) }),
+            selected_tab: tab,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_room_opened_from_any_mobile_tab_is_in_view() {
+        use crate::home::navigation_tab_bar::SelectedTab;
+        let room = matrix_sdk::ruma::room_id!("!viewed:server").to_owned();
+        let other = matrix_sdk::ruma::room_id!("!other:server").to_owned();
+        let space = SelectedTab::Space { space_name_id: RoomNameId::empty(matrix_sdk::ruma::room_id!("!space:server").to_owned()) };
+        // On mobile a room pushed from Contacts, Discover or Me keeps that tab selected.
+        for tab in [SelectedTab::Home, SelectedTab::Contacts, SelectedTab::Discover, SelectedTab::Me, space.clone()] {
+            let app = app_viewing(&room, tab.clone());
+            assert!(room_in_view(&app, Some(&room), false), "{tab:?}");
+            assert!(!room_in_view(&app, Some(&other), false), "{tab:?}");
+            assert!(!room_in_view(&app, None, false), "{tab:?}");
+        }
+        // On desktop those tabs cover the chat pane; only Home and a Space show it.
+        for (tab, shown) in [
+            (SelectedTab::Home, true), (space, true), (SelectedTab::Contacts, false),
+            (SelectedTab::Discover, false), (SelectedTab::Me, false), (SelectedTab::Settings, false),
+        ] {
+            assert_eq!(room_in_view(&app_viewing(&room, tab.clone()), Some(&room), true), shown, "{tab:?}");
+        }
+        // Nothing selected (e.g. back on the mobile rooms list) shows no room.
+        assert!(!room_in_view(&crate::app::AppState::default(), Some(&room), false));
+    }
+
+    #[test]
+    fn a_room_screen_follows_the_layout_when_deciding_whether_it_is_in_view() {
+        use crate::home::navigation_tab_bar::SelectedTab;
+        let (mut cx, mut screen) = super::desktop_information_columns_tests::screen();
+        let room = matrix_sdk::ruma::room_id!("!viewed:server").to_owned();
+        screen.room_name_id = Some(RoomNameId::empty(room.clone()));
+        let mut app = app_viewing(&room, SelectedTab::Contacts);
+        crate::home::home_screen::set_effective_is_desktop_for_test(&mut cx, Some(false));
+        assert!(screen.shows_selected_room(&mut cx, &mut Scope::with_data(&mut app)));
+        crate::home::home_screen::set_effective_is_desktop_for_test(&mut cx, Some(true));
+        assert!(!screen.shows_selected_room(&mut cx, &mut Scope::with_data(&mut app)));
+        app.selected_tab = SelectedTab::Home;
+        assert!(screen.shows_selected_room(&mut cx, &mut Scope::with_data(&mut app)));
+        // Before the first layout selection, the desktop rule applies.
+        crate::home::home_screen::set_effective_is_desktop_for_test(&mut cx, None);
+        assert!(screen.shows_selected_room(&mut cx, &mut Scope::with_data(&mut app)));
+        // Without app state (embedded hosts and tests) the screen counts as in view.
+        assert!(screen.shows_selected_room(&mut cx, &mut Scope::empty()));
+    }
+
+    #[test]
+    fn window_focus_reaches_a_room_screen_that_shows_no_room_yet() {
+        let (mut cx, mut screen) = super::desktop_information_columns_tests::screen();
+        assert!(screen.read_receipt_state.auto.window_focused);
+        screen.handle_event(&mut cx, &Event::WindowLostFocus(OWN), &mut Scope::empty());
+        assert!(!screen.read_receipt_state.auto.window_focused);
+        screen.handle_event(&mut cx, &Event::Foreground, &mut Scope::empty());
+        assert!(screen.read_receipt_state.auto.window_focused);
+        screen.handle_event(&mut cx, &Event::Background, &mut Scope::empty());
+        assert!(!screen.read_receipt_state.auto.window_focused);
+        screen.handle_event(&mut cx, &Event::WindowGotFocus(OWN), &mut Scope::empty());
+        assert!(screen.read_receipt_state.auto.window_focused);
+        // With no timeline, there is nothing to flush and nothing to fail.
+        screen.flush_read_receipts_before_hide(&mut cx);
+        assert!(!screen.read_receipt_state.has_pending_send());
+    }
+
+    #[test]
+    fn pending_triggers_keep_the_less_restrictive_one() {
+        use AutoReadTrigger::*;
+        assert_eq!(None.merge(None), None);
+        assert_eq!(None.merge(NewItems), NewItems);
+        assert_eq!(NewItems.merge(None), NewItems);
+        assert_eq!(NewItems.merge(Opened), Opened);
+        assert_eq!(Opened.merge(NewItems), Opened);
+        let mut state = AutoReadState::default();
+        state.on_shown();
+        state.on_new_items();
+        assert_eq!(state.trigger, Opened);
     }
 }

@@ -2326,9 +2326,10 @@ impl MiniAppsPanel {
     /// the app was restarted (Escape with the account list open did this).
     /// Close them whenever a sheet goes away; closing a closed one is a no-op.
     pub(super) fn close_sheet_dropdowns(&mut self, cx: &mut Cx) {
-        let paths: [&[LiveId]; 2] = [
+        let paths: [&[LiveId]; 3] = [
             ids!(grant_confirmation.sheet_scroll.calendar.zones),
             ids!(project_room_picker.rooms),
+            ids!(import_form.room_picker),
         ];
         for path in paths {
             if let Some(mut dropdown) = self.view.drop_down(cx, path).borrow_mut() {

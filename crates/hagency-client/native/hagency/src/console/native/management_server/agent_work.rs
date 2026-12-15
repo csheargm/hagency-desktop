@@ -200,25 +200,7 @@ pub(super) fn project_reply(
             return Err(invalid());
         }
         if let Some(usage) = &item.usage {
-            let bytes = usage.period_key.as_bytes();
-            let period_valid = bytes.len() == 7
-                && bytes[4] == b'-'
-                && bytes[..4].iter().all(u8::is_ascii_digit)
-                && matches!(
-                    &usage.period_key[5..],
-                    "01" | "02"
-                        | "03"
-                        | "04"
-                        | "05"
-                        | "06"
-                        | "07"
-                        | "08"
-                        | "09"
-                        | "10"
-                        | "11"
-                        | "12"
-                );
-            if !period_valid
+            if !hagency_core::recurring_quota::valid_period_key(&usage.period_key)
                 || !(0..=MAX_EXACT).contains(&usage.known_consumed_tokens)
                 || usage
                     .retained_tokens

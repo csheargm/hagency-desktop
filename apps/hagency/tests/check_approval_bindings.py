@@ -4,7 +4,7 @@ import argparse
 import json
 import subprocess
 from pathlib import Path
-from check_agent_admission import APP, PREFIX
+from check_agent_admission import APP, LANGUAGES, prefix, page_slice
 
 p = argparse.ArgumentParser()
 p.add_argument('vm', type=Path)
@@ -12,42 +12,55 @@ p.add_argument('--output', type=Path, required=True)
 a = p.parse_args()
 a.output.mkdir(parents=True, exist_ok=True)
 source = (APP / 'bundle/main.splash').read_text()
+# The whole shipped bundle is evaluated (check_agent_admission.prefix), so the
+# binding helpers, A.retry_command and A.recover_native are the shipped ones.
+# A.redraw is stubbed there; the scroll case evaluates the shipped one again
+# against a recording `ui`.
 redraw = source[source.index('A.redraw = fn('):source.index('let on_app_locale_changed')]
-helpers = source[source.index('A.binding_error = fn('):source.index('A.personal_reason = fn(')]
-retry = source[source.index('A.retry_command = fn('):source.index('A.enroll = fn(')]
-recover = source[source.index('A.recover_native = fn('):source.index('A.saved_label = fn(')]
-pages = source[source.index('        if H.page=="approval_bindings" {'):source.index('        if H.page == "resource_detail" {mod.widgets.HagencyDetailCard{')]
+# The room list is the "rooms" tab of the Tools hub; review and result are their
+# own pages; removing asks in the alert layer.
+pages = page_slice(source, '        if A.tools_hub_page() {View{', '        if H.page=="tool_request" {View{')
+pages += page_slice(source, '        if H.page=="approval_binding_review" && H.binding_draft!=nil {View{', '        if H.page=="health_hub" {View{')
+pages += 'let kind=A.alert_kind()\n' + page_slice(source, '        if kind=="binding_remove" {View{', '        if kind=="server_revoke"')
 fixture = '''
-let Down=3 mod.widgets.RINX_SPACING=1 mod.rinx_icons.inbox=1 mod.rinx_icons.close=2 mod.rinx_icons.search=3
+mod.widgets.RINX_SPACING=1 mod.rinx_icons.inbox=1 mod.rinx_icons.close=2 mod.rinx_icons.search=3
 H.binding_filters={agent:"",project:""} H.binding_filter_draft={agent:"",project:""}
-H.page="approval_bindings" H.binding_resource="resource" H.binding_after="" H.binding_page=nil H.binding_draft=nil H.binding_result=nil H.needs_signin=false H.ack=nil
-A.is_task_operation=fn(operation){return false}
+H.page="approval_bindings" H.tools_resource="resource" H.binding_resource="resource" H.binding_after="" H.binding_page=nil H.binding_draft=nil H.binding_result=nil H.binding_confirm=false H.bindings_filter_open=false H.details_open="" H.needs_signin=false H.ack=nil
 A.open_resource=fn(id){H.page="resource_detail" H.resource_id=id}
 let row={resourceId:"resource" engagementId:"engagement" agent:"Writer" fleetId:"fleet" projectId:"project" serverName:"matrix.test" roomId:"!private:matrix.test" ownerMxid:"@owner:matrix.test" roomGeneration:3 incarnation:2 active:true revision:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
 let page={resourceId:row.resourceId agent:"" project:"" bindings:[row] nextAfter:nil observedAtMs:1000}
 let result={binding:row revokedGrants:2 unbound:true}
 let command={service:"hagency.approval_bindings.retire" args:{commandId:"original" resourceId:row.resourceId engagementId:row.engagementId expectedRevision:row.revision}}
 '''
+# The room list was redesigned into the Tools hub: a skeleton while reading, its
+# own error and empty rows, a filter panel behind a toggle, back through the page
+# bar (A.sub_back), technical IDs behind "Technical details", and removal asked
+# in the alert layer. Every check below keeps the old guarantee in the new place.
 cases = {
-    'loading': ('H.busy=true', 'assert(has(A.t("Reading approval rooms…","正在读取审批房间…"))) assert(!button("bindings_refresh").enabled)'),
-    'error_not_empty': ('', 'assert(has(A.t("Room list unavailable","房间列表暂不可用"))) assert(!has(A.t("No recorded approval-room links on this page","本页暂无已记录的审批房间绑定")))'),
-    'empty': ('H.binding_page=page page.bindings=[]', 'assert(has(A.t("No recorded approval-room links on this page","本页暂无已记录的审批房间绑定")))'),
-    'inspect': ('H.binding_page=page', 'assert(has(row.agent) && has(row.roomId) && has(row.ownerMxid)) button("binding_review").on_click() assert(H.page=="approval_binding_review" && H.binding_draft.expectedRevision==row.revision && H.calls.len()==0)'),
-    'inactive': ('H.binding_page=page row.active=false', 'assert(has(A.t("Link needs verification","绑定需要验证"))) assert(button("binding_review").enabled)'),
+    'loading': ('H.busy=true', 'assert(!has(A.t("Couldn’t load approval rooms","暂时无法读取审批对话")) && !has(A.t("No approval rooms","没有审批对话"))) assert(button("bindings_retry")==nil && button("binding_review")==nil)'),
+    'error_not_empty': ('', 'assert(has(A.t("Couldn’t load approval rooms","暂时无法读取审批对话"))) assert(!has(A.t("No approval rooms","没有审批对话"))) button("bindings_retry").on_click() assert(H.calls.len()==1 && H.calls[0].service=="hagency.approval_bindings.list" && H.calls[0].args.resourceId=="resource")'),
+    'empty': ('H.binding_page=page page.bindings=[]', 'assert(has(A.t("No approval rooms","没有审批对话")))'),
+    'inspect': ('H.binding_page=page', 'assert(has(row.agent) && has(A.t("Working","工作正常"))) button("binding_review").on_click() assert(H.page=="approval_binding_review" && H.binding_draft.expectedRevision==row.revision && H.binding_draft.roomId==row.roomId && H.binding_draft.ownerMxid==row.ownerMxid && H.calls.len()==0)'),
+    'inactive': ('H.binding_page=page row.active=false', 'assert(has(A.t("Not working · its tool requests can’t reach you","暂时不能用 · 它的工具审批现在发不到你这里"))) assert(button("binding_review").enabled)'),
     'pagination': ('H.binding_page=page page.nextAfter="cursor"', 'button("bindings_next").on_click() assert(H.calls[0].args.after=="cursor" && H.calls[0].args.resourceId=="resource")'),
-    'filter_controls': ('H.binding_page=page', 'button("binding_agent_filter").on_change(" Writer ") button("binding_project_filter").on_change(" !project:matrix.test ") assert(H.calls.len()==0) button("bindings_filter").on_click() assert(H.calls.len()==1 && H.calls[0].args.agent=="Writer" && H.calls[0].args.project=="!project:matrix.test" && H.calls[0].args.after=="")'),
-    'clear_filters': ('H.binding_filters={agent:"Writer",project:"project"} H.binding_filter_draft={agent:"Writer",project:"project"}', 'button("bindings_clear").on_click() assert(H.binding_filter_draft.agent=="" && H.binding_filter_draft.project=="" && H.calls[0].args.agent=="" && H.calls[0].args.project=="")'),
+    'filter_controls': ('H.binding_page=page page.nextAfter="cursor" H.bindings_filter_open=true', 'button("binding_agent_filter").on_change(" Writer ") button("binding_project_filter").on_change(" !project:matrix.test ") assert(H.calls.len()==0) button("bindings_filter").on_click() assert(H.calls.len()==1 && H.calls[0].args.agent=="Writer" && H.calls[0].args.project=="!project:matrix.test" && H.calls[0].args.after=="")'),
+    'clear_filters': ('H.binding_filters={agent:"Writer",project:"project"} H.binding_filter_draft={agent:"Writer",project:"project"} H.bindings_filter_open=true', 'button("bindings_clear").on_click() assert(H.binding_filter_draft.agent=="" && H.binding_filter_draft.project=="" && H.calls[0].args.agent=="" && H.calls[0].args.project=="")'),
     'filtered_page': ('H.binding_page=page H.binding_filters={agent:"Writer",project:"project"} page.nextAfter="cursor"', 'button("bindings_next").on_click() assert(H.calls[0].args.after=="cursor" && H.calls[0].args.agent=="Writer" && H.calls[0].args.project=="project")'),
     'first_page': ('H.binding_page=page H.binding_after="cursor"', 'button("bindings_first").on_click() assert(H.calls[0].args.after=="")'),
-    'back_resource': ('', 'button("bindings_back").on_click() assert(H.page=="resource_detail" && H.resource_id=="resource")'),
-    'review': ('H.binding_page=page A.review_binding(row)', 'assert(has(row.engagementId) && has(row.projectId) && has(row.serverName)) button("binding_remove").on_click() assert(H.calls.len()==1 && H.calls[0].service==command.service && H.calls[0].args.expectedRevision==row.revision)'),
-    'cancel': ('H.binding_page=page A.review_binding(row)', 'button("binding_cancel").on_click() assert(H.binding_draft==nil && H.page=="approval_bindings" && H.calls.len()==0)'),
-    'pending_guard': ('H.binding_page=page A.review_binding(row) H.command=command', 'assert(!button("binding_remove").enabled) button("binding_remove").on_click() assert(H.calls.len()==0)'),
-    'result': ('A.binding_received(result)', 'assert(has(A.t("Approval-room link removed","审批房间绑定已解除"))) assert(has(A.t("Saved tool approvals revoked: ","已撤销的工具授权：")+2)) button("binding_result_refresh").on_click() assert(H.calls[0].service=="hagency.approval_bindings.list")'),
+    'back_resource': ('', 'A.sub_back() assert(H.page=="resource_detail" && H.resource_id=="resource")'),
+    'review': ('H.binding_page=page A.review_binding(row)', '''assert(has(row.agent) && has(row.serverName) && has(A.t("Approval room working","审批对话工作正常")))
+button("binding_details").on_click() draw()
+assert(has(row.engagementId) && has(row.projectId))
+assert(button("binding_remove")==nil) button("binding_remove_ask").on_click() assert(H.binding_confirm && H.calls.len()==0)
+draw() button("binding_remove").on_click() assert(H.calls.len()==1 && H.calls[0].service==command.service && H.calls[0].args.expectedRevision==row.revision && H.calls[0].args.engagementId==row.engagementId)'''),
+    'cancel': ('H.binding_page=page A.review_binding(row) H.binding_confirm=true', '''button("binding_cancel").on_click() assert(!H.binding_confirm && H.page=="approval_binding_review" && H.calls.len()==0)
+A.sub_back() assert(H.binding_draft==nil && H.page=="approval_bindings" && H.calls.len()==1 && H.calls[0].service=="hagency.approval_bindings.list")'''),
+    'pending_guard': ('H.binding_page=page A.review_binding(row) H.binding_confirm=true H.command=command', 'assert(!button("binding_remove_ask").enabled && button("binding_remove")==nil) A.submit_binding() assert(H.calls.len()==0)'),
+    'result': ('A.binding_received(result)', 'assert(has(A.t("Room Removed","已移除审批对话"))) assert(has(A.t("Permissions taken back","撤销的工具权限")) && has(""+2)) button("binding_result_refresh").on_click() assert(H.calls[0].service=="hagency.approval_bindings.list")'),
 }
 callbacks = {
     'query_changes_reset_scroll': '''
-let ui={heading:{render:fn(){}} navigation:{render:fn(){}} notice:{set_text:fn(text){} set_visible:fn(visible){}} content:{reset_scroll:fn(){H.reset_count=H.reset_count+1} body:{render:fn(){}}}}
+let ui={heading:{render:fn(){} set_visible:fn(visible){}} navigation:{render:fn(){} set_visible:fn(visible){}} page_bar:{render:fn(){}} alert_layer:{render:fn(){}} notice:{set_text:fn(text){} set_visible:fn(visible){}} content:{reset_scroll:fn(){H.reset_count=H.reset_count+1} remember_scroll:fn(key){} restore_scroll:fn(key){} body:{render:fn(){} page:{render:fn(){}}}}}
 H.reset_count=0 H.rendered_route=""
 ''' + redraw + '''
 A.redraw() assert(H.reset_count==1)
@@ -79,10 +92,10 @@ H.binding_resource="other" A.redraw() assert(H.reset_count==4)
     'restart_recovery': 'A.recover_native({operation:"retire_approval_binding" commandId:"original" input:command.args}) assert(H.calls[0].service=="hagency.intent.retry" && H.calls[0].args.commandId=="original") H.callback({operation:"retire_approval_binding" data:result}) assert(H.page=="approval_binding_result" && H.ack=="original" && H.calls.len()==1)',
 }
 records=[]
-for lang in ['en','zh']:
-    base=PREFIX+helpers+retry+recover+fixture+('A.t=fn(en,zh){return zh}\n' if lang=='zh' else '')
+for lang,locale in LANGUAGES:
+    base=prefix(source,locale)+fixture
     for name,(state,check) in cases.items():
-        code=base+state+'\nlet root=View{'+pages+'}\ncollect(root)\n'+check
+        code=base+state+'\nlet draw=fn(){texts.clear() let root=View{'+pages+'} collect(root) return root}\nlet root=draw()\n'+check
         script=a.output/(name+'-'+lang+'.splash');script.write_text(code+'\ntrue\n')
         r=subprocess.run([str(a.vm.resolve()),'eval',str(script)],text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
         script.with_suffix('.log').write_text(r.stdout);records.append({'case':name+'-'+lang,'passed':r.returncode==0})

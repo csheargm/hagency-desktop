@@ -110,6 +110,8 @@ messages! {
     StateStoppedBody => "Your resources and settings are saved. Resume hosting when you are ready.", "资源和设置已保留，您可以随时恢复托管。";
     StateOfflineTitle => "Hosting is offline", "托管离线";
     StateOfflineBody => "The Hagency server can't be reached. Work resumes when the connection returns.", "无法连接 Hagency 服务器。连接恢复后会继续工作。";
+    StateOwnerHandoffTitle => "Waiting to take over hosting", "正在等待接管托管";
+    StateOwnerHandoffBody => "Another Hagency process still holds this computer’s hosting data. Hosting will retry when it releases the data. If this continues, close the other Hagency window or stop the hosting service that holds it.", "另一个 Hagency 进程仍在使用本机托管数据。释放后托管将自动重试。如果持续等待，请关闭另一个 Hagency 窗口或停止占用数据的托管服务。";
     StateClockAheadBody => "This computer's clock is ahead of the Hagency server's by more than the server allows. Turn on automatic date and time in the system settings; hosting then resumes by itself within about a minute.", "本机时钟比 Hagency 服务器的时钟快，超出了服务器允许的范围。请在系统设置中开启自动设置日期与时间，托管会在约一分钟内自动恢复。";
     StateFailedTitle => "Hosting stopped with an error", "托管因错误停止";
     StateFailedBody => "Review the details, then resume hosting.", "请查看详细信息，然后恢复托管。";
@@ -463,6 +465,8 @@ pub mod phrase {
             ("matrix_authorization_unavailable" | "matrix_authorization_required", true) => "浏览器授权暂不可用。请检查连接并完成浏览器登录，然后重试。",
             ("owner_root_busy" | "owner_root_busy_or_invalid", false) => "Signed in, but this account's resources are still in use by another Hagency on this Mac. Quit it, then start the hosting service.",
             ("owner_root_busy" | "owner_root_busy_or_invalid", true) => "已登录，但这台 Mac 上另一个 Hagency 仍在使用此账号的资源。请退出它，然后启动托管服务。",
+            ("owner_handoff_waiting", false) => "Signed in. Hosting is waiting for the previous Hagency process to release its data.",
+            ("owner_handoff_waiting", true) => "已登录。正在等待原 Hagency 进程释放托管数据。",
             ("registration_pending", false) => "Signed in, but this Mac's executor registration did not finish. Start the hosting service to retry it.",
             ("registration_pending", true) => "已登录，但这台 Mac 的执行端注册尚未完成。请启动托管服务以重试。",
             ("owner_root_not_registered" | "owner_root_invalid" | "owner_root_record_invalid" | "owner_root_registry_unavailable"

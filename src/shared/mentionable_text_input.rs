@@ -70,12 +70,27 @@ pub struct MentionableTextInput {
     #[rust] possible_mentions: Mentions,
     #[rust] mention_text: MentionText,
     #[rust] focus_after_draw: bool,
+    #[rust] mention_selection_key: Option<KeyCode>,
     #[cfg(feature = "onboarding-test-support")]
     #[rust] review_members: Option<Vec<MentionItem>>,
 }
 
+/// Consume repeats of the press which already accepted a mention.
+fn repeating_mention_selection(selected: &mut Option<KeyCode>, event: &Event) -> bool {
+    match event {
+        Event::KeyDown(key) if key.is_repeat => return *selected == Some(key.key_code),
+        Event::KeyDown(_) | Event::WindowLostFocus(_) => *selected = None,
+        Event::KeyUp(key) if *selected == Some(key.key_code) => *selected = None,
+        _ => {}
+    }
+    false
+}
+
 impl Widget for MentionableTextInput {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        if repeating_mention_selection(&mut self.mention_selection_key, event) {
+            return;
+        }
         let uid = self.widget_uid();
         // External edits (dictation, toolbar insertions) use TextInput directly.
         self.sync_mentions();
@@ -111,8 +126,9 @@ impl Widget for MentionableTextInput {
                             popup_ref.move_focus(cx, -1);
                             return;
                         }
-                        KeyCode::ReturnKey => {
+                        KeyCode::ReturnKey | KeyCode::NumpadEnter => {
                             if let Some(item) = popup_ref.focused_item() {
+                                self.mention_selection_key = Some(ke.key_code);
                                 self.selection_made(cx, item);
                                 return;
                             }
@@ -779,6 +795,24 @@ fn detect_trigger(text: &str, cursor_byte: usize, allow_slash_commands: bool) ->
     Some((kind, token_start, query))
 }
 
+
+#[cfg(test)]
+mod selection_key_tests {
+    use super::*;
+
+    #[test]
+    fn held_picker_key_does_not_become_a_submit_press() {
+        for code in [KeyCode::ReturnKey, KeyCode::NumpadEnter] {
+            let key = KeyEvent { key_code: code, ..Default::default() };
+            let repeat = Event::KeyDown(KeyEvent { is_repeat: true, ..key });
+            let mut selected = Some(code);
+            assert!(repeating_mention_selection(&mut selected, &repeat));
+            assert!(!repeating_mention_selection(&mut selected, &Event::KeyUp(key)));
+            assert!(!repeating_mention_selection(&mut selected, &Event::KeyDown(key)));
+            assert!(!repeating_mention_selection(&mut selected, &repeat));
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests_detect_trigger {

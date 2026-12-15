@@ -4,7 +4,7 @@ import argparse, json, subprocess
 from pathlib import Path
 from check_full_bundle import APP, fixture
 
-CHECKS = '''
+CHECKS = r'''
 H.session={account:"@owner:test"}
 let row={approval:{id:"sap_private" agentName:"Agent" ownerMxid:"@owner:test" request:{encrypted:{requestDigest:"opaque"} sessionAllowed:true}} decision:nil canDecide:false encryptedPending:true}
 H.shared_approvals=[row]

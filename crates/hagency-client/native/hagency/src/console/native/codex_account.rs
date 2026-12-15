@@ -69,17 +69,23 @@ impl NativeManagement {
             if !paths.shared {
                 return Err(failure(409, "provider_profile_mismatch"));
             }
-            self.codex_executable()?;
+            #[cfg(test)]
+            let has_fixture = self.owner.0.codex_executable.lock().unwrap().is_some();
+            #[cfg(not(test))]
+            let has_fixture = false;
+            if !has_fixture {
+                owner_provider::installed_executable().map_err(|error| failure(error.status, error.code))?;
+            }
             Ok(paths)
         }
     }
 
-    fn codex_executable(&self) -> Result<std::path::PathBuf, NativeError> {
+    async fn codex_executable(&self) -> Result<std::path::PathBuf, NativeError> {
         #[cfg(test)]
         if let Some(path) = self.owner.0.codex_executable.lock().unwrap().clone() {
             return Ok(path);
         }
-        owner_provider::executable().map_err(|error| failure(error.status, error.code))
+        owner_provider::executable().await.map_err(|error| failure(error.status, error.code))
     }
 
     /// The connected home as the caller last saw it, or `provider_account_changed`.
@@ -119,7 +125,7 @@ impl NativeManagement {
         expected_revision: &str,
     ) -> Result<ProviderStatus, NativeError> {
         let paths = self.codex_current(context, expected_revision).await?;
-        let executable = self.codex_executable()?;
+        let executable = self.codex_executable().await?;
         let catalog = owner_provider::managed::inspect_original_models(
             &paths,
             &self.owner.0.host.console.0.owner_provider,
@@ -141,7 +147,7 @@ impl NativeManagement {
         deadline: Instant,
     ) -> Result<(hagency_store::owner_resources::VerifiedProviderAccount, ProviderStatus), NativeError> {
         let paths = self.codex_current(context, expected_revision).await?;
-        let executable = self.codex_executable()?;
+        let executable = self.codex_executable().await?;
         let observed = owner_provider::managed::inspect_original_resource(
             &paths,
             &self.owner.0.host.console.0.owner_provider,
@@ -224,7 +230,7 @@ impl NativeManagement {
             .authorize(&context, Permission::ReadAccountModels)
             .map_err(store_error)?;
         let paths = self.codex_current(&context, &input.expected_revision).await?;
-        let executable = self.codex_executable()?;
+        let executable = self.codex_executable().await?;
         let cache_key =
             super::probe_cache::codex_models_key(&paths, &input.expected_revision, &executable);
         let cached = self

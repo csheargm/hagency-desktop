@@ -243,6 +243,9 @@ impl Profile {
                 hagency_platform::codex_process_home(&self.home)?.into_os_string(),
             ),
             ("CODEX_HOME".into(), self.codex_home.as_os_str().into()),
+            // Codex discovers system proxies even in a clean environment. The Room
+            // MCP server listens on IPv4 loopback and must be reached directly.
+            ("NO_PROXY".into(), "127.0.0.1".into()),
         ]);
         for name in ["PATH", "USER", "TMPDIR", "SystemRoot"] {
             if let Some(value) = std::env::var_os(name) {
@@ -1146,10 +1149,11 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<R, W> {
         }
         let reply=self.rpc("initialize",value!({"clientInfo":{"name":"hagency-client","title":"Hagency Client","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}})).await?;
         // Before `initialized`, so an older Codex is never given work.
-        if !reply["userAgent"]
-            .as_str()
-            .is_some_and(hagency_runtime::codex::version::supported)
-        {
+        let user_agent = reply["userAgent"].as_str().unwrap_or_default();
+        if !hagency_runtime::codex::version::supported(user_agent) {
+            let version = hagency_runtime::codex::version::from_user_agent(user_agent)
+                .filter(|version| hagency_runtime::codex::version::parse_release(version).is_some());
+            tracing::warn!(version, "{}", hagency_runtime::codex::version::REQUIRED);
             return Err(Error::Protocol(hagency_runtime::codex::version::REQUIRED));
         }
         self.write(value!({"method":"initialized"})).await?;
@@ -2483,6 +2487,14 @@ mod tests {
             web_search: true,
         };
         profile.validate().unwrap();
+        let launch = profile.launch(&[]).unwrap();
+        assert_eq!(
+            launch
+                .environment
+                .get(std::ffi::OsStr::new("NO_PROXY"))
+                .map(|v| v.as_os_str()),
+            Some(std::ffi::OsStr::new("127.0.0.1"))
+        );
         let mut dedicated = profile.clone();
         dedicated.shared_auth = false;
         #[cfg(unix)]

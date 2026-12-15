@@ -82,6 +82,23 @@ fn midnight(zone: Tz, date: NaiveDate) -> Result<u64, Error> {
     )
 }
 
+/// Validate the calendar label of a historical quota observation, even when
+/// the original calendar has since been replaced.
+pub fn valid_period_key(key: &str) -> bool {
+    let bytes = key.as_bytes();
+    if !matches!(bytes.len(), 7 | 10) || bytes[4] != b'-'
+        || !bytes[..4].iter().all(u8::is_ascii_digit)
+        || !bytes[5..7].iter().all(u8::is_ascii_digit) {
+        return false;
+    }
+    if bytes.len() == 7 {
+        return matches!(&key[5..], "01" | "02" | "03" | "04" | "05" | "06"
+            | "07" | "08" | "09" | "10" | "11" | "12");
+    }
+    bytes[7] == b'-' && bytes[8..].iter().all(u8::is_ascii_digit)
+        && NaiveDate::parse_from_str(key, "%Y-%m-%d").is_ok()
+}
+
 impl Calendar {
     pub fn validate(&self) -> Result<(), Error> {
         self.zone().map(|_| ())

@@ -254,6 +254,9 @@ mod tests {
         for (id, operation, code, terminal) in [
             ("prepare", OwnerOperation::PrepareGrant, "management_access_required", true),
             ("scope", OwnerOperation::PrepareGrant, "management_scope_changed", true),
+            ("successor", OwnerOperation::PrepareSuccessor, "management_scope_changed", true),
+            ("successor-access", OwnerOperation::PrepareSuccessor, "management_access_required", true),
+            ("successor-unknown", OwnerOperation::PrepareSuccessor, "management_outcome_unknown", false),
             ("confirm", OwnerOperation::ConfirmGrant, "management_access_required", false),
             ("unknown", OwnerOperation::PrepareGrant, "management_outcome_unknown", false),
         ] {

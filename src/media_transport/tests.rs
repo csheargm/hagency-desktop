@@ -10,6 +10,12 @@ async fn fetch_with_timeout(
 ) -> matrix_sdk::Result<Vec<u8>> {
     super::fetch_with_current(client, request, timeout, std::sync::Arc::new(|| true)).await
 }
+async fn fetch_cache_only(
+    client: &Client,
+    request: &MediaRequestParameters,
+) -> matrix_sdk::Result<Vec<u8>> {
+    super::fetch_cache_only_with_current(client, request, std::sync::Arc::new(|| true)).await
+}
 use matrix_sdk::ruma::api::MatrixVersion;
 use std::{
     io::Write,
@@ -67,14 +73,14 @@ impl Server {
                     let _ = write!(
                         socket,
                         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        (8 * 1024 * 1024) + 1
+                        crate::memory_budget::IMAGE_FILE_BYTES + 1
                     );
                 } else if path.contains("/chunked") {
                     let _ = write!(
                         socket,
                         "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
                     );
-                    let chunk = vec![1; (8 * 1024 * 1024) / 2 + 1];
+                    let chunk = vec![1; crate::memory_budget::IMAGE_FILE_BYTES / 2 + 1];
                     for _ in 0..2 {
                         let _ = write!(socket, "{:x}\r\n", chunk.len());
                         let _ = socket.write_all(&chunk);
@@ -122,6 +128,39 @@ impl Server {
             .await
             .unwrap();
         client.matrix_auth().restore_session(serde_json::from_value(serde_json::json!({"access_token":"fixture-token","user_id":"@test:example.org","device_id":"PREVIEW"})).unwrap(),Default::default()).await.unwrap();
+        client
+    }
+    pub(crate) async fn client_with_sqlite_store(
+        &self,
+        version: MatrixVersion,
+        store_path: &std::path::Path,
+    ) -> Client {
+        let client = Client::builder()
+            .http_client(
+                matrix_sdk::reqwest::Client::builder()
+                    .no_proxy()
+                    .build()
+                    .unwrap(),
+            )
+            .homeserver_url(&self.url)
+            .server_versions([version])
+            .sqlite_store(store_path, Some("secret"))
+            .build()
+            .await
+            .unwrap();
+        client
+            .matrix_auth()
+            .restore_session(
+                serde_json::from_value(serde_json::json!({
+                    "access_token": "fixture-token",
+                    "user_id": "@test:example.org",
+                    "device_id": "PREVIEW"
+                }))
+                .unwrap(),
+                Default::default(),
+            )
+            .await
+            .unwrap();
         client
     }
 }
@@ -236,5 +275,139 @@ async fn preview_deadline_covers_queue_and_body_and_releases_permits() {
     assert_eq!(
         fetch(&client, &request("recovered")).await.unwrap(),
         b"preview"
+    );
+}
+
+#[tokio::test]
+async fn encrypted_thumbnail_and_full_file_share_one_network_download() {
+    let mut source = std::io::Cursor::new(b"encrypted single download payload".to_vec());
+    let mut encryptor = matrix_sdk_base::crypto::AttachmentEncryptor::new(&mut source);
+    let mut ciphertext = Vec::new();
+    encryptor.read_to_end(&mut ciphertext).unwrap();
+    let mut descriptor = serde_json::to_value(encryptor.finish()).unwrap();
+    descriptor["url"] = "mxc://example.org/encrypted".into();
+    let encrypted_source = MediaSource::Encrypted(Box::new(
+        serde_json::from_value(descriptor).unwrap(),
+    ));
+
+    let tempdir = tempfile::tempdir().unwrap();
+    let server = Server::new(ciphertext);
+    let client = server
+        .client_with_sqlite_store(MatrixVersion::V1_11, tempdir.path())
+        .await;
+
+    let thumb_request = MediaRequestParameters {
+        source: encrypted_source.clone(),
+        format: MediaFormat::Thumbnail(matrix_sdk::media::MediaThumbnailSettings::new(
+            matrix_sdk::ruma::uint!(400),
+            matrix_sdk::ruma::uint!(400),
+        )),
+    };
+    let full_request = MediaRequestParameters {
+        source: encrypted_source,
+        format: MediaFormat::File,
+    };
+
+    assert_eq!(
+        fetch(&client, &thumb_request).await.unwrap(),
+        b"encrypted single download payload"
+    );
+    assert_eq!(
+        fetch(&client, &full_request).await.unwrap(),
+        b"encrypted single download payload"
+    );
+
+    let requests = server.requests.lock().unwrap();
+    let media_requests: Vec<_> = requests
+        .iter()
+        .filter(|request| request.contains("/media/"))
+        .collect();
+    assert_eq!(
+        media_requests.len(),
+        1,
+        "expected exactly 1 HTTP GET for media across thumbnail and full-file reads, got: {media_requests:?}"
+    );
+}
+
+#[tokio::test]
+async fn cache_only_never_hits_network_and_survives_client_restart_via_sqlite() {
+    let mut source = std::io::Cursor::new(b"persisted encrypted image bytes".to_vec());
+    let mut encryptor = matrix_sdk_base::crypto::AttachmentEncryptor::new(&mut source);
+    let mut ciphertext = Vec::new();
+    encryptor.read_to_end(&mut ciphertext).unwrap();
+    let mut descriptor = serde_json::to_value(encryptor.finish()).unwrap();
+    descriptor["url"] = "mxc://example.org/encrypted".into();
+    let encrypted_source = MediaSource::Encrypted(Box::new(
+        serde_json::from_value(descriptor).unwrap(),
+    ));
+
+    let tempdir = tempfile::tempdir().unwrap();
+    let server = Server::new(ciphertext);
+    let client = server
+        .client_with_sqlite_store(MatrixVersion::V1_11, tempdir.path())
+        .await;
+
+    let full_request = MediaRequestParameters {
+        source: encrypted_source.clone(),
+        format: MediaFormat::File,
+    };
+    let thumb_request = MediaRequestParameters {
+        source: encrypted_source,
+        format: MediaFormat::Thumbnail(matrix_sdk::media::MediaThumbnailSettings::new(
+            matrix_sdk::ruma::uint!(400),
+            matrix_sdk::ruma::uint!(400),
+        )),
+    };
+
+    let media_request_count = || {
+        server
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| request.contains("/media/"))
+            .count()
+    };
+
+    // 1) Uncached MXC returns PreviewLimit::NotCached with 0 media network requests.
+    let err = fetch_cache_only(&client, &thumb_request).await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            Error::UnknownError(ref e)
+                if matches!(e.downcast_ref::<PreviewLimit>(), Some(PreviewLimit::NotCached))
+        ),
+        "expected PreviewLimit::NotCached, got {err:?}"
+    );
+    assert_eq!(media_request_count(), 0);
+
+    // 2) Normal fetch downloads and writes to SQLite (1 media HTTP request).
+    assert_eq!(
+        fetch(&client, &thumb_request).await.unwrap(),
+        b"persisted encrypted image bytes"
+    );
+    assert_eq!(media_request_count(), 1);
+
+    // 3) Drop Client and build a second Client on the same SQLite store (simulating restart).
+    drop(client);
+    let restarted_client = server
+        .client_with_sqlite_store(MatrixVersion::V1_11, tempdir.path())
+        .await;
+    assert_eq!(
+        fetch_cache_only(&restarted_client, &full_request)
+            .await
+            .unwrap(),
+        b"persisted encrypted image bytes"
+    );
+    assert_eq!(
+        fetch_cache_only(&restarted_client, &thumb_request)
+            .await
+            .unwrap(),
+        b"persisted encrypted image bytes"
+    );
+    assert_eq!(
+        media_request_count(),
+        1,
+        "cache_only after client restart must issue 0 new media HTTP requests"
     );
 }

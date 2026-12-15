@@ -242,6 +242,7 @@ A.project_state_text = fn(state){
     return state
 }
 A.error_text = fn(code){
+    if code=="shared_encryption_unavailable" {return A.t("Ask your server admin to enable encrypted messages for pooled Agents, then try again.","请联系服务器管理员开启资源池 Agent 加密投递后重试。")}
     if code=="device_setup_required" {return A.t("Open This Computer and finish device setup for this account.", "请打开「这台电脑」，为当前账号完成设备设置。")}
     if code=="pool_containers_unavailable" {return A.t("This computer could not keep the container choice, so the pool was not created. Check the Hosting dashboard, or turn containers off and create it again.","这台电脑无法保存容器选项，因此没有创建资源池。请查看托管控制台，或关闭容器后重新创建。")}
     if code == "authorization_time_window_unavailable" {return A.t("The server authorization is outside its time window. Check the device and server clocks, then retry.","服务器授权不在有效时间内。请核对本机和服务器的时钟后重试。")}
@@ -17720,6 +17721,10 @@ View{width:Fill height:Fit flow:Down spacing:(12 * mod.widgets.RINX_SPACING)    
                 }}
                 if H.agent_control.observedAtUtc != nil {mod.widgets.HagencyHint{text:A.t("Checked: ", "查询时间：")+H.agent_control.observedAtUtc}}
                 if !r.intakeEnabled || !r.automaticDeliveryEnabled {mod.widgets.HagencyHint{text:A.t("Automatic processing is disabled on the server. This saved setting does not mean replies can run now.","服务器已关闭自动处理。此已保存设置不代表当前可以执行回复。")}}
+                control_encryption := mod.widgets.HagencyHint{
+                    visible:r.intakeEnabled && r.automaticDeliveryEnabled && A.recipient_optional(r,"encryptedDeliveryEnabled") == false
+                    text:A.t("Ask your admin to enable replies in encrypted rooms.","请联系服务器管理员开启加密房间的 Agent 回复功能。")
+                }
                 if r.runBlockingReason != nil && r.runBlockingReason != "already_running" {mod.widgets.HagencyHint{text:A.control_reason(r.runBlockingReason)}}
                 if H.command == nil {mod.widgets.HagencyActions{
                     if r.canRun {View{width:Fit height:Fit control_run := mod.widgets.RinxKeyPrimaryButton{enabled:!H.busy text:A.t("Enable message responses", "启用消息响应") on_click: || A.set_agent_control("running")}}}

@@ -208,6 +208,42 @@ pub(crate) fn resolve_db_path(stored: PathBuf) -> PathBuf {
     app_data_dir().join(name)
 }
 
+/// Reopening a saved device must not let the SDK initialize a new Olm
+/// account under that device ID. Read only the presence of its account row
+/// so supported older stores can still be migrated by the SDK.
+pub(crate) async fn existing_device_store(stored: PathBuf) -> anyhow::Result<PathBuf> {
+    let directory = resolve_db_path(stored);
+    tokio::task::spawn_blocking(move || {
+        use rusqlite::{Connection, OpenFlags};
+        let path = directory.join("matrix-sdk-crypto.sqlite3");
+        let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|_| anyhow!("Cannot open the original encryption store for this saved device."))?;
+        let exists: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM kv WHERE key='account' AND length(value)>0)",
+            [], |row| row.get(0),
+        )?;
+        if !exists {
+            bail!("The original encryption account for this saved device is missing.");
+        }
+        Ok(directory)
+    }).await?
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn saved_device_never_initializes_a_missing_crypto_store() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().to_owned();
+    let file = path.join("matrix-sdk-crypto.sqlite3");
+    assert!(existing_device_store(path.clone()).await.is_err());
+    assert!(!file.exists());
+    let db = rusqlite::Connection::open(&file).unwrap();
+    db.execute_batch("CREATE TABLE kv(key TEXT PRIMARY KEY,value BLOB)").unwrap();
+    assert!(existing_device_store(path.clone()).await.is_err());
+    db.execute("INSERT INTO kv VALUES('account',x'01')", []).unwrap();
+    assert_eq!(existing_device_store(path.clone()).await.unwrap(), path);
+}
+
 /// Returns the set of `db` paths referenced by any saved session file.
 ///
 /// Scan every saved user session directory, not only the most recent one.
@@ -540,7 +576,7 @@ async fn restore_session_inner(
         status: status_str,
     });
     let original_stored = client_session.db_path.clone();
-    let db_path = resolve_db_path(client_session.db_path);
+    let db_path = existing_device_store(client_session.db_path).await?;
     if db_path != original_stored {
         log!(
             "Stored db_path '{}' relocated to '{}'",

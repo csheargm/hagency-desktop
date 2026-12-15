@@ -348,3 +348,90 @@ fn a_message_sent_again_mentions_only_the_agents_it_names_and_is_no_reply() {
     assert_eq!(mentions.user_ids.into_iter().collect::<Vec<_>>(), vec![agent]);
     assert!(!mentions.room);
 }
+
+#[test]
+fn upload_thumbnail_downscales_large_static_rasters_and_skips_small_or_animated() {
+    let large = ::image::RgbaImage::from_pixel(1200, 800, ::image::Rgba([0x20, 0x80, 0xC0, 0xFF]));
+    let mut large_png = Vec::new();
+    ::image::DynamicImage::ImageRgba8(large)
+        .write_to(&mut std::io::Cursor::new(&mut large_png), ::image::ImageFormat::Png)
+        .unwrap();
+
+    assert!(should_generate_upload_thumbnail(
+        "image/png",
+        &large_png,
+        Some((1200, 800))
+    ));
+    let thumb = generate_upload_thumbnail(&large_png, "screenshot.png")
+        .expect("large static PNG should produce a thumbnail");
+    assert_eq!(thumb.content_type, mime::IMAGE_PNG);
+    assert_eq!(u64::from(thumb.width), 512);
+    assert!(u64::from(thumb.height) > 0 && u64::from(thumb.height) <= 512);
+    assert_eq!(u64::from(thumb.size), thumb.data.len() as u64);
+    assert!(thumb.data.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+    assert!(!should_generate_upload_thumbnail(
+        "image/png",
+        &large_png,
+        Some((512, 512))
+    ));
+    assert!(!should_generate_upload_thumbnail(
+        "image/apng",
+        &large_png,
+        Some((1200, 800))
+    ));
+    assert!(!should_generate_upload_thumbnail(
+        "image/svg+xml",
+        b"<svg/>",
+        Some((1200, 800))
+    ));
+
+    // Minimal animated WebP header (VP8X with animation flag 0x02).
+    let mut anim_webp = b"RIFF\x12\0\0\0WEBPVP8X\x0a\0\0\0".to_vec();
+    anim_webp.extend_from_slice(&[0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    assert!(!should_generate_upload_thumbnail(
+        "image/webp",
+        &anim_webp,
+        Some((1200, 800))
+    ));
+
+    assert!(generate_upload_thumbnail(b"not an image", "broken.png").is_none());
+}
+
+#[test]
+fn upload_thumbnail_applies_exif_orientation_before_png_encoding() {
+    let raw = ::image::RgbImage::from_pixel(1200, 800, ::image::Rgb([0x30, 0x90, 0xE0]));
+    let mut jpeg = Vec::new();
+    ::image::DynamicImage::ImageRgb8(raw)
+        .write_to(&mut std::io::Cursor::new(&mut jpeg), ::image::ImageFormat::Jpeg)
+        .unwrap();
+    assert_eq!(&jpeg[..2], &[0xFF, 0xD8]);
+
+    // Build an APP1 EXIF segment specifying Orientation = 6 (Rotate 90 CW).
+    let mut exif_app1 = vec![0xFF, 0xE1, 0x00, 0x22];
+    exif_app1.extend_from_slice(b"Exif\0\0");
+    exif_app1.extend_from_slice(b"II\x2A\x00\x08\x00\x00\x00");
+    exif_app1.extend_from_slice(&[
+        0x01, 0x00, // 1 IFD entry
+        0x12, 0x01, // Tag 0x0112 (Orientation)
+        0x03, 0x00, // Type SHORT
+        0x01, 0x00, 0x00, 0x00, // Count 1
+        0x06, 0x00, 0x00, 0x00, // Value 6 (Rotate 90 CW)
+        0x00, 0x00, 0x00, 0x00, // Next IFD = 0
+    ]);
+
+    let mut oriented_jpeg = Vec::with_capacity(jpeg.len() + exif_app1.len());
+    oriented_jpeg.extend_from_slice(&jpeg[..2]);
+    oriented_jpeg.extend_from_slice(&exif_app1);
+    oriented_jpeg.extend_from_slice(&jpeg[2..]);
+
+    let thumb = generate_upload_thumbnail(&oriented_jpeg, "portrait.jpg")
+        .expect("EXIF-oriented JPEG should produce a thumbnail");
+    assert_eq!(thumb.content_type, mime::IMAGE_PNG);
+    assert_eq!(u64::from(thumb.height), 512, "rotated 1200x800 should become portrait (h=512)");
+    assert!(
+        u64::from(thumb.width) > 0 && u64::from(thumb.width) < 512,
+        "rotated width should be < 512, got {}",
+        thumb.width
+    );
+}

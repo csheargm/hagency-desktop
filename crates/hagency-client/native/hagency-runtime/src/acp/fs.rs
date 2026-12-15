@@ -10,6 +10,7 @@ const MAX_FILE_BYTES: usize = 2 * 1024 * 1024;
 #[derive(Debug, Clone)]
 pub struct WorkspaceFs {
     roots: Vec<PathBuf>,
+    pub(crate) room_schemas: crate::antigravity::RoomSchemas,
     allow_read: bool,
     allow_write: bool,
 }
@@ -31,6 +32,7 @@ impl WorkspaceFs {
         }
         Self {
             roots,
+            room_schemas: Default::default(),
             allow_read,
             allow_write,
         }
@@ -50,6 +52,10 @@ impl WorkspaceFs {
     ) -> Result<ReadTextFileResponse, JsonRpcError> {
         if !self.allow_read {
             return Err(rpc_err(error_code::METHOD_NOT_FOUND, "fs/read_text_file is disabled"));
+        }
+        // A read-only declaration never makes the provider directory a workspace root.
+        if let Some(schema) = self.room_schemas.content(Path::new(&req.path)) {
+            return Ok(ReadTextFileResponse { content: slice_lines(schema, req.line, req.limit) });
         }
         let target = self.resolve_existing(&req.path)?;
         let meta = tokio::fs::metadata(&target)

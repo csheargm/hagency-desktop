@@ -20,12 +20,12 @@ start_timeout=fn(delay,done){delays.push({delay:delay done:done})}
 let old={items:[] marker:"old" nextAfter:nil}
 let fresh={items:[] marker:"fresh" nextAfter:nil}
 let view=fn(kind){H.page="web_overview" w.kind=kind w.after=nil w.readKind=kind w.readQuery={after:nil} w.data=old}
-let settings=fn(){H.page="web_catalog" w.resourceId="resource_a" w.section="settings" w.after=nil w.catalog={resourceId:"resource_a" revision:"original" rateCapPerDay:100} w.rate="100"}
+let settings=fn(){H.page="web_catalog" w.resourceId="resource_a" w.section="settings" w.after=nil w.catalog={resourceId:"resource_a" revision:"original" rateCapPerDay:100000000} w.rate=A.web_rate_text(100000000)}
 let connection=fn(){H.page="web_connection" c.id="server.example" c.detail={id:c.id allocatedTokens:100 revision:1} c.tokens="100"}
 let answer=fn(index,value){replies[index]({is_ok:true data:value})}
 '''
 CASES = {
-    'timer_observes_without_clearing_data_or_notice': 'view("usage") H.notice="Keep this notice" A.web_auto_refresh() assert(calls.len()==1 && w.data==old && H.busy && r.inFlight && delays.len()==1 && delays[0].delay==15) answer(0,fresh) assert(w.data==fresh && H.notice=="Keep this notice" && !H.busy && !r.inFlight)',
+    'timer_observes_without_clearing_data_or_notice': 'view("usage") H.notice="Keep this notice" A.web_auto_refresh() assert(calls.len()==1 && w.data==old && !H.busy && r.inFlight && delays.len()==1 && delays[0].delay==15) answer(0,fresh) assert(w.data==fresh && H.notice=="Keep this notice" && !H.busy && !r.inFlight)',
     'timer_waits_while_hidden': 'view("usage") mod.refresh_visibility("hidden") A.web_auto_refresh() assert(calls.len()==0 && delays.len()==1 && !r.visible)',
     'focus_return_reads_immediately_without_an_extra_timer': 'view("workforce") mod.refresh_visibility("hidden") mod.refresh_visibility("visible") assert(calls.len()==1 && calls[0].service=="hagency.web.workforce" && delays.len()==0)',
     'inflight_read_is_not_overlapped': 'view("usage") A.web_refresh_now() A.web_refresh_now() mod.refresh_visibility("visible") assert(calls.len()==1) answer(0,fresh) A.web_refresh_now() assert(calls.len()==2)',
@@ -47,8 +47,8 @@ CASES = {
     'catalog_rate_draft_survives_focus_and_manual_refresh': 'settings() w.rate="250" mod.refresh_visibility("visible") A.refresh_page() assert(calls.len()==0 && w.rate=="250" && w.catalog.revision=="original")',
     'catalog_offer_draft_survives': 'settings() w.section="offers" w.draft={role:"coding" count:"5"} A.web_refresh_now() assert(calls.len()==0 && w.draft.count=="5")',
     'trust_draft_survives': 'settings() w.section="trust" w.trustRoom="!draft:example.org" A.web_refresh_now() w.trustRoom="" w.trustName="draft" A.web_refresh_now() assert(calls.len()==0)',
-    'clean_catalog_updates_without_navigation': 'settings() A.web_refresh_now() assert(calls[0].service=="hagency.web_catalog.get") answer(0,{resourceId:"resource_a" revision:"new" rateCapPerDay:200}) assert(w.rate=="200" && w.catalog.revision=="new" && H.page=="web_catalog")',
-    'rate_typing_during_read_preserves_original_revision': 'settings() A.web_refresh_now() w.rate="321" answer(0,{resourceId:"resource_a" revision:"new" rateCapPerDay:200}) assert(w.rate=="321" && w.catalog.revision=="original")',
+    'clean_catalog_updates_without_navigation': 'settings() A.web_refresh_now() assert(calls[0].service=="hagency.web_catalog.get") answer(0,{resourceId:"resource_a" revision:"new" rateCapPerDay:200000000}) assert(w.rate==A.web_rate_text(200000000) && w.rate!=A.web_rate_text(100000000) && w.catalog.revision=="new" && H.page=="web_catalog")',
+    'rate_typing_during_read_preserves_original_revision': 'settings() A.web_refresh_now() w.rate="321" answer(0,{resourceId:"resource_a" revision:"new" rateCapPerDay:200000000}) assert(w.rate=="321" && w.catalog.revision=="original")',
     'connection_allowance_draft_is_not_reset': 'connection() c.tokens="321" mod.refresh_visibility("visible") A.refresh_page() assert(calls.len()==0 && c.tokens=="321" && c.detail.revision==1)',
     'clean_connection_update_preserves_identity': 'connection() A.web_refresh_now() answer(0,{id:c.id allocatedTokens:200 revision:2}) assert(c.tokens=="200" && c.detail.revision==2 && H.page=="web_connection")',
     'connection_wrong_identity_is_ignored': 'connection() A.web_refresh_now() answer(0,{id:"other.example" allocatedTokens:200 revision:2}) assert(c.tokens=="100" && c.detail.revision==1)',
@@ -56,7 +56,7 @@ CASES = {
     'wizard_and_native_configuration_forms_are_not_refreshed': 'for page in ["wizard","project_wizard","agent_wizard","resource_edit","resource_create","personal_agent","web_connection_new","web_catalog_command","provider_connect","account_prepare"]{H.page=page A.web_refresh_now()} assert(calls.len()==0)',
     'resource_name_editor_is_preserved': 'H.page="resource_detail" H.resource_id="resource_a" H.resource_name_mode="edit" H.resource_name_draft={name:"typing"} A.web_refresh_now() assert(calls.len()==0 && H.resource_name_draft.name=="typing")',
     'expanded_resource_list_is_not_truncated': 'H.page="resources" for i in 0..17{H.resources.push({id:"resource_"+i})} A.web_refresh_now() assert(calls.len()==0 && H.resources.len()==17)',
-    'resource_detail_refresh_keeps_selected_id': 'H.page="resource_detail" H.resource_id="resource_a" A.web_refresh_now() assert(calls[0].service=="hagency.resources.get") answer(0,{protocol:"hagency-management-v1" resource:{id:"resource_a"}}) assert(H.resource_detail.resource.id=="resource_a")',
+    'resource_detail_refresh_keeps_selected_id': 'H.page="resource_detail" H.resource_id="resource_a" A.web_refresh_now() assert(calls[0].service=="hagency.resources.get") answer(0,{protocol:"hagency-management-v1" resource:{id:"resource_a"} choices:[] editing:{allowed:false}}) assert(H.resource_detail.resource.id=="resource_a")',
     'alert_note_draft_is_preserved': 'H.page="resource_alert" H.alert_draft={note:"typing"} A.web_refresh_now() assert(calls.len()==0 && H.alert_draft.note=="typing")',
     'provider_account_member_cursor_is_preserved': 'H.page="provider_account" H.account_id="account_a" H.account_resource_after="resource_previous" H.account_models={selected:"keep"} A.web_refresh_now() assert(calls[0].args.id=="account_a" && calls[0].args.after=="resource_previous") answer(0,{protocol:"hagency-management-v1" account:{id:"account_a"}}) assert(H.account_models.selected=="keep")',
     'error_keeps_last_data_and_allows_next_refresh': 'view("usage") A.web_refresh_now() replies[0]({is_ok:false error:"unavailable"}) assert(w.data==old && !H.busy && !r.inFlight) A.web_refresh_now() assert(calls.len()==2)',

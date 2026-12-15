@@ -21,31 +21,25 @@ const modeMap = Object.fromEntries(hagencyModes.map(m => [m.id, m.archNodes]));
   class="arch-hub"
   data-arch-hub
   data-mode-nodes={JSON.stringify(modeMap)}
-  aria-label={t(b('Hagency modes and clickable overall architecture', 'Hagency 模式总览与整体架构图'), lang)}
+  aria-label={t(b('Hagency modes and clickable overall architecture', 'Hagency 运行模式与整体架构图'), lang)}
 >
-  <!-- 1. At-a-glance 4 Hagency Modes -->
-  <div class="modes-section">
-    <div class="section-bar">
-      <span class="eyebrow">
-        {t(b('01 / CHOOSE YOUR MODE', '01 / 一眼看懂 HAGENCY 四大模式'), lang)}
-      </span>
-      <span class="section-bar-hint">
-        {t(
-          b('Click a mode to highlight its path in the architecture below, or jump straight into its guide.', '点击模式卡片可在下方架构图高亮对应链路，或直接进入对应章节。'),
-          lang,
-        )}
-      </span>
+  <!-- Running & Deployment Modes -->
+  <div id="hagency-modes" class="modes-section">
+    <div class="cover-section-heading">
+      <h2>{t(b('Running & deployment modes', '运行与部署模式'), lang)}</h2>
+      <p>{t(b('Pick a mode to highlight its path below, or open its guide directly.', '点击卡片可在下方架构图中高亮链路，或直接进入对应指南。'), lang)}</p>
     </div>
 
     <div class="modes-grid">
       {hagencyModes.map(mode => (
         <article class:list={['mode-card', mode.accent]} data-mode-card={mode.id}>
-          <div class="mode-card-top">
-            <span class="mode-badge">
-              {mode.number} · {t(mode.category, lang)}
+          <div class="mode-card-head">
+            <span class="mode-icon" aria-hidden="true">
+              <Icon name={mode.icon} size={15} />
             </span>
+            <span class="mode-tag">{t(mode.category, lang)}</span>
           </div>
-          <h2>{t(mode.title, lang)}</h2>
+          <h3>{t(mode.title, lang)}</h3>
           <p>{t(mode.tagline, lang)}</p>
           <div class="mode-card-actions">
             <button
@@ -54,7 +48,7 @@ const modeMap = Object.fromEntries(hagencyModes.map(m => [m.id, m.archNodes]));
               data-mode-toggle={mode.id}
               aria-pressed="false"
             >
-              {t(b('Highlight path', '高亮链路'), lang)}
+              {t(b('Highlight', '查看链路'), lang)}
             </button>
             <a class="mode-go-link" href={url(lang, mode.entrySlug)}>
               <span>{t(mode.cta, lang)}</span>
@@ -66,17 +60,16 @@ const modeMap = Object.fromEntries(hagencyModes.map(m => [m.id, m.archNodes]));
     </div>
   </div>
 
-  <!-- 2. Clickable Overall Architecture Diagram -->
-  <div class="arch-section">
+  <!-- Clickable Overall Architecture Diagram -->
+  <div id="overall-architecture" class="arch-section">
     <div class="arch-bar">
       <div class="arch-bar-title">
-        <span class="eyebrow">
-          {t(b('02 / OVERALL ARCHITECTURE · CLICK ANY MODULE TO OPEN DOCS', '02 / 整体架构图 · 点击任意模块直达具体文档'), lang)}
-        </span>
+        <h2>{t(b('Overall architecture', '整体架构'), lang)}</h2>
+        <span>{t(b('Click any module to open its docs', '点击任意模块直达具体文档'), lang)}</span>
       </div>
       <div class="arch-filter-pills" role="group" aria-label={t(b('Filter architecture by mode', '按模式高亮架构'), lang)}>
         <button type="button" class="arch-pill" data-mode-filter="all" aria-pressed="true">
-          {t(b('All (12)', '全部模块'), lang)}
+          {t(b('All', '全部'), lang)}
         </button>
         {hagencyModes.map(mode => (
           <button
@@ -98,10 +91,7 @@ const modeMap = Object.fromEntries(hagencyModes.map(m => [m.id, m.archNodes]));
           <>
             <div class:list={['arch-tier', col.accent, { 'is-dashed': col.dashed }]}>
               <div class="arch-tier-head">
-                <span class="arch-tier-badge">
-                  <i aria-hidden="true" />
-                  {t(col.badge, lang)}
-                </span>
+                <i aria-hidden="true" />
                 <h3>{t(col.title, lang)}</h3>
               </div>
               <div class="arch-node-stack">
@@ -112,10 +102,9 @@ const modeMap = Object.fromEntries(hagencyModes.map(m => [m.id, m.archNodes]));
                     data-arch-node={node.id}
                   >
                     <div class="arch-node-top">
-                      <span class="arch-node-ch">CH {node.chapter}</span>
+                      <strong>{t(node.title, lang)}</strong>
                       <span class="arch-node-arrow" aria-hidden="true">↗</span>
                     </div>
-                    <strong>{t(node.title, lang)}</strong>
                     <span class="arch-node-sub">{t(node.sub, lang)}</span>
                   </a>
                 ))}
@@ -134,7 +123,7 @@ const modeMap = Object.fromEntries(hagencyModes.map(m => [m.id, m.archNodes]));
 
             {idx === 1 && (
               <div class="arch-bridge arch-bridge-teal" aria-hidden="true">
-                <span class="arch-bridge-label">{lang === 'zh-cn' ? '租约回执' : 'Leases'}</span>
+                <span class="arch-bridge-label">{lang === 'zh-cn' ? '租约' : 'Leases'}</span>
                 <svg viewBox="0 0 36 16" width="36" height="16">
                   <path d="M5 8H31M9 3.5L4 8L9 12.5M27 3.5L32 8L27 12.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
                 </svg>
@@ -145,11 +134,8 @@ const modeMap = Object.fromEntries(hagencyModes.map(m => [m.id, m.archNodes]));
         ))}
       </div>
 
-      <!-- Bottom Foundation Strip: Overview + Recovery + Reference -->
+      <!-- Bottom Foundation Strip -->
       <div class="arch-footer-strip">
-        <span class="arch-strip-label">
-          {t(b('FOUNDATION & OPERATIONS', '架构边界 · 运维恢复 · 速查参考'), lang)}
-        </span>
         <div class="arch-footer-grid">
           {archFooterNodes.map(node => (
             <a
@@ -158,10 +144,9 @@ const modeMap = Object.fromEntries(hagencyModes.map(m => [m.id, m.archNodes]));
               data-arch-node={node.id}
             >
               <div class="arch-node-top">
-                <span class="arch-node-ch">CH {node.chapter}</span>
+                <strong>{t(node.title, lang)}</strong>
                 <span class="arch-node-arrow" aria-hidden="true">↗</span>
               </div>
-              <strong>{t(node.title, lang)}</strong>
               <span class="arch-node-sub">{t(node.sub, lang)}</span>
             </a>
           ))}

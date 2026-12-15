@@ -1,0 +1,141 @@
+---
+import { b, bookMeta, t, ui, url, type Locale } from '@/data/book';
+import Icon from '@/components/Icon.astro';
+
+interface Props {
+  lang: Locale;
+}
+
+const { lang } = Astro.props;
+const isZh = lang === 'zh-cn';
+---
+<section class="whatis-hero" data-whatis-hero aria-label={t(b('What is Hagency', 'Hagency 是什么'), lang)}>
+  <div class="whatis-top">
+    <div class="whatis-copy">
+      <span class="eyebrow">
+        <span class="status-dot"></span>
+        {t(b('HAGENCY · v0.5.0-rc.22', 'HAGENCY · v0.5.0-rc.22'), lang)}
+      </span>
+      <h1>{t(bookMeta.heroTitle, lang)}</h1>
+      <p class="whatis-subtitle">
+        {t(
+          b(
+            'Human-directed AI coding on Matrix E2EE.',
+            '基于 Matrix 端到端加密的人机协同编程平台。',
+          ),
+          lang,
+        )}
+      </p>
+      <p class="whatis-lead">
+        {t(
+          b(
+            'Bring your signed-in local CLIs into private chats, team rooms, and shared pools — with zero API key upload.',
+            '复用本机已登录 CLI，接入私聊、团队房间与共享资源池——凭据永不上传，协作与审批由人掌舵。',
+          ),
+          lang,
+        )}
+      </p>
+      <div class="whatis-actions">
+        <a class="button button-small" href={url(lang, '05-create-first-agent')}>
+          {t(ui.startUsage, lang)}
+          <Icon name="arrow" size={14} />
+        </a>
+        <a class="button button-quiet button-small" href={url(lang, '02-deploy-server')}>
+          {t(ui.startReading, lang)}
+        </a>
+      </div>
+    </div>
+
+    <!-- Clean conceptual diagram: What Hagency connects at a glance -->
+    <figure
+      class="whatis-diagram"
+      aria-label={t(
+        b(
+          'Conceptual overview: Encrypted Matrix rooms connect via Hagency Server to Desktop and local coding CLIs on your own computer.',
+          'Hagency 概念示意：加密 Matrix 协作房间经由 Hagency Server 连接本机 Desktop 与本地编程 CLI，凭据永不上传。',
+        ),
+        lang,
+      )}
+    >
+      <svg viewBox="0 0 476 184" width="476" height="184" role="img" aria-hidden="true">
+        <defs>
+          <radialGradient id="wi-glow-t" cx="80%" cy="46%" r="48%">
+            <stop offset="0%" stop-color="var(--teal)" stop-opacity="0.14" />
+            <stop offset="100%" stop-color="var(--teal)" stop-opacity="0" />
+          </radialGradient>
+          <radialGradient id="wi-glow-b" cx="16%" cy="50%" r="44%">
+            <stop offset="0%" stop-color="var(--blue)" stop-opacity="0.1" />
+            <stop offset="100%" stop-color="var(--blue)" stop-opacity="0" />
+          </radialGradient>
+          <marker id="wi-arr-b" viewBox="0 0 8 8" refX="6.5" refY="4" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+            <path d="M1 1.5L6.5 4L1 6.5" fill="none" stroke="var(--blue)" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+          </marker>
+          <marker id="wi-arr-t" viewBox="0 0 8 8" refX="6.5" refY="4" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+            <path d="M1 1.5L6.5 4L1 6.5" fill="none" stroke="var(--teal)" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+          </marker>
+          <pattern id="wi-dots" width="16" height="16" patternUnits="userSpaceOnUse">
+            <circle cx="2" cy="2" r="0.8" fill="var(--line)" opacity="0.55" />
+          </pattern>
+        </defs>
+
+        <rect x="0" y="0" width="476" height="184" rx="7" fill="url(#wi-glow-t)" />
+        <rect x="0" y="0" width="476" height="184" rx="7" fill="url(#wi-glow-b)" />
+        <rect x="1" y="1" width="474" height="182" rx="6" fill="url(#wi-dots)" />
+
+        <!-- Left: Team & Rooms -->
+        <rect x="12" y="20" width="124" height="144" rx="6" fill="var(--surface)" stroke="var(--line)" />
+        <rect x="12" y="20" width="124" height="2.5" rx="1" fill="var(--blue)" />
+        <text x="22" y="38" fill="var(--blue)" font-family="var(--mono)" font-size="8.5">MATRIX E2EE</text>
+        <text x="22" y="56" fill="var(--text)" font-family="var(--font)" font-size="12" font-weight="550">
+          {isZh ? '人类与 Agent' : 'Team & Agents'}
+        </text>
+        <rect x="21" y="68" width="106" height="22" rx="4" fill="var(--bg-2)" stroke="var(--line-soft)" />
+        <text x="28" y="82" fill="var(--text)" font-family="var(--mono)" font-size="8.5">#backend · @Codex</text>
+        <rect x="21" y="96" width="106" height="22" rx="4" fill="var(--bg-2)" stroke="var(--line-soft)" />
+        <text x="28" y="110" fill="var(--text)" font-family="var(--mono)" font-size="8.5">#qa · @Claude</text>
+        <text x="74" y="146" text-anchor="middle" fill="var(--muted)" font-family="var(--font)" font-size="9.5">
+          {isZh ? '加密协作 · 人工审批' : 'Encrypted · Human-led'}
+        </text>
+
+        <!-- Arrow 1 -->
+        <line x1="140" y1="92" x2="170" y2="92" stroke="var(--blue)" stroke-width="1.4" marker-start="url(#wi-arr-b)" marker-end="url(#wi-arr-b)" />
+
+        <!-- Middle: Hagency Server -->
+        <rect x="174" y="38" width="116" height="108" rx="6" fill="var(--surface)" stroke="var(--line)" />
+        <rect x="174" y="38" width="116" height="2.5" rx="1" fill="var(--amber)" />
+        <text x="184" y="56" fill="var(--amber)" font-family="var(--mono)" font-size="8.5">SERVER</text>
+        <text x="184" y="74" fill="var(--text)" font-family="var(--font)" font-size="12" font-weight="550">Hagency Server</text>
+        <rect x="184" y="85" width="96" height="20" rx="4" fill="var(--amber-soft)" />
+        <text x="232" y="98.5" text-anchor="middle" fill="var(--amber)" font-family="var(--mono)" font-size="8.5">Palpo + Pasion</text>
+        <text x="232" y="128" text-anchor="middle" fill="var(--muted)" font-family="var(--font)" font-size="9.5">
+          {isZh ? '路由 · 限额 · 资源池' : 'Routing · Caps · Pools'}
+        </text>
+
+        <!-- Arrow 2 -->
+        <line x1="294" y1="92" x2="324" y2="92" stroke="var(--teal)" stroke-width="1.4" marker-start="url(#wi-arr-t)" marker-end="url(#wi-arr-t)" />
+
+        <!-- Right: Local Machine -->
+        <rect x="328" y="12" width="136" height="160" rx="7" fill="var(--teal-soft)" stroke="var(--teal)" stroke-dasharray="4 3" stroke-width="1.15" />
+        <text x="396" y="28" text-anchor="middle" fill="var(--teal)" font-family="var(--mono)" font-size="8.2" font-weight="550">
+          {isZh ? '你的电脑 · 零密钥上传' : 'YOUR DEVICE · NO KEYS'}
+        </text>
+
+        <rect x="338" y="38" width="116" height="42" rx="5" fill="var(--surface)" stroke="var(--line)" />
+        <text x="348" y="55" fill="var(--text)" font-family="var(--font)" font-size="11.5" font-weight="550">Hagency Desktop</text>
+        <text x="348" y="70" fill="var(--muted)" font-family="var(--mono)" font-size="8.5">Owner Daemon</text>
+
+        <line x1="396" y1="82" x2="396" y2="96" stroke="var(--teal)" stroke-width="1.3" marker-end="url(#wi-arr-t)" />
+
+        <rect x="338" y="100" width="116" height="62" rx="5" fill="var(--surface)" stroke="var(--line)" />
+        <rect x="346" y="109" width="47" height="20" rx="3.5" fill="var(--bg-2)" stroke="var(--line-soft)" />
+        <text x="369.5" y="122" text-anchor="middle" fill="var(--teal)" font-family="var(--mono)" font-size="8.5">Codex</text>
+        <rect x="399" y="109" width="47" height="20" rx="3.5" fill="var(--bg-2)" stroke="var(--line-soft)" />
+        <text x="422.5" y="122" text-anchor="middle" fill="var(--teal)" font-family="var(--mono)" font-size="8.5">Claude</text>
+        <rect x="346" y="134" width="47" height="20" rx="3.5" fill="var(--bg-2)" stroke="var(--line-soft)" />
+        <text x="369.5" y="147" text-anchor="middle" fill="var(--blue)" font-family="var(--mono)" font-size="8.5">Octos</text>
+        <rect x="399" y="134" width="47" height="20" rx="3.5" fill="var(--bg-2)" stroke="var(--line-soft)" />
+        <text x="422.5" y="147" text-anchor="middle" fill="var(--amber)" font-family="var(--mono)" font-size="8.5">agy</text>
+      </svg>
+    </figure>
+  </div>
+</section>

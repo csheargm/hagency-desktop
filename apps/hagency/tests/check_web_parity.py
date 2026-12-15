@@ -22,7 +22,12 @@ let catalog={resourceId:"resource_a" resourceName:"Writer" revision:revision rat
 let change={operation:"rate_cap" rateCapPerDay:5000}
 let prepared={commandId:id resourceId:"resource_a" expectedRevision:revision change:change result:nil error:nil}
 let receipt={commandId:id resourceId:"resource_a" revision:revision operation:"rate_cap" retired:false serverAutoApproval:false}
-let start=fn(){H.page="web_catalog" w.resourceId="resource_a" w.section="settings" w.catalog=catalog w.rate="5000"}
+// Daily use is typed in M (millions of tokens): "0.005" is exactly 5000 tokens.
+let start=fn(){H.page="web_catalog" w.resourceId="resource_a" w.section="settings" w.catalog=catalog w.rate="0.005"}
+// New-Agent permissions and "Use Defaults" live on the pool's default-permissions page, read from the same catalog.
+let dpol_ready=fn(yolo){catalog.defaultYolo=yolo A.dpol_open("resource_a") replies[0]({is_ok:true data:{protocol:"hagency-management-v1" resource:{id:"resource_a" framework:"codex" model:"model"}}}) replies[1]({is_ok:true data:catalog}) assert(H.page=="default_policy" && H.dpol.state=="ready" && calls.len()==2)}
+// Retiring the pool is the last step of deleting it, prepared against the revision it just read.
+let retire=fn(){let d=A.pool_del_new("resource_a","Writer") d.phase="running" A.pool_del_finish(d) assert(calls[0].service=="hagency.web_catalog.get" && calls[0].args.resourceId=="resource_a") replies[0]({is_ok:true data:catalog}) return d}
 let widgets=[] let texts=[]
 let visit=fn(n){if !n.is_object(){return} for index key child in n{widgets.push({name:key.to_string() value:child}) if key.to_string()=="text" && child.is_string(){texts.push(child)} visit(child)}}
 let find=fn(name){for row in widgets{if row.name==name{return row.value}} return nil}
@@ -39,13 +44,13 @@ CASES = {
     'active_publication_refusal_is_recoverable': 'let acks=[] A.save=fn(){return true} A.acknowledge=fn(id){acks.push(id)} H.command={service:"hagency.resources.publish" args:{commandId:"original" resourceId:"resource_a" expectedRevision:revision published:false}} A.retry_command() replies[0]({is_ok:false error:"management_resource_in_use"}) assert(H.command==nil && !H.busy && acks.len()==1 && acks[0]=="original")',
     'catalog_stale_page': 'A.open_web_catalog("resource_a","settings",nil) H.page="overview" replies[0]({is_ok:true data:catalog}) assert(w.catalog==nil && H.page=="overview" && !H.busy)',
     'catalog_mismatch': 'A.open_web_catalog("resource_b","settings",nil) replies[0]({is_ok:true data:catalog}) assert(w.catalog==nil)',
-    'rate_review_from_button': 'start() RENDER find("web_daily_review").on_click() assert(calls[0].service=="hagency.web_catalog.prepare" && calls[0].args.change.rateCapPerDay==5000 && calls[0].args.expectedRevision==revision)',
-    'rate_validation': 'start() for bad in ["0","-1","1.2","9007199254740992","hello"]{w.rate=bad A.web_rate()} assert(calls.len()==0)',
+    'rate_review_from_button': 'start() H.details_open="daily_rate" RENDER find("web_daily_review").on_click() assert(calls[0].service=="hagency.web_catalog.prepare" && calls[0].args.change.rateCapPerDay==5000 && calls[0].args.expectedRevision==revision)',
+    'rate_validation': 'start() for bad in ["0","-1","0.0000001","1.2.3","9007199254740992","hello"]{w.rate=bad A.web_rate()} assert(calls.len()==0)',
     'rate_clear': 'start() w.rate="" A.web_rate() assert(calls[0].args.change.rateCapPerDay==nil)',
-    'preset_original_identity': 'start() RENDER find("web_assign_preset").on_click() assert(calls[0].args.change.operation=="assign_preset" && calls[0].args.change.engagementId=="eng_original")',
-    'retirement_review': 'start() RENDER find("web_resource_remove").on_click() assert(calls[0].args.change.operation=="retire")',
-    'in_use_not_removable': 'start() catalog.canRetire=false RENDER assert(find("web_resource_remove")==nil)',
-    'default_permissions_are_explicit': 'start() RENDER find("web_default_standard").on_click() assert(calls[0].args.change.operation=="default_policy" && !calls[0].args.change.yolo)',
+    'preset_original_identity': 'dpol_ready(false) RENDER find("web_assign_preset").on_click() assert(calls[2].service=="hagency.web_catalog.prepare" && calls[2].args.expectedRevision==revision && calls[2].args.change.operation=="assign_preset" && calls[2].args.change.engagementId=="eng_original")',
+    'retirement_review': 'retire() assert(calls[1].service=="hagency.web_catalog.prepare" && calls[1].args.resourceId=="resource_a" && calls[1].args.expectedRevision==revision && calls[1].args.change.operation=="retire")',
+    'in_use_not_removable': 'catalog.canRetire=false catalog.retireBlockedReason="active_grant" let d=retire() assert(calls.len()==1 && d.phase=="waiting" && d.step=="finish" && d.reason=="active_grant")',
+    'default_permissions_are_explicit': 'dpol_ready(true) RENDER find("default_policy_standard").on_click() assert(H.dpol.ask==false && calls.len()==2) A.dpol_commit() assert(calls[2].service=="hagency.web_catalog.prepare" && calls[2].args.expectedRevision==revision && calls[2].args.change.operation=="default_policy" && calls[2].args.change.yolo==false && calls[2].args.change.webSearch==false)',
     'prepare_wrong_identity': 'start() A.web_rate() prepared.resourceId="resource_b" replies[0]({is_ok:true data:prepared}) assert(w.pending==nil && w.phase=="unknown")',
     'prepare_wrong_change': 'start() A.web_rate() prepared.change.rateCapPerDay=999 replies[0]({is_ok:true data:prepared}) assert(w.pending==nil && w.phase=="unknown")',
     'object_key_order_is_not_identity': 'assert(A.web_same_change({operation:"offer" role:"coding" published:true count:1},{count:1 published:true role:"coding" operation:"offer"}))',
@@ -64,7 +69,7 @@ CASES = {
     'failed_ack_keeps_result': 'prepared.result=receipt A.web_prepared(prepared) A.web_finish() replies[0]({is_ok:false error:"unavailable"}) assert(w.pending.result==receipt && w.phase=="recorded")',
     'saved_pending_blocks_new_change': 'start() H.saved_commands=[{operation:"web_catalog" hasReply:false commandId:id}] A.web_rate() assert(calls.len()==0)',
     'offer_all_terms_saved': 'start() w.section="offers" w.draft={role:"coding" count:"2" budget:"1000" rate:"100" published:true qualified:true} A.web_offer_save() let c=calls[0].args.change assert(c.operation=="offer" && c.role=="coding" && c.count==2 && c.budgetCapPerEngagement==1000 && c.rateCap==100 && c.published)',
-    'automatic_catalogue_offer_can_be_withdrawn': 'start() w.section="offers" A.web_offer_edit({role:"coding" count:nil budgetCapPerEngagement:nil rateCap:nil published:false catalogPublished:true qualified:true}) assert(w.draft.published) w.catalog={items:[] revision:revision} RENDER find("web_offer_publish").on_click() assert(!w.draft.published) find("web_offer_review").on_click() assert(!calls[0].args.change.published)',
+    'automatic_catalogue_offer_can_be_withdrawn': 'start() w.section="offers" A.web_offer_edit({role:"coding" count:nil budgetCapPerEngagement:nil rateCap:nil published:false catalogPublished:true qualified:true}) assert(w.draft.published) w.catalog={items:[] revision:revision} RENDER find("web_offer_publish").on_click() assert(!w.draft.published && A.web_can_edit()) A.web_offer_save() assert(!calls[0].args.change.published)',
     'trust_does_not_approve_project': 'start() w.trustRoom="!project:example.org" w.trustName="Team" A.web_trust_add() let c=calls[0] assert(c.service=="hagency.web_catalog.prepare" && c.args.change.operation=="trust_add" && c.args.change.projectRoomId=="!project:example.org")',
     'alerts_filter_and_paging': 'w.status="open" w.severity="critical" w.agent="resource_a" A.open_web("alerts","alert_previous") let q=calls[0].args assert(q.status=="open" && q.severity=="critical" && q.agent=="resource_a" && q.after=="alert_previous")',
     'account_resource_paging': 'A.open_web_account("account_a","resource_previous") assert(calls[0].args.to_json()=={id:"account_a" resourceAfter:"resource_previous"}.to_json())',
@@ -74,7 +79,7 @@ CASES = {
     'empty_fleet_navigation': 'H.page="web_overview" w.kind="workforce" w.data={items:[] nextAfter:nil} RENDER assert(has(A.t("No agents in this view.","此视图暂无 Agent。")))',
     'owner_rows_hide_server_controls': 'fleet(false) RENDER assert(find("web_agent_open")==nil && find("web_agent_project")==nil && find("web_workforce_resource")!=nil && find("web_agent_terminal")!=nil) assert(has("project_a · "+A.agent_state_text("approved")))',
     'manager_rows_keep_server_controls': 'fleet(true) RENDER let selected=[] A.open_agent=fn(id){selected.push(id)} find("web_agent_open").on_click() assert(selected[0]=="request_a" && find("web_agent_project")!=nil)',
-    'managed_usage_stays_separate': 'usage() w.data.managedUsage.items=[managedRow("a")] let totals=w.data.totals RENDER assert(find("web_managed_resource")!=nil && w.data.totals==totals && totals.complete && totals.byPeriod.len()==0) assert(has(A.t("Recorded / reserved / allocated tokens","已记录 / 已预留 / 已分配 token")+" · 12 / 20 / 1000")) assert(has(A.t("Accounting is incomplete; the recorded amount is a lower bound.","核算尚未完成，已记录用量仅为当前下限。")))',
+    'managed_usage_stays_separate': 'usage() w.data.managedUsage.items=[managedRow("a")] let totals=w.data.totals RENDER assert(find("web_managed_resource")!=nil && w.data.totals==totals && totals.complete && totals.byPeriod.len()==0) assert(has(A.t("Recorded / reserved / allocated tokens","已记录 / 已预留 / 已分配 token")+" · "+A.tokens(12)+" / "+A.tokens(20)+" / "+A.tokens(1000))) assert(has(A.t("Accounting is incomplete; the recorded amount is a lower bound.","核算尚未完成，已记录用量仅为当前下限。")))',
     'managed_usage_page_bounded': 'usage() for i in 0..17{w.data.managedUsage.items.push(managedRow(""+i))} RENDER assert(count("web_managed_resource")==16 && find("web_managed_previous")==nil) find("web_managed_next").on_click() assert(w.managedPage==16)',
     'managed_usage_second_page': 'usage() for i in 0..17{w.data.managedUsage.items.push(managedRow(""+i))} w.managedPage=16 RENDER assert(count("web_managed_resource")==1 && find("web_managed_next")==nil) find("web_managed_previous").on_click() assert(w.managedPage==0)',
     'managed_usage_stale_page_ignored': 'usage() for i in 0..17{w.data.managedUsage.items.push(managedRow(""+i))} w.managedPage=0 RENDER w.data=nil find("web_managed_next").on_click() assert(w.managedPage==0)',
@@ -92,8 +97,9 @@ def main():
     args=parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=False)
     source=(APP/'bundle/main.splash').read_text()
+    # The console overview, default permissions, catalog and saved-command pages, up to Templates.
     start=source.index('        if H.page=="web_overview"{')
-    end=source.index('        if H.page=="templates"{',start)
+    end=source.index('        if H.page=="templates" {View{',start)
     render='\nlet tree=View{\n'+source[start:end]+'\n}\nvisit(tree)\n'
     results=[]
     for language in ['en','zh-CN']:

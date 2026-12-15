@@ -200,6 +200,9 @@ pub async fn space_service_loop(client: Client) -> anyhow::Result<()> {
 
     // Get the set of top-level (root) spaces that the user has joined.
     let (initial_spaces, mut spaces_diff_stream) = space_service.subscribe_to_top_level_joined_spaces().await;
+    // Start every loop from an empty spaces bar, so a session with no spaces
+    // never shows the spaces of an earlier one.
+    enqueue_spaces_list_update(SpacesListUpdate::ClearSpaces);
     for space in &initial_spaces {
         add_new_space(space, &client);
     }

@@ -1,6 +1,7 @@
 ---
 import { parts, t, ui, url, type Locale } from '@/data/book';
 import type { CollectionEntry } from 'astro:content';
+import Icon from '@/components/Icon.astro';
 
 interface Props {
   lang: Locale;
@@ -22,7 +23,7 @@ const groups = parts.map(part => ({
       href={url(lang)}
       aria-current={activeSlug === '' ? 'page' : undefined}
     >
-      <span class="sidebar-num">00</span>
+      <Icon name="book" size={14} />
       <span>{t(ui.cover, lang)}</span>
     </a>
   </div>
@@ -31,7 +32,7 @@ const groups = parts.map(part => ({
     <div class:list={['sidebar-part', part.color]}>
       <div class="sidebar-part-title">
         <span class="sidebar-part-dot"></span>
-        <span>{part.number} · {t(part.title, lang)}</span>
+        <span>{t(part.title, lang)}</span>
       </div>
       <ul class="sidebar-list">
         {items.map(ch => (

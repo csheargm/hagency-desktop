@@ -112,8 +112,8 @@ A.open_connection("expected_connection") assert(H.selected==nil && H.notice!="")
 H.ux.dashboard={projects:[] agents:[{administratorMxid:"@manager:test" canDecide:false}]}
 let previous=A.role_label()
 H.ux.dashboard.agents[0].canDecide=true assert(A.role_label()!=previous)
-assert(A.role_label()==A.t("Project manager","项目经理"))
-H.ux.dashboard.projects=[project] assert(A.role_label()==A.t("Project manager","项目经理"))
+assert(A.role_label()==A.t("Agent applicant","Agent 申请者"))
+H.ux.dashboard.projects=[project] assert(A.role_label()==A.t("Agent applicant","Agent 申请者"))
 assert(!H.session.canAdmitResources)
 ''',
 'resource_connection_uses_exact_paged_match': '''

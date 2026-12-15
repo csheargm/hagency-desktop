@@ -1454,7 +1454,13 @@ fn present(state: &DashboardState, clock: Clock) -> Presentation {
     };
     let hosting = snapshot.map(|s| {
         let (status, _, body) = hosting_status(s.hosting.state, locale);
+        let waiting_for_handoff = matches!(s.hosting.state, HostingState::Starting | HostingState::Offline)
+            && matches!(s.hosting.detail.as_deref(), Some("owner_resource_registry_busy" | "native_owner_root_busy"));
+        let status = if waiting_for_handoff {
+            Status::new(Tone::Progress, Glyph::Clock, tr(locale, Msg::StateOwnerHandoffTitle))
+        } else { status };
         let body = match s.hosting.state {
+            _ if waiting_for_handoff => tr(locale, Msg::StateOwnerHandoffBody).to_owned(),
             HostingState::Draining => match s.hosting.active_runs {
                 Some(n) => phrase::draining(locale, n),
                 None => tr(locale, body).to_owned(),

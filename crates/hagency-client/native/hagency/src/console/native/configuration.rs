@@ -635,52 +635,14 @@ fn stable_error(error: &NativeError) -> &'static str {
     }
 }
 async fn installation(runtime: &str) -> (bool, Option<String>) {
-    use tokio::io::AsyncReadExt;
-    let Some(binary) =
-        Kind::parse(runtime).and_then(|k| owner_provider::external::executable(k).ok())
-    else {
+    let Some(kind) = Kind::parse(runtime) else {
         return (false, None);
     };
-    let probe = async {
-        let mut child = tokio::process::Command::new(binary)
-            .arg("--version")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .ok()?;
-        let mut raw = Vec::new();
-        child
-            .stdout
-            .take()?
-            .take(4097)
-            .read_to_end(&mut raw)
-            .await
-            .ok()?;
-        if raw.len() > 4096 || !child.wait().await.ok()?.success() {
-            return None;
-        }
-        let line = std::str::from_utf8(&raw).ok()?.lines().next()?;
-        let version = line
-            .split_ascii_whitespace()
-            .find(|part| part.as_bytes().first().is_some_and(u8::is_ascii_digit))?;
-        if version.len() > 64
-            || !version
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
-        {
-            return None;
-        }
-        Some(version.to_owned())
+    let Ok(binary) = owner_provider::external::execution_binary(kind).await
+        .or_else(|_| owner_provider::external::executable(kind)) else {
+        return (false, None);
     };
-    (
-        true,
-        tokio::time::timeout(Duration::from_secs(2), probe)
-            .await
-            .ok()
-            .flatten(),
-    )
+    (true, owner_provider::cli_version(tokio::process::Command::new(binary)).await)
 }
 async fn provider(
     native: &NativeOwner,

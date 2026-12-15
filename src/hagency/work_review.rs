@@ -42,6 +42,13 @@ struct Page {
     rows: Vec<Value>,
     next: Option<String>,
 }
+// The index has request IDs and display names, but no stable Agent ID.
+// Reserve index zero for the prompt when the list is ambiguous.
+fn selected_request(groups: &[Value], selected: usize) -> Option<&str> {
+    let index = selected.checked_sub(usize::from(groups.len() > 1))?;
+    groups.get(index)?["requestId"].as_str().filter(|id| !id.is_empty())
+}
+
 fn page(query: &Query, value: &Value) -> Result<Page, String> {
     let group = matches!(query, Query::Groups(_));
     if let Query::Records { id, .. } = query {
@@ -62,9 +69,8 @@ fn page(query: &Query, value: &Value) -> Result<Page, String> {
     };
     Ok(Page { rows, next })
 }
-fn matches_origin(
+fn matches_assignment(
     agent: &str,
-    room: &str,
     id: &str,
     assignment: &Value,
     membership: &Value,
@@ -76,9 +82,18 @@ fn matches_origin(
         && a["id"].as_str().is_some_and(|id| !id.is_empty())
         && m["requestId"] == id
         && m["agentId"] == agent
-        && m["roomId"] == room
         && m["assignmentId"] == a["id"]
 }
+/// An Agent can work in a room it joined after provisioning. Only the
+/// server's reviewable execution for this exact message establishes that room.
+fn reviewable_execution(status: &Value, room: &str, event: &str, agent: &str) -> bool {
+    status["executions"].as_array().is_some_and(|rows| rows.iter().any(|row| {
+        row["roomId"] == room && row["eventId"] == event && row["agentId"] == agent
+            && row["viewerCanReview"] == true
+            && matches!(row["state"].as_str(), Some("unknown" | "reply_unknown"))
+    }))
+}
+
 async fn read(query: Query, context: &OriginalWork) -> Result<Page, String> {
     if !context.session.is_current() {
         return Err("History session changed. Reopen the original record.".into());
@@ -127,13 +142,14 @@ async fn read(query: Query, context: &OriginalWork) -> Result<Page, String> {
                 "Original records could not be read. Check access and connection, then refresh."
                     .to_owned()
             })?;
-        if !matches_origin(
-            &context.agent,
-            context.room.as_str(),
-            id,
-            &assignment,
-            &membership,
-        ) {
+        let same_assignment = matches_assignment(&context.agent, id, &assignment, &membership);
+        let mut room_matches = membership["membership"]["roomId"] == context.room.as_str();
+        if same_assignment && !room_matches {
+            let status = service.read_shared_approvals(Some(context.room.to_string()), None, None, true)
+                .await.map_err(|_| "Original records could not be read. Check access and connection, then refresh.".to_owned())?;
+            room_matches = reviewable_execution(&status, context.room.as_str(), context.event.as_str(), &context.agent);
+        }
+        if !same_assignment || !room_matches {
             return Err("This request does not match the original Agent and room. Choose another Agent or check the execution device.".into());
         }
     }
@@ -176,6 +192,15 @@ fn records(rows: &[Value], event: &str) -> String {
                 &[("state", state("replyState"))],
             ),
         ];
+        for (field, label) in [
+            ("createdAtMs", "Task recorded at {time}"),
+            ("startedAtMs", "Start recorded at {time}"),
+            ("completedAtMs", "End recorded at {time}"),
+        ] {
+            if let Some(time) = row[field].as_i64().and_then(chrono::DateTime::from_timestamp_millis) {
+                lines.push(crate::i18n::format(label, &[("time", time.to_rfc3339())]));
+            }
+        }
         if row["usage"].is_object() {
             let usage = &row["usage"];
             let amount = |key: &str| {
@@ -213,10 +238,12 @@ script_mod! {
     use mod.prelude.widgets.*
     use mod.widgets.*
     mod.widgets.WorkReview = #(WorkReview::register_widget(vm)) {
+        ..mod.widgets.RoundedView
         width: Fill {max: 680} height: Fill {max: 680} flow: Down
         margin: Inset{top: mod.widgets.SAFE_INSET_PAD_TOP + #(CAPTION_PADDING) + 12 left: 20 right: 20 bottom: 20}
         padding: 16 spacing: 12
-        show_bg: true draw_bg.color: mod.widgets.RINX_SURFACE
+        show_bg: true
+        draw_bg +: {color: mod.widgets.RINX_SURFACE border_color: mod.widgets.RINX_BORDER border_size: 1 border_radius: theme.corner_radius}
         View {width: Fill height: Fit flow: Right spacing: 12
             Label {width: Fill height: Fit flow: Flow.Right{wrap:true} text:#(crate::i18n::tr("Review original task records")) i18n_text:"Review original task records" draw_text.color:mod.widgets.RINX_INK}
             close := Button {text:#(crate::i18n::tr("Close")) i18n_text:"Close"}
@@ -286,7 +313,7 @@ impl WorkReview {
             self.view.widget(cx, id).set_visible(cx, groups);
         }
         self.view.widget(cx, ids!(back)).set_visible(cx, !groups);
-        let labels = self
+        let mut labels = self
             .groups
             .iter()
             .map(|r| {
@@ -300,10 +327,14 @@ impl WorkReview {
                 )
             })
             .collect::<Vec<_>>();
+        if labels.len() > 1 {
+            labels.insert(0, crate::i18n::tr("Choose an Agent").to_owned());
+        }
+        let last = labels.len().saturating_sub(1);
         self.view.drop_down(cx, ids!(groups)).set_labels(cx, labels);
         self.view
             .drop_down(cx, ids!(groups))
-            .set_selected_item(cx, self.selected.min(self.groups.len().saturating_sub(1)));
+            .set_selected_item(cx, self.selected.min(last));
         let status = if self.loading {
             crate::i18n::tr("Checking…")
         } else if !self.error.is_empty() {
@@ -331,7 +362,7 @@ impl WorkReview {
         }
         self.view
             .button(cx, ids!(show_group))
-            .set_enabled(cx, !self.loading && !self.groups.is_empty());
+            .set_enabled(cx, !self.loading && selected_request(&self.groups, self.selected).is_some());
         self.view
             .button(cx, ids!(next))
             .set_enabled(cx, !self.loading && self.next.is_some());
@@ -429,13 +460,11 @@ impl Widget for WorkReview {
             }
             if let Some(index) = self.view.drop_down(cx, ids!(groups)).selected(actions) {
                 self.selected = index;
+                self.view.button(cx, ids!(show_group))
+                    .set_enabled(cx, selected_request(&self.groups, index).is_some());
             }
             if self.view.button(cx, ids!(show_group)).clicked(actions)
-                && let Some(id) = self
-                    .groups
-                    .get(self.selected)
-                    .and_then(|r| r["requestId"].as_str())
-                    .map(str::to_owned)
+                && let Some(id) = selected_request(&self.groups, self.selected).map(str::to_owned)
             {
                 self.load(cx, Query::Records { id, after: None });
             }
@@ -515,6 +544,17 @@ mod tests {
     use super::*;
     use serde_json::json;
     #[test]
+    fn ambiguous_history_requires_selection_and_retains_the_last_request() {
+        let rows = [json!({"requestId":"first"}), json!({"requestId":"last"})];
+        assert_eq!(selected_request(&[], 0), None);
+        assert_eq!(selected_request(&rows[..1], 0), Some("first"));
+        assert_eq!(selected_request(&rows, 0), None);
+        assert_eq!(selected_request(&rows, 1), Some("first"));
+        assert_eq!(selected_request(&rows, 2), Some("last"));
+        assert_eq!(selected_request(&rows, 3), None);
+    }
+
+    #[test]
     fn every_review_query_is_read_only_and_keeps_its_original_request_and_cursor() {
         let groups = Query::Groups(Some("original-cursor".into())).command();
 
@@ -536,23 +576,20 @@ mod tests {
         let a =
             json!({"assignment":{"id":"assignment-a","requestId":"request-a","agentId":"agent-a"}});
         let m = json!({"membership":{"assignmentId":"assignment-a","requestId":"request-a","agentId":"agent-a","roomId":"!a:test"}});
-        assert!(matches_origin("agent-a", "!a:test", "request-a", &a, &m));
-        for (agent, room, id) in [
-            ("agent-b", "!a:test", "request-a"),
-            ("agent-a", "!b:test", "request-a"),
-            ("agent-a", "!a:test", "request-b"),
-        ] {
-            assert!(!matches_origin(agent, room, id, &a, &m));
-        }
+        assert!(matches_assignment("agent-a", "request-a", &a, &m));
+        assert!(!matches_assignment("agent-b", "request-a", &a, &m));
+        assert!(!matches_assignment("agent-a", "request-b", &a, &m));
         let mut wrong = m.clone();
         wrong["membership"]["assignmentId"] = json!("other");
-        assert!(!matches_origin(
-            "agent-a",
-            "!a:test",
-            "request-a",
-            &a,
-            &wrong
-        ));
+        assert!(!matches_assignment("agent-a", "request-a", &a, &wrong));
+        let mut status = json!({"executions":[{"roomId":"!invited:x","eventId":"$original",
+            "agentId":"agent-a","state":"unknown","viewerCanReview":true}]});
+        assert!(reviewable_execution(&status,"!invited:x","$original","agent-a"));
+        assert!(!reviewable_execution(&status,"!other:x","$original","agent-a"));
+        assert!(!reviewable_execution(&status,"!invited:x","$other","agent-a"));
+        assert!(!reviewable_execution(&status,"!invited:x","$original","agent-b"));
+        status["executions"][0]["viewerCanReview"] = json!(false);
+        assert!(!reviewable_execution(&status,"!invited:x","$original","agent-a"));
     }
     #[test]
     fn history_identity_shape_and_allocation_are_checked_before_display() {
@@ -602,10 +639,23 @@ mod tests {
         );
         assert!(missing.contains("Do not assume the cost is zero"));
     }
+    #[test]
+    fn review_shows_only_recorded_stages_of_the_original_event() {
+        let row = json!({"eventId":"$original","state":"unknown","createdAtMs":1000,"startedAtMs":2000,"completedAtMs":null});
+        let other = json!({"eventId":"$other","completedAtMs":3000});
+        let text = records(&[row, other], "$original");
+        assert!(text.contains("Task recorded at 1970-01-01T00:00:01+00:00"));
+        assert!(text.contains("Start recorded at 1970-01-01T00:00:02+00:00"));
+        assert!(!text.contains("End recorded at"));
+        assert!(text.contains("Unknown"));
+    }
     fn fixture() -> (Cx, WorkReview) {
+        fixture_with(crate::theme::Selection::default())
+    }
+    fn fixture_with(selection: crate::theme::Selection) -> (Cx, WorkReview) {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         let review = cx.with_vm(|vm| {
-            crate::theme::tests::install(vm, crate::theme::Selection::default());
+            crate::theme::tests::install(vm, selection);
             crate::app::register_widgets(vm);
             vm.bx.captured_errors = Some(Vec::new());
             let value = script_eval!(vm,{mod.widgets.WorkReview {}});
@@ -651,5 +701,77 @@ mod tests {
             Some(WorkReviewAction::Close)
         )));
         assert!(view.task.is_none());
+    }
+
+    /// #428: the modal's own background must be painted. With the bare `DrawQuad` that
+    /// `View` starts from, `draws_nothing` is true, the view only records a rect area and
+    /// the review text sits straight on the dimmed chat behind it.
+    #[test]
+    fn the_review_modal_paints_an_opaque_theme_surface_in_light_and_dark() {
+        use crate::theme::{Appearance, Selection};
+        use makepad_widgets::makepad_draw::cx_draw::CxDraw;
+        for appearance in [Appearance::Light, Appearance::Dark] {
+            let (mut cx, mut review) = fixture_with(Selection {
+                appearance,
+                ..Selection::default()
+            });
+            let surface = cx.with_vm(|vm| crate::theme::snapshot_for_vm(vm)).surface;
+            let size = dvec2(680.0, 680.0);
+            cx.redraw_all();
+            let pass = DrawPass::new(&mut cx);
+            pass.set_size(&mut cx, size);
+            let mut list = DrawList2d::new(&mut cx);
+            let event = DrawEvent::default();
+            let mut draw = CxDraw::new(&mut cx, &event);
+            let mut cx2d = Cx2d::new(&mut draw);
+            cx2d.begin_pass(&pass, None);
+            list.begin_always(&mut cx2d);
+            cx2d.begin_root_turtle(size, Layout::flow_down());
+            review.draw_walk_all(&mut cx2d, &mut Scope::empty(), Walk::fill());
+            cx2d.end_pass_sized_turtle();
+            list.end(&mut cx2d);
+            cx2d.end_pass(&pass);
+            assert!(review.view.show_bg, "{appearance:?}");
+            assert!(
+                review.view.draw_bg.draw_vars.draw_shader_id.is_some(),
+                "{appearance:?}"
+            );
+            assert!(
+                !review.view.draw_bg.draws_nothing(&mut cx2d),
+                "{appearance:?}: the background must use a shader that paints"
+            );
+            drop(cx2d);
+            drop(draw);
+            let area = review.view.area();
+            assert!(
+                matches!(area, Area::Instance(_)),
+                "{appearance:?}: the background must be a drawn instance, not a bare rect: {area:?}"
+            );
+            let rect = area.rect(&cx);
+            assert!(
+                rect.size.x > 0.0 && rect.size.y > 0.0,
+                "{appearance:?}: {rect:?}"
+            );
+            let mut color = [0.0f32; 4];
+            assert!(
+                review.view.draw_bg.draw_vars.get_instance_on_area(
+                    &cx,
+                    live_id!(color),
+                    &mut color
+                ),
+                "{appearance:?}: the drawn background has a color input"
+            );
+            let expected = [surface.x, surface.y, surface.z, surface.w];
+            assert_eq!(
+                expected[3], 1.0,
+                "{appearance:?}: the theme surface is opaque"
+            );
+            for (got, want) in color.iter().zip(expected) {
+                assert!(
+                    (got - want).abs() < 1e-3,
+                    "{appearance:?}: {color:?} != {expected:?}"
+                );
+            }
+        }
     }
 }

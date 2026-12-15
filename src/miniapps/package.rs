@@ -254,6 +254,12 @@ impl Package {
     pub fn builtin_id(&self) -> Option<&'static str> {
         self.builtin.map(|app| app.manifest.id.as_str())
     }
+    pub fn is_verified(&self) -> bool {
+        self.verified.is_some()
+    }
+    pub fn original_path(&self) -> &Path {
+        &self.original
+    }
 }
 fn read_json(root: &Path, name: &str) -> Result<Option<Value>, String> {
     match std::fs::read_to_string(root.join(name)) {
@@ -263,6 +269,9 @@ fn read_json(root: &Path, name: &str) -> Result<Option<Value>, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.to_string()),
     }
+}
+pub(super) fn copy_bundle_dir(source: &Path, destination: &Path) -> Result<(), String> {
+    copy_bundle(source, destination, &mut 0, &mut 0, 0)
 }
 fn copy_bundle(
     source: &Path,
