@@ -636,9 +636,11 @@ mod tests {
 
     #[test]
     fn clipboard_image_takes_priority_over_accompanying_file_path_text() {
+        let png_path = std::env::temp_dir().join("shot.png");
+        let png_path_str = png_path.to_string_lossy().into_owned();
         let png_with_text = ClipboardContent {
             supported: true,
-            text: Some("/tmp/shot.png".into()),
+            text: Some(png_path_str.clone()),
             image: Some(ClipboardImage::Png(Arc::new(vec![137, 80, 78, 71]))),
             files: Vec::new(),
         };
@@ -647,18 +649,24 @@ mod tests {
             Some(ClipboardImageSource::Image(ClipboardImage::Png(_)))
         ));
 
+        let webp_path = std::env::temp_dir().join("shot.webp");
+        let webp_path_str = webp_path.to_string_lossy().into_owned();
+        let webp_url = url::Url::from_file_path(&webp_path)
+            .expect("temp dir path should convert to a file URL")
+            .to_string();
         let files_with_text = ClipboardContent {
             supported: true,
-            text: Some("/tmp/shot.webp".into()),
+            text: Some(webp_path_str.clone()),
             image: None,
             files: vec![ClipboardFile {
-                url: "file:///tmp/shot.webp".into(),
-                path: "/tmp/shot.webp".into(),
+                url: webp_url,
+                path: webp_path_str,
             }],
         };
         assert!(matches!(
             extract_clipboard_image_sources(&files_with_text),
-            Some(ClipboardImageSource::Paths(ref paths)) if paths == &[PathBuf::from("/tmp/shot.webp")]
+            Some(ClipboardImageSource::Paths(ref paths))
+                if paths.as_slice() == std::slice::from_ref(&webp_path)
         ));
 
         let pure_text = ClipboardContent {
@@ -672,7 +680,7 @@ mod tests {
         // Plain path without file:// stays text paste.
         let plain_path = ClipboardContent {
             supported: true,
-            text: Some("/tmp/shot.png".into()),
+            text: Some(png_path_str),
             image: None,
             files: Vec::new(),
         };
