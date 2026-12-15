@@ -92,23 +92,26 @@ fn payload(row: &Value) -> Result<&Value> {
     Ok(a)
 }
 fn validate_details(a: &Value, request: &Value, nonce: &str) -> Result<()> {
+    let scope = match request["method"].as_str() {
+        Some("claude/can_use_tool") => Some("current_claude_session"),
+        Some("octos/can_use_tool") => Some("current_octos_session"),
+        Some("antigravity/can_use_tool") => Some("current_antigravity_session"),
+        _ => None,
+    };
     if commitment(request, nonce)? != string(&a["request"]["encrypted"], "requestDigest")?
         || request["sessionAllowed"] != a["request"]["sessionAllowed"]
         || request["managerCanDecide"] != a["request"]["managerCanDecide"]
-        || !matches!(
+        || scope.is_none() && !matches!(
             request["method"].as_str(),
             Some(
                 "item/commandExecution/requestApproval"
                     | "item/fileChange/requestApproval"
                     | "item/permissions/requestApproval"
-                    | "claude/can_use_tool"
-                    | "octos/can_use_tool"
             )
         )
         || !request["params"].is_object()
-        || matches!(request["method"].as_str(), Some("claude/can_use_tool" | "octos/can_use_tool"))
-            && (a["sessionScope"] != if request["method"] == "octos/can_use_tool" { "current_octos_session" } else { "current_claude_session" }
-                || request["sessionAllowed"] != false
+        || scope.is_some_and(|scope| a["sessionScope"] != scope)
+        || scope.is_some() && (request["sessionAllowed"] != false
                 // The sandboxed native tool is delegated exactly when the
                 // person who sent the message decides it.
                 || request["managerCanDecide"] != requester_decides(a)
@@ -515,6 +518,24 @@ mod tests {
         let mut wrong = row["approval"].clone();
         wrong["sessionScope"] = json!("current_claude_session");
         assert!(validate_details(&wrong, &request, &salt).is_err());
+    }
+    #[test]
+    fn encrypted_agy_approval_requires_the_original_scope_and_decider() {
+        let (mut row, _, salt) = fixture();
+        let request = json!({"id":"r3","method":"antigravity/can_use_tool",
+            "params":{"sessionId":"s1","toolName":"antigravity.receive_file","input":{"event_id":"$file"}},
+            "sessionAllowed":false,"managerCanDecide":true});
+        let a = &mut row["approval"];
+        a["deciderMxid"] = json!("@sender:test.local");
+        a["requesterMxid"] = a["deciderMxid"].clone();
+        a["sessionScope"] = json!("current_antigravity_session");
+        a["request"] = metadata(&request, &salt, "HAGE2EEAGENT").unwrap();
+        assert!(validate_details(a, &request, &salt).is_ok());
+        assert!(may_decide(a,"@sender:test.local","approve_once"));
+        assert!(!may_decide(a,"@manager:test.local","approve_once"));
+        assert!(!may_decide(a,"@sender:test.local","approve_session"));
+        a["sessionScope"] = json!("current_claude_session");
+        assert!(validate_details(a, &request, &salt).is_err());
     }
     #[test]
     fn a_request_the_sender_decides_is_answered_only_by_that_sender() {

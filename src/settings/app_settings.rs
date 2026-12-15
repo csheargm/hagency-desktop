@@ -38,6 +38,11 @@ const MARK_AS_READ_DESC_VIEWING: &str =
 const MARK_AS_READ_DESC_MANUAL: &str =
     "<ul><li>Currently: you must mark each room as read manually.</li></ul>";
 
+const AUTO_DOWNLOAD_IMAGES_DESC_ON: &str =
+    "<ul><li>Currently: incoming images load automatically as compact thumbnails.</li></ul>";
+const AUTO_DOWNLOAD_IMAGES_DESC_OFF: &str =
+    "<ul><li>Currently: incoming images wait until you click to load them. Cached images and your own uploads still appear automatically.</li></ul>";
+
 
 script_mod! {
     use mod.prelude.widgets.*
@@ -240,6 +245,24 @@ script_mod! {
         }
 
         SubsectionLabel {
+            text: #(crate::i18n::tr("Images & Media")) i18n_text: "Images & Media"
+        }
+
+        auto_download_images_toggle := ToggleFlat {
+            margin: Inset{left: 6.5, top: 5, bottom: 4}
+            padding: Inset { left: 15}
+            active: true,
+            draw_bg +: { size: 21 }
+            text: #(crate::i18n::tr("Automatically download images in chats")) i18n_text: "Automatically download images in chats"
+            draw_text +: {
+                text_style: mod.widgets.SETTINGS_BOLD_TEXT_STYLE {},
+            }
+        }
+        auto_download_images_description := mod.widgets.SettingsSectionDescription {
+            body: "" // set dynamically, see `AUTO_DOWNLOAD_IMAGES_DESC_*`
+        }
+
+        SubsectionLabel {
             text: #(crate::i18n::tr("Maximum Height of Thumbnails")) i18n_text: "Maximum Height of Thumbnails"
         }
 
@@ -250,15 +273,15 @@ script_mod! {
             spacing: 4,
 
             thumb_small_radio := mod.widgets.RobrixSettingsRadioButton {
-                text: #(crate::i18n::tr("Small (200 pixels)")) i18n_text: "Small (200 pixels)"
+                text: #(crate::i18n::tr("Small (84 pixels)")) i18n_text: "Small (84 pixels)"
             }
 
             thumb_medium_radio := mod.widgets.RobrixSettingsRadioButton {
-                text: #(crate::i18n::tr("Medium (300 pixels, default)")) i18n_text: "Medium (300 pixels, default)"
+                text: #(crate::i18n::tr("Compact (112 pixels, default)")) i18n_text: "Compact (112 pixels, default)"
             }
 
             thumb_large_radio := mod.widgets.RobrixSettingsRadioButton {
-                text: #(crate::i18n::tr("Large (400 pixels)")) i18n_text: "Large (400 pixels)"
+                text: #(crate::i18n::tr("Large (220 pixels)")) i18n_text: "Large (220 pixels)"
             }
 
             View {
@@ -275,7 +298,7 @@ script_mod! {
                 thumb_custom_input := RobrixTextInput {
                     width: 60, height: Fit
                     padding: Inset{left: 8, right: 8, top: 5, bottom: 5}
-                    empty_text: "300"
+                    empty_text: "112"
                     autocapitalize: None,
                     autocorrect: Disabled,
                     is_read_only: true
@@ -535,6 +558,20 @@ impl AppSettings {
             }
         }
 
+        let auto_download_toggle = self.view.check_box(cx, ids!(auto_download_images_toggle));
+        if let Some(enabled) = auto_download_toggle.changed(actions) {
+            if enabled != app_state.app_prefs.auto_download_images {
+                app_state.app_prefs.auto_download_images = enabled;
+                Self::update_auto_download_images_description(cx, &self.view, enabled);
+                app_state.app_prefs.on_auto_download_images_changed(cx);
+                enqueue_popup_notification(
+                    crate::i18n::tr("Updated automatic image download setting."),
+                    PopupKind::Success,
+                    Some(3.0),
+                );
+            }
+        }
+
         let radios = self.view.radio_button_set(cx, ids_array!(
             thumb_small_radio,
             thumb_medium_radio,
@@ -700,6 +737,9 @@ impl AppSettings {
         let send_toggle = self.view.check_box(cx, ids!(send_on_cmd_enter_toggle));
         send_toggle.set_active(cx, !prefs.send_on_enter, Animate::No);
 
+        self.view.check_box(cx, ids!(auto_download_images_toggle))
+            .set_active(cx, prefs.auto_download_images, Animate::No);
+
         self.view.check_box(cx, ids!(show_invites_in_unread_filters_toggle)).set_active(cx, prefs.show_invites_in_unread_filters, Animate::No);
         self.view.check_box(cx,ids!(system_notifications_toggle)).set_active(cx,prefs.system_notifications,Animate::No);
         self.view.button(cx,ids!(system_notifications_test)).set_enabled(cx,prefs.system_notifications);
@@ -755,6 +795,7 @@ impl AppSettings {
         view.check_box(cx, ids!(send_on_cmd_enter_toggle))
             .set_text(crate::i18n::tr(SEND_SHORTCUT_TOGGLE_LABEL));
         Self::update_send_shortcut_description(cx, view, prefs.send_on_enter);
+        Self::update_auto_download_images_description(cx, view, prefs.auto_download_images);
 
         // The send shortcut only applies to a physical keyboard, so the
         // soft-keyboard caveat is only relevant on iOS/Android.
@@ -799,6 +840,16 @@ impl AppSettings {
         view.html(cx, ids!(send_shortcut_description)).set_text(cx, crate::i18n::tr(text));
     }
 
+    fn update_auto_download_images_description(cx: &mut Cx, view: &View, auto_download: bool) {
+        let text = if auto_download {
+            AUTO_DOWNLOAD_IMAGES_DESC_ON
+        } else {
+            AUTO_DOWNLOAD_IMAGES_DESC_OFF
+        };
+        view.html(cx, ids!(auto_download_images_description))
+            .set_text(cx, crate::i18n::tr(text));
+    }
+
     /// Sets `is_read_only` based on whether the custom radio is selected.
     /// It's a plain `#[live] bool` the apply walk resets to the DSL default,
     /// so we re-set it ourselves. Safe anywhere, since it's just a field
@@ -830,7 +881,7 @@ impl AppSettingsRef {
     }
 }
 
-const DEFAULT_CUSTOM_THUMB_HEIGHT: u32 = 300;
+const DEFAULT_CUSTOM_THUMB_HEIGHT: u32 = 112;
 
 fn parse_custom_thumb_height(text: &str) -> Option<u32> {
     let trimmed = text.trim();
@@ -850,5 +901,30 @@ fn parse_zoom_percent(text: &str) -> Option<f32> {
         Some(percent / 100.0)
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod app_settings_tests {
+    use super::*;
+
+    #[test]
+    fn app_settings_instantiates_without_script_errors() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let settings = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+            vm.bx.captured_errors = Some(Vec::new());
+            let value = script_eval!(vm, { mod.widgets.AppSettings {} });
+            let widget = WidgetRef::script_from_value(vm, value);
+            let errors = vm.take_errors();
+            assert!(errors.is_empty(), "AppSettings script errors: {errors:?}");
+            widget.as_app_settings()
+        });
+        let mut prefs = AppPreferences::default();
+        prefs.auto_download_images = false;
+        settings.populate(&mut cx, &prefs);
+        let toggle = settings.borrow().unwrap().view.check_box(&mut cx, ids!(auto_download_images_toggle));
+        assert!(!toggle.active(&cx));
     }
 }

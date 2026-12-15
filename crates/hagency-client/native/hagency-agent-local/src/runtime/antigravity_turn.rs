@@ -382,7 +382,15 @@ pub async fn run<H: Host, C: Capture>(
                     }
                 };
                 if let Some(answer) = answer {
-                    let outcome = select_permission_outcome(&request, answer);
+                    // A shared decision is for one call, including a descriptor read.
+                    let outcome = if wire.policy().is_some() && matches!(answer, claude_turn::ToolAnswer::Allow) {
+                        request.options.iter()
+                            .find(|option| option.kind == PermissionOptionKind::AllowOnce)
+                            .map(|option| RequestPermissionOutcome::Selected { option_id: option.option_id.clone() })
+                            .unwrap_or(RequestPermissionOutcome::Cancelled)
+                    } else {
+                        select_permission_outcome(&request, answer)
+                    };
                     wire.respond_permission(&request_id, outcome)
                         .await
                         .map_err(|_| Error::Protocol("Antigravity permission response"))?;
@@ -573,7 +581,10 @@ impl RoomMcpBridge {
                             });
                             let _ = tokio::time::timeout(
                                 Duration::from_secs(90),
+                                // The deadline belongs to the socket. A later tool call
+                                // must not inherit the time spent on discovery or approval.
                                 hyper::server::conn::http1::Builder::new()
+                                    .keep_alive(false)
                                     .serve_connection(TokioIo::new(socket), service),
                             )
                             .await;
@@ -630,6 +641,26 @@ fn mcp_response(status: StatusCode, value: Option<Value>) -> Response<Full<Bytes
         .header("cache-control", "no-store")
         .body(Full::new(Bytes::from(bytes)))
         .expect("static headers")
+}
+
+#[tokio::test]
+async fn room_mcp_discovery_does_not_lend_its_deadline_to_a_tool_call() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let bridge = RoomMcpBridge::new(RoomTools::history_and_files()).await.unwrap();
+    let authority = bridge.url.trim_start_matches("http://").trim_end_matches("/matrix");
+    let mut socket = tokio::net::TcpStream::connect(authority).await.unwrap();
+    let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+    let request = format!(
+        "POST /matrix HTTP/1.1\r\nHost: {authority}\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\n\r\n{body}",
+        bridge.token, body.len()
+    );
+    socket.write_all(request.as_bytes()).await.unwrap();
+    let mut response = String::new();
+    tokio::time::timeout(Duration::from_secs(3), socket.read_to_string(&mut response))
+        .await.expect("the server should close the discovery socket").unwrap();
+    assert!(response.starts_with("HTTP/1.1 200"));
+    assert!(response.contains("receive_file"));
 }
 
 async fn serve_mcp(
@@ -702,6 +733,23 @@ async fn serve_mcp(
     ))
 }
 
+#[cfg(test)]
+#[tokio::test]
+async fn agy_missing_send_id_reports_the_advertised_contract_before_dispatch() {
+    let state = Arc::new(Mutex::new(None));
+    let params = json!({"name":"send_file","arguments":{"path":"private-name.zip"}});
+    let result = call_room_tool(&state, RoomTools::history_and_files(), &params).await;
+    assert_eq!(result["isError"], true);
+    let text = result["content"][0]["text"].as_str().unwrap();
+    let error: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(error["error"], "invalid_room_tool_arguments");
+    assert_eq!(error["executed"], false);
+    assert_eq!(error["inputSchema"]["required"], json!(["call_id", "path"]));
+    assert!(!text.contains("private-name.zip"));
+    let hidden = call_room_tool(&state, RoomTools::history(), &params).await;
+    assert_eq!(hidden["content"][0]["text"], RoomReply::unavailable().text());
+}
+
 async fn call_room_tool(
     state: &Arc<Mutex<Option<ActiveRoomTurn>>>,
     tools: RoomTools,
@@ -716,8 +764,29 @@ async fn call_room_tool(
     let Some(name) = params["name"].as_str() else {
         return text_result(RoomReply::unavailable());
     };
-    let Ok(operation) = tools.parse(name, &params["arguments"]) else {
-        return text_result(RoomReply::unavailable());
+    let operation = match tools.parse(name, &params["arguments"]) {
+        Ok(operation) => operation,
+        Err(hagency_runtime::room_tools::Error::Malformed) => {
+            // Only an advertised tool can be malformed. Report the published
+            // contract without echoing input or allocating a delivery identity.
+            let Some(definition) = tools.definitions().into_iter().find(|d| d["name"] == name) else {
+                return text_result(RoomReply::unavailable());
+            };
+            let error = json!({
+                "error": "invalid_room_tool_arguments",
+                "executed": false,
+                "tool": name,
+                "description": definition["description"],
+                "inputSchema": definition["inputSchema"],
+            });
+            return json!({
+                "isError": true,
+                "content": [{"type": "text", "text": error.to_string()}]
+            });
+        }
+        Err(hagency_runtime::room_tools::Error::Unsupported) => {
+            return text_result(RoomReply::unavailable());
+        }
     };
     let admission = {
         let locked = state.lock().unwrap_or_else(|e| e.into_inner());

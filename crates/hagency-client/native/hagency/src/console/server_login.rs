@@ -1160,6 +1160,9 @@ const AUTHORIZATION_WINDOW_HEADER: &str = "x-hagency-authorization-window-ms";
 /// thirty seconds, which this host takes as before.
 const ACTIVITY_WINDOW_HEADER: &str = "x-hagency-activity-window";
 const ACTIVITY_WINDOW_FOLLOWS_SESSION: &str = "session";
+fn log_renewal_failure(stage: &'static str, status: Option<u16>, code: Option<&'static str>) {
+    tracing::warn!(stage, status, code, "Owner renewal failed");
+}
 async fn renew(session: &mut RemoteSession) -> Result<(), Error> {
     if session.invalidated {
         return Err(Error::Unauthorized);
@@ -1188,7 +1191,7 @@ async fn renew(session: &mut RemoteSession) -> Result<(), Error> {
     let shared_token = if let Some(source) = &session.matrix_source {
         let snapshot = source.access_token().await.map_err(|error| {
             let code = super::native::sdk_source_failure(error);
-            eprintln!("hagency owner renewal failure: stage=sdk_source code={code}");
+            log_renewal_failure("sdk_source", None, Some(code));
             if code == "matrix_authorization_unavailable" {
                 Error::Unavailable
             } else {
@@ -1243,14 +1246,11 @@ async fn renew(session: &mut RemoteSession) -> Result<(), Error> {
         .send()
         .await
         .map_err(|_| {
-            eprintln!("hagency owner renewal failure: stage=server_session_transport");
+            log_renewal_failure("server_session_transport", None, None);
             Error::Unavailable
         })?;
     if !renewal_response.status().is_success() {
-        eprintln!(
-            "hagency owner renewal failure: stage=server_session status={}",
-            renewal_response.status().as_u16()
-        );
+        log_renewal_failure("server_session", Some(renewal_response.status().as_u16()), None);
     }
     let (renewed, clock) = proof_answer(request_sent, renewal_response, true)
         .await
@@ -1370,7 +1370,7 @@ async fn renew(session: &mut RemoteSession) -> Result<(), Error> {
     if let Some(source) = &session.matrix_source {
         let after = source.access_token().await.map_err(|error| {
             let code = super::native::sdk_source_failure(error);
-            eprintln!("hagency owner renewal failure: stage=sdk_source code={code}");
+            log_renewal_failure("sdk_source", None, Some(code));
             if code == "matrix_authorization_unavailable" {
                 Error::Unavailable
             } else {
@@ -1502,7 +1502,7 @@ async fn renew_with_refreshed_token(
 ) -> Result<RefreshedProof, Error> {
     let refreshed = source.refresh_access_token().await.map_err(|error| {
         let code = super::native::sdk_source_failure(error);
-        eprintln!("hagency owner renewal failure: stage=sdk_refresh code={code}");
+        log_renewal_failure("sdk_refresh", None, Some(code));
         if code == "matrix_authorization_unavailable" {
             Error::Unavailable
         } else {
@@ -1526,12 +1526,12 @@ async fn renew_with_refreshed_token(
         .json(&json!({"accessToken":refreshed.access_token}))
         .send()
         .await
-        .map_err(|_| Error::Unavailable)?;
+        .map_err(|_| {
+            log_renewal_failure("server_after_refresh_transport", None, None);
+            Error::Unavailable
+        })?;
     if !response.status().is_success() {
-        eprintln!(
-            "hagency owner renewal failure: stage=server_after_refresh status={}",
-            response.status().as_u16()
-        );
+        log_renewal_failure("server_after_refresh", Some(response.status().as_u16()), None);
     }
     let (refreshed, clock) = proof_answer(request_sent, response, true)
         .await
@@ -3137,6 +3137,44 @@ mod oauth_refresh_tests {
 #[cfg(test)]
 mod renewal_reading_tests {
     use super::*;
+
+    #[test]
+    fn owner_renewal_failure_logs_timestamp_and_diagnostics() {
+        #[derive(Clone, Default)]
+        struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            log_renewal_failure("sdk_source", None, Some("matrix_authorization_unavailable"));
+            log_renewal_failure("server_session_transport", None, None);
+            log_renewal_failure("server_after_refresh_transport", None, None);
+            log_renewal_failure("server_after_refresh", Some(503), None);
+        });
+        let output = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(output.lines().count(), 4);
+        for line in output.lines() {
+            let timestamp = line.split_whitespace().next().unwrap();
+            assert!(timestamp.contains('T') && timestamp.ends_with('Z'), "{line}");
+            assert!(line.contains("WARN") && line.contains("Owner renewal failed"), "{line}");
+        }
+        assert!(output.contains("stage=\"sdk_source\" code=\"matrix_authorization_unavailable\""));
+        assert!(output.contains("stage=\"server_session_transport\""));
+        assert!(output.contains("stage=\"server_after_refresh_transport\""));
+        assert!(output.contains("stage=\"server_after_refresh\" status=503"));
+    }
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     fn session_at(origin: &str, until: Instant, until_ms: u64) -> RemoteSession {

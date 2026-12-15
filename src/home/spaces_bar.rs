@@ -190,7 +190,7 @@ script_mod! {
             width: Fill,
             height: Fill
 
-            CachedWidget {
+            AccountCachedWidget {
                 spaces_list := mod.widgets.SpacesList { }
             }
         }
@@ -201,7 +201,7 @@ script_mod! {
             width: Fill,
             height: (NAVIGATION_TAB_BAR_SIZE)
 
-            CachedWidget {
+            AccountCachedWidget {
                 spaces_list := mod.widgets.SpacesList { }
             }
         }
@@ -553,8 +553,10 @@ impl Widget for SpacesBar {
                     self.displayed_joined_spaces.clear();
                     self.displayed_invited_spaces.clear();
                     self.display_filter = Default::default();
+                    self.sort_fn = None;
                     self.selected_space = None;
                     self.is_filtered = false;
+                    self.view.portal_list(cx, ids!(spaces_list)).set_first_id_and_scroll(0, 0.0);
                     self.redraw(cx);
                     continue;
                 }
@@ -568,13 +570,18 @@ impl Widget for SpacesBar {
             let portal_list_ref = widget_to_draw.as_portal_list();
             let Some(mut list) = portal_list_ref.borrow_mut() else { continue };
 
-            // AdaptiveView + CachedWidget does not properly handle DSL-level style overrides,
+            // AdaptiveView + AccountCachedWidget does not properly handle DSL-level style overrides,
             // so we must manually apply the correct portallist Flow when drawing it.
             let is_desktop = self.view.active_variant() == Some(live_id!(Desktop));
             list.set_flow(cx, if is_desktop { Flow::Down } else { Flow::right() });
 
             let num_invited = self.displayed_invited_spaces.len();
             let len = num_invited + self.displayed_joined_spaces.len();
+            // The list holds `len` entries and one status row (just the status row when
+            // empty). A list that shrank under its viewport starts over at the top.
+            if list.first_id() > len {
+                list.set_first_id_and_scroll(0, 0.0);
+            }
             if len == 0 {
                 list.set_item_range(cx, 0, 1);
                 while let Some(portal_list_index) = list.next_visible_item(cx) {
@@ -855,6 +862,32 @@ impl SpacesBar {
 }
 
 #[cfg(test)]
+impl SpacesBar {
+    /// How many spaces this bar knows of, and how many of those it shows.
+    pub(crate) fn joined_space_counts(&self) -> (usize, usize) {
+        (self.all_joined_spaces.len(), self.displayed_joined_spaces.len())
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_space(i: usize) -> JoinedSpaceInfo {
+    JoinedSpaceInfo {
+        space_name_id: RoomNameId::new(
+            RoomDisplayName::Named(format!("Space {i}")),
+            format!("!space{i}:example.org").try_into().unwrap(),
+        ),
+        canonical_alias: None,
+        topic: None,
+        space_avatar: Default::default(),
+        num_joined_members: 1,
+        join_rule: None,
+        world_readable: None,
+        guest_can_join: false,
+        children_count: 0,
+    }
+}
+
+#[cfg(test)]
 mod overflow_tests {
     use super::*;
     use makepad_widgets::makepad_draw::cx_draw::CxDraw;
@@ -903,5 +936,49 @@ mod overflow_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_scrolled_list_of_spaces_that_empties_draws_from_the_top() {
+        let mut cx=Cx::new(Box::new(|_,_|{}));
+        let window=WindowHandle::new(&mut cx);window.cancel_initial_create(&mut cx);
+        let ui=cx.with_vm(|vm|{
+            crate::theme::tests::install(vm,Default::default());crate::app::register_widgets(vm);
+            let value=script_eval!(vm,{use mod.prelude.widgets.* mod.widgets.SpacesBar {width:Fill height:Fill}});
+            let ui=WidgetRef::script_from_value(vm,value);ui.register_as_ui_root(vm);ui
+        });
+        let bar=ui.as_spaces_bar();
+        bar.borrow_mut().unwrap().apply_view_mode(ViewModeOverride::ForceWide);
+        let size=dvec2(76.0,240.0);
+        let fill=|cx:&mut Cx|{
+            clear_pending_updates();
+            for i in 0..20 {enqueue_spaces_list_update(SpacesListUpdate::AddJoinedSpace(test_space(i)));}
+            ui.handle_event(cx,&Event::Signal,&mut Scope::empty());
+            assert_eq!(bar.borrow().unwrap().joined_space_counts(),(20,20));
+            draw(cx,&ui,size);
+            let list=bar.borrow().unwrap().view.portal_list(cx,ids!(spaces_list));
+            list.set_first_id_and_scroll(15,0.0);
+            list
+        };
+
+        // The space service starts over with no spaces.
+        let list=fill(&mut cx);
+        enqueue_spaces_list_update(SpacesListUpdate::ClearSpaces);
+        ui.handle_event(&mut cx,&Event::Signal,&mut Scope::empty());
+        assert_eq!(bar.borrow().unwrap().joined_space_counts(),(0,0));
+        draw(&mut cx,&ui,size);
+        assert_eq!(list.first_id(),0);
+
+        // Signing out drops the search sort and the scroll position too.
+        let list=fill(&mut cx);
+        ui.handle_event(&mut cx,&Event::Actions(vec![Box::new(MainFilterAction::Changed("Space 1".into()))]),&mut Scope::empty());
+        assert!(bar.borrow().unwrap().is_filtered);
+        list.set_first_id_and_scroll(5,0.0);
+        let clear=LogoutAction::ClearAppState{on_clear_appstate:std::sync::Arc::new(tokio::sync::Notify::new())};
+        ui.handle_event(&mut cx,&Event::Actions(vec![Box::new(clear)]),&mut Scope::empty());
+        {let b=bar.borrow().unwrap();assert_eq!(b.joined_space_counts(),(0,0));assert!(b.sort_fn.is_none()&&!b.is_filtered&&b.selected_space.is_none());}
+        assert_eq!(list.first_id(),0);
+        draw(&mut cx,&ui,size);
+        assert_eq!(list.first_id(),0);
     }
 }

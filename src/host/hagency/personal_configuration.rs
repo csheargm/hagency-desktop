@@ -132,6 +132,10 @@ impl PersonalConsent {
     pub fn expired(&self) -> bool {
         Instant::now() >= self.expires
     }
+    /// When this consent stops accepting changes; a folder picker must close by then.
+    pub fn expires_at(&self) -> Instant {
+        self.expires
+    }
     pub fn is_rules(&self) -> bool {
         self.service == RULES
     }

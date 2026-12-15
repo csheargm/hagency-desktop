@@ -227,6 +227,16 @@ pub struct MessagePlaintext {
 }
 
 impl Widget for MessagePlaintext {
+    fn semantics(&self, cx: &Cx, node: &mut a11y_tree::Node) {
+        let _ = cx;
+        node.role = a11y_tree::Role::Document;
+        makepad_platform::a11y::set_string(&mut node.name, self.text.as_ref());
+    }
+
+    fn is_interactive(&self) -> bool {
+        false
+    }
+
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
         self.flow.handle_event(cx, event, scope);
     }
@@ -1090,4 +1100,39 @@ impl HtmlOrPlaintextRef {
         }
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plaintext_widget_exposes_document_semantics() {
+        makepad_widgets::test_cx::on_test_cx(|| {
+            let mut cx = makepad_widgets::test_cx::checkout_test_cx(|vm| {
+                makepad_widgets::script_mod(vm);
+                crate::theme::script_mod(vm);
+                crate::shared::styles::script_mod(vm);
+                crate::shared::avatar::script_mod(vm);
+                article_makepad::diagram_view::script_mod(vm);
+                script_mod(vm);
+            });
+            let widget = cx.with_vm(|vm| {
+                let value = makepad_widgets::script_eval!(vm, {
+                    use mod.widgets.*
+                    mod.widgets.MessagePlaintext {}
+                });
+                WidgetRef::script_from_value(vm, value)
+            });
+            widget.set_text(&mut cx, "verify-plaintext-a11y-12345");
+            let inner = widget
+                .borrow::<MessagePlaintext>()
+                .expect("MessagePlaintext widget");
+            let mut node = a11y_tree::Node::default();
+            inner.semantics(&cx, &mut node);
+            assert_eq!(node.role, a11y_tree::Role::Document);
+            assert_eq!(node.name, "verify-plaintext-a11y-12345");
+            assert!(!inner.is_interactive());
+        });
+    }
 }

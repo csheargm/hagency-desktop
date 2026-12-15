@@ -380,6 +380,7 @@ mod helper {
         const MARK: &str = "native registration is pending (";
         let rest = &stdout[stdout.find(MARK)? + MARK.len()..];
         Some(match &rest[..rest.find(')')?] {
+            "native_owner_root_busy" | "owner_resource_registry_busy" => "owner_handoff_waiting",
             "owner_root_busy_or_invalid" => "owner_root_busy",
             _ => "registration_pending",
         })
@@ -562,7 +563,10 @@ fn run_job(kind: JobKind, account: &Account, data_dir: &Path, cancel: &helper::C
                 OsStr::new("--owner"), OsStr::new(owner), OsStr::new("--cancel-on-stdin-close"),
             ]);
             match helper::run_observed(enrollment, Duration::from_secs(300), cancel, true,
-                || report(Progress::Cancelling), || report(Progress::Registering)) {
+                || report(Progress::Cancelling), || {
+                    report(Progress::Registering);
+                    super::backend::Service::request_current_daemon_handoff(account);
+                }) {
                 Ok(stdout) => if let Some(code) = helper::pending_registration(&stdout) {
                     registration_pending = Some(code);
                     makepad_widgets::warning!("Hosting enrollment finished with a pending registration: {code}");
@@ -1683,6 +1687,8 @@ mod tests {
         assert_eq!(failure_code("Error: another owner daemon is using this home"), "daemon_already_running");
         assert_eq!(failure_code("token=private provider message"), "setup_failed");
         assert_eq!(pending_registration("Enrolled @o:s but native registration is pending (owner_root_busy_or_invalid). The"), Some("owner_root_busy"));
+        assert_eq!(pending_registration("Enrolled @o:s but native registration is pending (owner_resource_registry_busy)."), Some("owner_handoff_waiting"));
+        assert_eq!(pending_registration("Enrolled @o:s but native registration is pending (native_owner_root_busy)."), Some("owner_handoff_waiting"));
         assert_eq!(pending_registration("Enrolled @o:s but native registration is pending (server_unavailable)."), Some("registration_pending"));
         assert_eq!(pending_registration("Enrolled @o:s with the existing executor"), None);
         assert_eq!(static_code("owner_root_record_invalid"), "owner_root_record_invalid");

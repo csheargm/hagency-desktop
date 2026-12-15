@@ -126,11 +126,13 @@ impl PersonalPrompt {
             return;
         };
         let (lease, account) = consent.picker_identity();
+        // The picker closes with whichever expires first: this review or its consent.
+        let deadline = self.expires.min(consent.expires_at());
         let (tx, rx) = mpsc::sync_channel(1);
         self.receiver = Some(rx);
         self.failure = None;
         crate::sliding_sync::spawn_async_task(async move {
-            let result = match personal_folder_picker::choose(lease, account).await {
+            let result = match personal_folder_picker::choose(lease, account, deadline).await {
                 Ok(Some(path)) => consent.choose_directory(path).await,
                 Ok(None) => Ok(consent),
                 Err(error) => Err(error),

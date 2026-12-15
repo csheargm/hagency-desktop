@@ -1127,7 +1127,7 @@ async fn native_owner_grant_intent_second_process_probe() {
         Arc::new(Source(Arc::new(AtomicBool::new(true)))),
     )
     .await;
-    assert_eq!(result.err().unwrap().code, "native_owner_state_unavailable");
+    assert_eq!(result.err().unwrap().code, "native_owner_root_busy");
 }
 
 #[tokio::test]

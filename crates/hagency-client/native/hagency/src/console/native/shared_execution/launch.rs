@@ -491,6 +491,20 @@ impl AntigravityLaunch {
         }
         Ok(())
     }
+    pub fn session_settings_digest(&self) -> Result<String, NativeError> {
+        digest(&serde_json::json!({
+            "version": 1,
+            "runtime": "antigravity",
+            "executable": self.profile.executable,
+            "model": self.profile.model,
+            "effort": self.profile.effort,
+            "resource": self.resource,
+            "revision": self.revision,
+            "isolation": "host-owned-room-v1",
+            "nativeSession": "fresh",
+            "policy": self.policy.name(),
+        }))
+    }
     pub fn bind_scope(
         &mut self,
         root: &SharedRuntimeCommand,
@@ -528,7 +542,7 @@ impl AntigravityLaunch {
         self.check()?;
         let scope = self.workspace.as_ref().ok_or_else(invalid)?;
         let workspace = self.workspace()?;
-        let gemini_dir = scope.path().join("gemini");
+        let gemini_dir = scope.path().join("tmp").join("gemini");
         hagency_store::private::directory(&gemini_dir).map_err(store)?;
         antigravity::write_isolated_settings(&gemini_dir, self.policy)
             .map_err(|_| failure(409, "shared_execution_launch_unavailable"))?;
@@ -590,6 +604,15 @@ impl AntigravityLaunch {
             .ok_or_else(invalid)?
             .qualify_antigravity_process(process)
             .map_err(store)
+    }
+    pub fn bind_admitted_scope(
+        &self,
+        session: &SharedAntigravitySession,
+    ) -> Result<(), NativeError> {
+        self.workspace
+            .as_ref()
+            .ok_or_else(invalid)?
+            .bind_admitted_scope(session.storage_scope())
     }
     pub fn seal_stopped(&self) -> Result<(), NativeError> {
         self.workspace.as_ref().ok_or_else(invalid)?.seal_stopped()

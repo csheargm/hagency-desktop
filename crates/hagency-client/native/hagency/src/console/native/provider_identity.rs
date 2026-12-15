@@ -198,9 +198,9 @@ impl NativeManagement {
             #[cfg(test)]
             let fixture=self.owner.0.codex_executable.lock().unwrap().clone();
             #[cfg(test)]
-            let executable=match fixture {Some(path)=>path,None=>super::super::owner_provider::executable().map_err(|e|failure(e.status,e.code))?};
+            let executable=match fixture {Some(path)=>path,None=>super::super::owner_provider::executable().await.map_err(|e|failure(e.status,e.code))?};
             #[cfg(not(test))]
-            let executable=super::super::owner_provider::executable().map_err(|e|failure(e.status,e.code))?;
+            let executable=super::super::owner_provider::executable().await.map_err(|e|failure(e.status,e.code))?;
             let (observation,proof)=super::super::owner_provider::managed::inspect_original_quota(&original,&self.owner.0.host.console.0.owner_provider,&executable,deadline).await
                 .map_err(|e|failure(e.status,e.code))?;
             let (fresh,live)=self.authorized().await?;

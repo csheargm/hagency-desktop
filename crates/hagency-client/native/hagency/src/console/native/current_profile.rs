@@ -33,6 +33,12 @@ struct Descriptor {
 fn descriptor_error() -> NativeError {
     failure(409, "current_profile_initializer_unavailable")
 }
+fn registry_open_error(error: hagency_store::Error) -> NativeError {
+    match error {
+        hagency_store::Error::Locked => failure(409, "owner_resource_registry_busy"),
+        _ => descriptor_error(),
+    }
+}
 fn read_descriptor(state: &Path) -> Result<Option<Descriptor>, NativeError> {
     let path = state.join(INITIALIZER_FILE);
     match std::fs::symlink_metadata(&path) {
@@ -196,7 +202,7 @@ impl CurrentProfileSelection {
                 }
             };
             let registry =
-                super::device_setup::activation_registry(true).map_err(|_| descriptor_error())?;
+                super::device_setup::activation_registry(true).map_err(registry_open_error)?;
             Self::loaded(&state, &origin, &owner, registry, descriptor).map(Some)
         })
         .await
@@ -486,6 +492,13 @@ impl CurrentProfileSelection {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn current_profile_preserves_writer_lock_contention() {
+        let locked = registry_open_error(hagency_store::Error::Locked);
+        assert_eq!((locked.status, locked.code.as_str()), (409, "owner_resource_registry_busy"));
+        assert_eq!(locked.said(), Said::NotAsked);
+        assert_eq!(registry_open_error(hagency_store::Error::Private).code, "current_profile_initializer_unavailable");
+    }
     #[test]
     fn current_profile_descriptor_accepts_only_the_current_protocol() {
         let root = tempfile::tempdir().unwrap();

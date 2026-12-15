@@ -35,6 +35,9 @@ def main():
     section = source[start:end].strip()
     helpers = source[source.index('A.setup_stage_unknown = fn('):source.index('A.setup_reason = fn(')]
     prefix = (HERE / "fixtures/setup-rooms-release7.splash").read_text().split('\nlet p=H.setup_progress')[0]
+    # The recovery inputs now sit in a form group (label + input); the shared
+    # historical fixture predates that widget, so stub it here.
+    prefix += '\nmod.widgets.HagencyFormGroup=base\n'
     fixtures = {
         "empty": ('', 3, '''assert(section[1][1].text == A.t("Room creation has not begun", "尚未开始创建房间"))'''),
         "remote": ('H.setup_progress.readiness.setup={spaceId:"!space:test" roomId:"!room:test"}', 6, '''

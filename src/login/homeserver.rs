@@ -285,6 +285,7 @@ where
             Localized::new(Url::parse("https://github.com/hagency-org/hagency-desktop")?, None),
         )
     };
+    let reused_registration = oauth.client_id().is_some();
     let data = oauth
         .login(
             redirect,
@@ -310,9 +311,17 @@ where
         match tokio::time::timeout(std::time::Duration::from_secs(300), server.into_future()).await
         {
             Ok(Some(q)) => q,
-            _ => {
+            Ok(None) => {
                 oauth.abort_login(&data.state).await;
-                bail!("Sign-in was cancelled or expired");
+                bail!("The browser sign-in listener closed before receiving a response.");
+            }
+            Err(_) => {
+                oauth.abort_login(&data.state).await;
+                makepad_widgets::log!(
+                    "OAuth authorization callback timed out: reused_client_registration={}",
+                    reused_registration
+                );
+                bail!("The sign-in server did not return a response to Desktop within five minutes. Check the authorization page for the server's error.");
             }
         };
     let previous_token = client.access_token();

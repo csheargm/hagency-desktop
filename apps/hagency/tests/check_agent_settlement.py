@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""Pinned VM checks; native pixels and live effects are separate evidence."""
+"""Pinned VM checks; native pixels and live effects are separate evidence.
+
+The whole shipped bundle is evaluated (check_agent_admission.prefix); the removal
+page subtree is drawn from its stable `if H.page == ...` anchor.
+"""
 import argparse,json,subprocess
 from pathlib import Path
-from check_agent_admission import APP,PREFIX
+from check_agent_admission import APP,LANGUAGES,prefix,page_slice
 
 def main():
  p=argparse.ArgumentParser();p.add_argument('vm',type=Path);p.add_argument('--output',type=Path,required=True);a=p.parse_args();a.output.mkdir(parents=True,exist_ok=True)
- s=(APP/'bundle/main.splash').read_text();helpers=s[s.index('A.cleanup_enabled = fn('):s.index('A.setup_enabled = fn(')]
- helpers+='\n'+'\n'.join(line for line in s.splitlines() if line.startswith(('A.name_not_applied = fn(', 'A.is_task_operation=fn(')))+'\n'
- pages=s[s.index('        if H.page == "agent_removal" {mod.widgets.'):s.index('        if H.page == "agent_work_list" {mod.widgets.')]
+ s=(APP/'bundle/main.splash').read_text()
+ pages=page_slice(s,'        if H.page == "agent_removal" {mod.widgets.','        if H.page == "agent_work_list" {mod.widgets.')
  fixture='''
 H.session={features:["agent-cleanup-v1","agent-settlement-v1"]}
 H.removal_id="request" H.removal_project=nil H.removal_after=nil H.removal_page=1 H.removal_confirmation="" H.removal_details=false H.page="agent_removal"
@@ -39,15 +42,15 @@ A.navigate=fn(page){H.page=page}
  results=[]
  def run(name,code):
   path=a.output/(name+'.splash');path.write_text(code+'\ntrue\n');r=subprocess.run([str(a.vm.resolve()),'eval',str(path)],text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT);(a.output/(name+'.log')).write_text(r.stdout);results.append({'case':name,'passed':r.returncode==0})
- for lang in ['en','zh']:
+ bases={language:prefix(s,locale) for language,locale in LANGUAGES}
+ for lang,_ in LANGUAGES:
   for name,(state,checks) in cases.items():
-   run(name+'-'+lang,PREFIX+helpers+fixture+('A.t=fn(en,zh){return zh}\n' if lang=='zh' else '')+state+'\nlet root=View{'+pages+'}\ncollect(root)\n'+checks)
- retry=s[s.index('A.retry_command = fn('):s.index('A.enroll = fn(')]
+   run(name+'-'+lang,bases[lang]+fixture+state+'\nlet root=View{'+pages+'}\ncollect(root)\n'+checks)
+ # A.retry_command and A.recover_native are the shipped ones, evaluated in place.
  for outcome in ['success','unknown']:
   checks='H.command={service:"hagency.agents.settlement.request" args:{commandId:"original" requestId:"request" expectedRequestRevision:7 expectedFenceReceiptDigest:"digest"}}\nA.retry_command()\nassert(H.calls[0].args.commandId=="original")\n'
   checks+=('H.host_callback({is_ok:true data:{requested:{requestId:"request" commandId:"mst_different"}}})\nassert(H.command==nil && H.page=="agent_removal" && H.calls[1].service=="hagency.agents.removal.get" && H.ack=="original")' if outcome=='success' else 'H.host_callback({is_ok:false error:"management_outcome_unknown"})\nassert(H.command.args.commandId=="original" && H.settlement==nil)')
-  run('retry-'+outcome,PREFIX+helpers+fixture+retry+checks)
- recover=s[s.index('A.recover_native = fn('):s.index('A.saved_label = fn(')]
- run('native_recovery',PREFIX+helpers+fixture+recover+'A.recover_native({commandId:"original" operation:"agent_settlement_request"})\nassert(H.calls[0].service=="hagency.intent.retry" && H.calls[0].args.commandId=="original")\nH.callback({operation:"agent_settlement_request" data:{requested:{requestId:"request" commandId:"mst_different"}}})\nassert(H.page=="agent_removal" && H.removal_id=="request" && H.calls[1].service=="hagency.agents.removal.get" && H.ack=="original")')
+  run('retry-'+outcome,bases['en']+fixture+checks)
+ run('native_recovery',bases['en']+fixture+'A.recover_native({commandId:"original" operation:"agent_settlement_request"})\nassert(H.calls[0].service=="hagency.intent.retry" && H.calls[0].args.commandId=="original")\nH.callback({operation:"agent_settlement_request" data:{requested:{requestId:"request" commandId:"mst_different"}}})\nassert(H.page=="agent_removal" && H.removal_id=="request" && H.calls[1].service=="hagency.agents.removal.get" && H.ack=="original")')
  (a.output/'report.json').write_text(json.dumps(results,indent=2)+'\n');print(json.dumps({'passed':sum(r['passed'] for r in results),'total':len(results)}));raise SystemExit(not all(r['passed'] for r in results))
 if __name__=='__main__':main()

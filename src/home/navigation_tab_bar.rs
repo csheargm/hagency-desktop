@@ -276,10 +276,10 @@ script_mod! {
             show_bg: true
             draw_bg.color: (RBX_NAV_BG)
 
-            CachedWidget {
+            AccountCachedWidget {
                 profile_icon := mod.widgets.ProfileIcon {}
             }
-            CachedWidget {
+            AccountCachedWidget {
                 home_button := mod.widgets.HomeButton {}
             }
             contacts_button := mod.widgets.NavigationTabButton {
@@ -313,7 +313,7 @@ script_mod! {
             // Account sits below the lower one.
             top_separator := mod.widgets.Separator {}
 
-            CachedWidget {
+            AccountCachedWidget {
                 root_spaces_bar := mod.widgets.SpacesBar {}
             }
 
@@ -321,7 +321,7 @@ script_mod! {
 
             // Bottom-left account menu button. The spaces bar above is height: Fill,
             // which pins this to the very bottom of the rail.
-            CachedWidget {
+            AccountCachedWidget {
                 account_switcher_button := mod.widgets.AccountSwitcherButton {}
             }
         }

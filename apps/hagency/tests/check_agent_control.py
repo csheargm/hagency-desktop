@@ -98,11 +98,25 @@ def main():
  CASES['role_controls_render_and_preserve_exact_cas']='''
 H.page="agent_control"
 let tree=View{'''+section+'''} visit(tree)
+assert(!find("control_encryption").visible)
 assert(find("control_run")!=nil && find("control_pause")!=nil)
 find("control_run").on_click() assert(calls.len()==1 && calls[0].args.expectedRevision==7)
 widgets=[] H.agent_control.readiness.canRun=false
 let owner=View{'''+section+'''} visit(owner)
 assert(find("control_run")==nil && find("control_pause")!=nil)
+'''
+ CASES['encrypted_delivery_hint_follows_the_current_setting_without_blocking_plain_messages']='''
+H.page="agent_control"
+H.agent_control.readiness.encryptedDeliveryEnabled=false
+let off=View{'''+section+'''} visit(off)
+assert(find("control_encryption").visible && find("control_run")!=nil && find("control_pause")!=nil)
+assert(find("control_encryption").text==A.t("Ask your admin to enable replies in encrypted rooms.","请联系服务器管理员开启加密房间的 Agent 回复功能。"))
+widgets=[] H.agent_control.readiness.encryptedDeliveryEnabled=true
+let on=View{'''+section+'''} visit(on)
+assert(!find("control_encryption").visible)
+widgets=[] H.agent_control.readiness.encryptedDeliveryEnabled=false H.agent_control.readiness.automaticDeliveryEnabled=false
+let stopped=View{'''+section+'''} visit(stopped)
+assert(!find("control_encryption").visible && calls.len()==0)
 '''
  CASES['pending_result_renders_no_new_controls']='''
 H.page="agent_control" H.command={service:"original" args:{commandId:"saved"}}

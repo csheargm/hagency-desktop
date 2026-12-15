@@ -413,6 +413,24 @@ script_mod! {
                     }
                     launch := RinxPrimaryButton {text: #(crate::i18n::tr("Open")) i18n_text: "Open"}
                 }
+                SectionHeader := View {width: Fill height: Fit padding: Inset{top: 8 bottom: 4}
+                    title := RinxLabel {text: #(crate::i18n::tr("Imported apps")) i18n_text: "Imported apps"}
+                }
+                ImportedApp := RoundedView {width: Fill height: Fit margin: Inset{bottom: 8} padding: 14 spacing: 10 flow: Down
+                    draw_bg +: {color: RINX_SURFACE border_color: RINX_BORDER border_size: 1 border_radius: theme.corner_radius}
+                    top := View {width: Fill height: Fit flow: Right spacing: 12 align: Align{y: 0.5}
+                        Icon {width: 24 height: 24 draw_icon +: {svg: ICON_SQUARES color: RINX_ACCENT}}
+                        copy := View {width: Fill height: Fit flow: Down spacing: 4
+                            name := RinxLabel {width: Fill max_lines: 1 text_overflow: Ellipsis draw_text.text_style: theme.font_bold{font_size: (13 * mod.widgets.RINX_TEXT_SCALE)}}
+                            subtitle := RinxHint {width: Fill max_lines: 1 text_overflow: Ellipsis text: ""}
+                        }
+                    }
+                    actions := View {width: Fill height: Fit flow: Right spacing: 8
+                        launch := RinxPrimaryButton {text: #(crate::i18n::tr("Open")) i18n_text: "Open"}
+                        configure := RinxButton {text: #(crate::i18n::tr("Configure")) i18n_text: "Configure"}
+                        remove := RinxButton {text: #(crate::i18n::tr("Remove")) i18n_text: "Remove"}
+                    }
+                }
             }
             browse_hub := RinxButton {width: Fill text: "App Hub"}
             import_app := RinxButton {width: Fill text: #(crate::i18n::tr("Import an app")) i18n_text: "Import an app"}
@@ -421,8 +439,10 @@ script_mod! {
             bundle_path := View {width: Fill height: Fit
                 path := TextInput {width: Fill empty_text: "OctoSense bundle folder"}
             }
-            room_access := View {width: Fill height: Fit
-                room := TextInput {width: Fill empty_text: "Room ID to allow (optional)"}
+            room_access := View {width: Fill height: Fit flow: Down spacing: 6
+                room_picker := DropDown {width: Fill labels: ["No room access"] popup_menu +: {width: 280}}
+                room := TextInput {width: Fill empty_text: #(crate::i18n::tr("Room ID to allow (leave empty for no room access)")) i18n_empty_text: "Room ID to allow (leave empty for no room access)"}
+                room_hint := RinxHint {width: Fill flow: Flow.Right{wrap: true} text: #(crate::i18n::tr("Choose a joined room or space, or enter a Matrix room ID. Leaving this blank denies all Matrix room and space access.")) i18n_text: "Choose a joined room or space, or enter a Matrix room ID. Leaving this blank denies all Matrix room and space access."}
             }
             assistant_status := Label {width: Fill draw_text.color: mod.widgets.RINX_MUTED text: ""}
             core := View {width: Fill height: Fit flow: Down spacing: 6
@@ -592,6 +612,35 @@ struct Approval {
     id: String,
     message: String,
 }
+/// What a key does on a native consent sheet.
+#[derive(Debug, PartialEq)]
+enum ConfirmationKey {
+    Cancel,
+    Focus(usize),
+    /// Swallowed, so it reaches neither the focused button nor the page.
+    Ignore,
+    Pass,
+}
+/// `focused` indexes the footer buttons, Cancel first; `typing` is focus in
+/// a multi-line field, where Return is a new line. Return and Enter never
+/// confirm: the action here registers or changes resources, so it takes an
+/// explicit press. On a focused Cancel they cancel.
+fn provider_confirmation_key(code: KeyCode, shift: bool, focused: Option<usize>, count: usize, typing: bool) -> ConfirmationKey {
+    match code {
+        KeyCode::Escape => ConfirmationKey::Cancel,
+        KeyCode::Tab if count > 0 => ConfirmationKey::Focus(grant_ui::focus_next(focused, count, shift)),
+        KeyCode::ReturnKey | KeyCode::NumpadEnter if typing => ConfirmationKey::Pass,
+        KeyCode::ReturnKey | KeyCode::NumpadEnter if focused == Some(0) => ConfirmationKey::Cancel,
+        KeyCode::ReturnKey | KeyCode::NumpadEnter => ConfirmationKey::Ignore,
+        _ => ConfirmationKey::Pass,
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CatalogRow {
+    Builtin(usize),
+    ImportedHeader,
+    Imported(String),
+}
 struct ProviderConfirmation {
     consent: resource_enrollment_ui::ProviderReview,
     reply: (usize, u64),
@@ -604,9 +653,15 @@ pub struct MiniAppsPanel {
     open: bool,
     #[rust]
     showing_catalog: bool,
-    /// Actual built-in indices for the rows drawn in the current layout.
+    /// Rows drawn in the catalog list (built-in apps followed by saved local imports).
     #[rust]
-    catalog_apps: Vec<usize>,
+    catalog_rows: Vec<CatalogRow>,
+    #[rust]
+    imported_apps_owner: Option<String>,
+    #[rust]
+    imported_apps: Vec<super::local_imports::ImportedApp>,
+    #[rust]
+    launching_saved_import: Option<String>,
     #[rust]
     direct_agent: bool,
     #[rust]
@@ -615,6 +670,8 @@ pub struct MiniAppsPanel {
     return_to_hub: bool,
     #[rust]
     reviewed_room: String,
+    #[rust]
+    import_rooms: Vec<(String, String)>,
     #[rust]
     review_notice: String,
     /// When the built-in panel's session was last started again by itself.
@@ -725,6 +782,7 @@ impl ScriptHook for MiniAppsPanel {
                 self.present_selected_room(cx, selected);
             }
             self.view.view(cx, ids!(import_form)).set_visible(cx, app && self.lease.is_none());
+            self.sync_import_room_picker(cx);
             self.view.label(cx, ids!(notice)).set_text(cx, &self.notice_text);
             self.view.widget(cx, ids!(notice)).set_visible(cx, (self.board.is_none() && self.hagency.is_none()) || !self.notice_text.is_empty());
             self.present_review_controls(cx);
@@ -759,10 +817,12 @@ impl MiniAppsPanel {
         self.palpo_action = None;
         self.review_notice.clear();
         self.reviewed_room.clear();
+        self.import_rooms.clear();
         self.publish_to_assistant();
         self.showing_catalog = true;
         self.showing_hub = false;
         self.return_to_hub = false;
+        self.sync_imported_apps(true);
         self.view.mini_app_library(cx, ids!(library)).cancel_open();
         self.view.widget(cx, ids!(library)).set_visible(cx, false);
         self.view.view(cx, ids!(header)).set_visible(cx, true);
@@ -778,6 +838,7 @@ impl MiniAppsPanel {
         self.palpo_action = None;
         self.review_notice.clear();
         self.reviewed_room.clear();
+        self.import_rooms.clear();
         self.publish_to_assistant();
         self.showing_catalog = false;
         self.showing_hub = true;
@@ -830,8 +891,106 @@ impl MiniAppsPanel {
         self.view.view(cx, ids!(app_content)).set_visible(cx, true);
         let imported = self.package.as_ref().and_then(Package::builtin_id).is_none();
         self.view.view(cx, ids!(bundle_path)).set_visible(cx, imported);
+        self.refresh_import_rooms(cx);
         self.show_assistant_status(cx);
         self.present_review_controls(cx);
+    }
+    fn set_import_rooms(&mut self, cx: &mut Cx, rooms: Vec<(String, String)>) {
+        self.import_rooms = rooms;
+        self.sync_import_room_picker(cx);
+    }
+    fn refresh_import_rooms(&mut self, cx: &mut Cx) {
+        let rooms = collect_import_rooms();
+        self.set_import_rooms(cx, rooms);
+    }
+    pub(super) fn sync_import_room_picker(&mut self, cx: &mut Cx) {
+        let current = self.view.text_input(cx, ids!(import_form.room)).text();
+        let current = current.trim();
+        let mut labels = vec![crate::i18n::tr("No room access").to_owned()];
+        labels.extend(self.import_rooms.iter().map(|(label, _)| label.clone()));
+        let selected = if current.is_empty() {
+            0
+        } else if let Some(index) = self.import_rooms.iter().position(|(_, id)| id == current) {
+            index + 1
+        } else {
+            labels.push(format!("{}: {current}", crate::i18n::tr("Custom room ID")));
+            labels.len() - 1
+        };
+        let dropdown = self.view.drop_down(cx, ids!(import_form.room_picker));
+        dropdown.set_labels(cx, labels);
+        dropdown.set_selected_item(cx, selected);
+    }
+    fn select_import_room(&mut self, cx: &mut Cx, index: usize) {
+        if index == 0 {
+            self.view.text_input(cx, ids!(import_form.room)).set_text(cx, "");
+            self.sync_import_room_picker(cx);
+        } else if let Some((_, room_id)) = self.import_rooms.get(index - 1).cloned() {
+            self.view.text_input(cx, ids!(import_form.room)).set_text(cx, &room_id);
+            self.sync_import_room_picker(cx);
+        }
+    }
+    fn sync_imported_apps(&mut self, force: bool) {
+        let owner = crate::sliding_sync::current_user_id().map(|u| u.to_string());
+        if !force && self.imported_apps_owner == owner {
+            return;
+        }
+        self.imported_apps_owner = owner.clone();
+        self.imported_apps = owner
+            .as_deref()
+            .map(super::local_imports::list)
+            .unwrap_or_default();
+    }
+    fn open_imported(&mut self, cx: &mut Cx, id: &str) -> Result<(), String> {
+        let account = crate::sliding_sync::current_user_id()
+            .ok_or("Log in to Matrix before running a mini app")?
+            .to_string();
+        let snapshots = crate::app_data_dir().join("miniapps/imports");
+        let (entry, package) = super::local_imports::load(&account, id, &snapshots)?;
+        self.return_to_hub = false;
+        self.reviewed_room = entry.room.clone().unwrap_or_default();
+        self.view.text_input(cx, ids!(import_form.path)).set_text(cx, &entry.source_path);
+        self.view.text_input(cx, ids!(import_form.room)).set_text(cx, &self.reviewed_room);
+        self.sync_import_room_picker(cx);
+        self.package = Some(package);
+        self.launching_saved_import = Some(entry.id);
+        self.run(cx)
+    }
+    fn configure_imported(&mut self, cx: &mut Cx, id: &str) -> Result<(), String> {
+        let entry = self
+            .imported_apps
+            .iter()
+            .find(|app| app.id == id)
+            .cloned()
+            .or_else(|| {
+                let account = crate::sliding_sync::current_user_id()?.to_string();
+                super::local_imports::get(&account, id)
+            })
+            .ok_or("Saved local mini app was not found")?;
+        self.stop(cx);
+        self.package = None;
+        self.reviewed_room.clear();
+        self.review_notice.clear();
+        self.return_to_hub = false;
+        self.show_import(cx);
+        self.view.text_input(cx, ids!(import_form.path)).set_text(cx, &entry.source_path);
+        self.view
+            .text_input(cx, ids!(import_form.room))
+            .set_text(cx, entry.room.as_deref().unwrap_or(""));
+        self.sync_import_room_picker(cx);
+        self.notice(
+            cx,
+            crate::i18n::tr("Review the bundle to update its permissions or room access."),
+        );
+        Ok(())
+    }
+    fn remove_imported(&mut self, cx: &mut Cx, id: &str) -> Result<(), String> {
+        let account = crate::sliding_sync::current_user_id()
+            .ok_or("Log in to Matrix to manage local mini apps")?
+            .to_string();
+        super::local_imports::remove(&account, id)?;
+        self.sync_imported_apps(true);
+        self.view.redraw(cx);
+        Ok(())
     }
     fn open_builtin(&mut self, cx: &mut Cx, index: usize) -> Result<(), String> {
         let app = crate::system_apps::apps().get(index).ok_or("Unknown built-in app")?;
@@ -844,6 +1003,7 @@ impl MiniAppsPanel {
             let package = Package::load_builtin(&app.manifest.id, &crate::app_data_dir().join("miniapps/imports"))?;
             self.show_import(cx);
             self.view.text_input(cx, ids!(import_form.room)).set_text(cx, "");
+            self.sync_import_room_picker(cx);
             self.review_package(cx, package)?;
             if app.manifest.id == super::palpo::APP_ID {
                 // The panel is part of this app, packed into it and checked
@@ -885,6 +1045,7 @@ impl MiniAppsPanel {
     }
     fn stop(&mut self, cx: &mut Cx) {
         self.finish_pending_owner_approvals(cx, false);
+        self.launching_saved_import = None;
         self.view.view(cx, ids!(hagency_review)).set_visible(cx, false);
         self.reauthentication=None;
         self.view.view(cx,ids!(account_confirmation)).set_visible(cx,false);
@@ -1146,6 +1307,29 @@ impl MiniAppsPanel {
         }
         false
     }
+    /// Keyboard for the other native consents (registering an account's
+    /// resources, creating or editing one, personal settings, connections):
+    /// Escape cancels, Tab moves between Cancel and the action, and Return
+    /// never confirms. Space on a focused button still presses it.
+    fn provider_key(&mut self, cx: &mut Cx, event: &Event) -> bool {
+        let Some(pending) = self.provider_confirmation.as_ref() else { return false; };
+        if pending.consent.ceiling().is_some() { return false; }
+        let ready = pending.consent.ready();
+        let Event::KeyDown(key) = event else { return false; };
+        let cancel = self.view.button(cx, ids!(provider_confirmation.buttons.cancel)).area();
+        let connect = self.view.button(cx, ids!(provider_confirmation.buttons.connect)).area();
+        let mut targets = vec![cancel];
+        if ready { targets.push(connect); }
+        let focused = targets.iter().position(|area| cx.has_key_focus(*area));
+        let typing = cx.has_key_focus(self.view.text_input(cx, ids!(provider_confirmation.sheet_scroll.personal.rules.tools)).area());
+        match provider_confirmation_key(key.key_code, key.modifiers.shift, focused, targets.len(), typing) {
+            ConfirmationKey::Cancel => self.finish_provider_confirmation(cx, false),
+            ConfirmationKey::Focus(index) => cx.set_key_focus(targets[index]),
+            ConfirmationKey::Ignore => {}
+            ConfirmationKey::Pass => return false,
+        }
+        true
+    }
     /// Once a confirmed maximum is saved or refused, the mini app hears it
     /// at once, while the sheet stays to show the result.
     fn reply_ceiling(&mut self, cx: &mut Cx) {
@@ -1269,14 +1453,41 @@ impl MiniAppsPanel {
     }
     fn review_package(&mut self, cx: &mut Cx, package: Package) -> Result<(), String> {
         let room = self.view.text_input(cx, ids!(import_form.room)).text();
-        if !room.trim().is_empty() {
-            ruma::RoomId::parse(room.trim()).map_err(|_| "Invalid Matrix room ID")?;
+        let room = room.trim();
+        if !room.is_empty() {
+            ruma::RoomId::parse(room).map_err(|_| "Invalid Matrix room ID")?;
         }
         let services = package.manifest.capabilities.join(", ");
         let imported = package.builtin_id().is_none();
         let origin = if imported { "Local unsigned bundle" } else { crate::i18n::tr("Built-in apps") };
         self.view.view(cx, ids!(bundle_path)).set_visible(cx, imported);
-        self.review_notice = format!("{} {} · {}\nServices: {}\nAllowed room: {}\nRun grants these services for this session. Octos turns may use the connected core's tools.",package.manifest.name,package.manifest.version,origin,services,if room.trim().is_empty(){"None"}else{room.trim()});
+        let requests_room = package_requests_room_access(&package.manifest.capabilities);
+        let allowed_room = if room.is_empty() {
+            if requests_room {
+                "None (all Matrix room and space access will be denied)"
+            } else {
+                "None"
+            }
+        } else {
+            room
+        };
+        let room_warning = if room.is_empty() && requests_room {
+            format!(
+                "\n{}",
+                crate::i18n::tr("Warning: This bundle requests Matrix room/space services, but no room is allowed. Choose a room or enter a room ID above, then click Review bundle again.")
+            )
+        } else {
+            String::new()
+        };
+        self.review_notice = format!(
+            "{} {} · {}\nServices: {}\nAllowed room: {}{}\nRun grants these services for this session. Octos turns may use the connected core's tools.",
+            package.manifest.name,
+            package.manifest.version,
+            origin,
+            services,
+            allowed_room,
+            room_warning,
+        );
         if package.builtin_id() == Some(super::palpo::APP_ID) {
             // Nothing to review: the panel starts at once, and its recovery
             // page shows only why it is not running.
@@ -1284,7 +1495,7 @@ impl MiniAppsPanel {
         }
         let notice = self.review_notice.clone();
         self.notice(cx, &notice);
-        self.reviewed_room = room.trim().to_string();
+        self.reviewed_room = room.to_string();
         self.package = Some(package);
         self.present_review_controls(cx);
         self.publish_to_assistant();
@@ -1292,6 +1503,7 @@ impl MiniAppsPanel {
     }
     fn run(&mut self, cx: &mut Cx) -> Result<(), String> {
         let owner_approvals = self.owner_approvals.take();
+        let saved_import_id = self.launching_saved_import.take();
         self.stop(cx);
         self.owner_approvals = owner_approvals;
         let package = self.package.as_ref().ok_or("Review a bundle first")?;
@@ -1313,6 +1525,7 @@ impl MiniAppsPanel {
             )
         };
         let room = self.board.as_ref().map(|target| target.room_id.to_string()).or(room);
+        let saved_room = room.clone();
         static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let generation = GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let lease = super::AUTHORITY.issue(
@@ -1393,6 +1606,21 @@ impl MiniAppsPanel {
         let calls = self.package.as_ref().unwrap().bindings.on_open.clone();
         for call in calls {
             self.binding(cx, call, "root", &Value::Null)?;
+        }
+        if let Some(saved_id) = saved_import_id {
+            let _ = super::local_imports::touch(&account, &saved_id);
+            self.sync_imported_apps(true);
+        } else if let Some(package) = self.package.as_ref()
+            && package.builtin_id().is_none()
+            && !package.is_verified()
+        {
+            super::local_imports::save(
+                &account,
+                package,
+                package.original_path(),
+                saved_room.as_deref(),
+            )?;
+            self.sync_imported_apps(true);
         }
         self.showing_hub = false;
         self.showing_catalog = false;
@@ -1947,7 +2175,7 @@ impl Widget for MiniAppsPanel {
                 self.poll_adoption_confirmation(cx);
             }
         }
-        if has_modal && (self.execution_key(cx,event) || self.reauthentication_key(cx,event) || self.adoption_key(cx,event) || self.grant_key(cx,event) || self.ceiling_key(cx,event)) {return;}
+        if has_modal && (self.execution_key(cx,event) || self.reauthentication_key(cx,event) || self.adoption_key(cx,event) || self.grant_key(cx,event) || self.ceiling_key(cx,event) || self.provider_key(cx,event)) {return;}
         self.view.handle_event(cx, event, scope);
         if self.confirmation_redraw.is_event(event).is_some() {
             self.confirmation_redraw = NextFrame::default();
@@ -2080,6 +2308,7 @@ impl Widget for MiniAppsPanel {
                             self.return_to_hub = true;
                             self.reviewed_room = room.clone().unwrap_or_default();
                             self.view.text_input(cx, ids!(import_form.room)).set_text(cx, &self.reviewed_room);
+                            self.sync_import_room_picker(cx);
                             let result = Package::load_verified(bundle.clone(), &crate::app_data_dir().join("miniapps/imports"))
                                 .and_then(|package| { self.package = Some(package); self.run(cx) });
                             if let Err(error) = result {
@@ -2098,11 +2327,34 @@ impl Widget for MiniAppsPanel {
             }
             let list = self.view.portal_list(cx, ids!(catalog_list));
             for (index, item) in list.items_with_actions(actions) {
-                if !list.was_scrolling() && item.button(cx, ids!(launch)).clicked(actions) {
-                    if let Some(index) = self.catalog_apps.get(index).copied() {
-                        if let Err(e) = self.open_builtin(cx, index) { self.notice(cx, &e); }
+                if list.was_scrolling() {
+                    continue;
+                }
+                match self.catalog_rows.get(index).cloned() {
+                    Some(CatalogRow::Builtin(builtin_index)) => {
+                        if item.button(cx, ids!(launch)).clicked(actions) {
+                            if let Err(e) = self.open_builtin(cx, builtin_index) { self.notice(cx, &e); }
+                            return;
+                        }
                     }
-                    return;
+                    Some(CatalogRow::Imported(id)) => {
+                        if item.button(cx, ids!(actions.launch)).clicked(actions) {
+                            if let Err(e) = self.open_imported(cx, &id) {
+                                self.show_catalog(cx);
+                                self.notice(cx, &e);
+                            }
+                            return;
+                        }
+                        if item.button(cx, ids!(actions.configure)).clicked(actions) {
+                            if let Err(e) = self.configure_imported(cx, &id) { self.notice(cx, &e); }
+                            return;
+                        }
+                        if item.button(cx, ids!(actions.remove)).clicked(actions) {
+                            if let Err(e) = self.remove_imported(cx, &id) { self.notice(cx, &e); }
+                            return;
+                        }
+                    }
+                    Some(CatalogRow::ImportedHeader) | None => {}
                 }
             }
             let approve = self
@@ -2132,6 +2384,14 @@ impl Widget for MiniAppsPanel {
                         Err(e) => self.notice(cx, &e),
                     }
                     self.show_approval(cx);
+                }
+            }
+            if !self.showing_catalog && !self.showing_hub && self.lease.is_none() {
+                if let Some(index) = self.view.drop_down(cx, ids!(import_form.room_picker)).selected(actions) {
+                    self.select_import_room(cx, index);
+                }
+                if self.view.text_input(cx, ids!(import_form.room)).changed(actions).is_some() {
+                    self.sync_import_room_picker(cx);
                 }
             }
             let result = if self
@@ -2188,19 +2448,59 @@ impl Widget for MiniAppsPanel {
             if let Some(mut list) = item.borrow_mut::<PortalList>() {
                 let apps = crate::system_apps::apps();
                 let desktop = crate::home::home_screen::effective_is_desktop(cx);
-                self.catalog_apps = apps.iter().enumerate()
+                self.sync_imported_apps(false);
+                self.catalog_rows = apps
+                    .iter()
+                    .enumerate()
                     .filter(|(_, app)| !desktop || app.manifest.id != super::palpo::APP_ID)
-                    .map(|(index, _)| index).collect();
-                list.set_item_range(cx, 0, self.catalog_apps.len());
+                    .map(|(index, _)| CatalogRow::Builtin(index))
+                    .collect();
+                if !self.imported_apps.is_empty() {
+                    self.catalog_rows.push(CatalogRow::ImportedHeader);
+                    self.catalog_rows.extend(
+                        self.imported_apps
+                            .iter()
+                            .map(|app| CatalogRow::Imported(app.id.clone())),
+                    );
+                }
+                list.set_item_range(cx, 0, self.catalog_rows.len());
                 while let Some(index) = list.next_visible_item(cx) {
-                    if let Some(app) = self.catalog_apps.get(index).and_then(|index| apps.get(*index)) {
-                        let row = list.item(cx, index, id!(App));
-                        let operations = app.manifest.id == super::palpo::APP_ID;
-                        row.widget(cx, ids!(article_icon)).set_visible(cx, !operations);
-                        row.widget(cx, ids!(operations_icon)).set_visible(cx, operations);
-                        row.label(cx, ids!(copy.name)).set_text(cx, crate::i18n::tr(&app.manifest.name));
-                        row.label(cx, ids!(copy.subtitle)).set_text(cx, if app.manifest.id == super::palpo::APP_ID {crate::i18n::tr("Agents, resource pools and pending actions.")} else {crate::i18n::tr("Your article, your style.")});
-                        row.draw_all(cx, &mut Scope::empty());
+                    match self.catalog_rows.get(index) {
+                        Some(CatalogRow::Builtin(builtin_index)) => {
+                            if let Some(app) = apps.get(*builtin_index) {
+                                let row = list.item(cx, index, id!(App));
+                                let operations = app.manifest.id == super::palpo::APP_ID;
+                                row.widget(cx, ids!(article_icon)).set_visible(cx, !operations);
+                                row.widget(cx, ids!(operations_icon)).set_visible(cx, operations);
+                                row.label(cx, ids!(copy.name)).set_text(cx, crate::i18n::tr(&app.manifest.name));
+                                row.label(cx, ids!(copy.subtitle)).set_text(cx, if app.manifest.id == super::palpo::APP_ID {crate::i18n::tr("Agents, resource pools and pending actions.")} else {crate::i18n::tr("Your article, your style.")});
+                                row.draw_all(cx, &mut Scope::empty());
+                            }
+                        }
+                        Some(CatalogRow::ImportedHeader) => {
+                            let row = list.item(cx, index, id!(SectionHeader));
+                            row.label(cx, ids!(title)).set_text(cx, crate::i18n::tr("Imported apps"));
+                            row.draw_all(cx, &mut Scope::empty());
+                        }
+                        Some(CatalogRow::Imported(id)) => {
+                            if let Some(app) = self.imported_apps.iter().find(|entry| &entry.id == id) {
+                                let row = list.item(cx, index, id!(ImportedApp));
+                                let room_label = app
+                                    .room
+                                    .as_deref()
+                                    .unwrap_or_else(|| crate::i18n::tr("No room access"));
+                                let subtitle = format!(
+                                    "v{} · {} · {}",
+                                    app.version,
+                                    crate::i18n::tr("Local import"),
+                                    room_label,
+                                );
+                                row.label(cx, ids!(top.copy.name)).set_text(cx, &app.name);
+                                row.label(cx, ids!(top.copy.subtitle)).set_text(cx, &subtitle);
+                                row.draw_all(cx, &mut Scope::empty());
+                            }
+                        }
+                        None => {}
                     }
                 }
             }
@@ -2333,12 +2633,88 @@ impl MiniAppsPanelRef {
     }
 }
 
+fn collect_import_rooms() -> Vec<(String, String)> {
+    let mut joined: Vec<(bool, String, String)> = crate::sliding_sync::get_client()
+        .map(|client| {
+            client
+                .joined_rooms()
+                .into_iter()
+                .map(|room| {
+                    let is_space = room.is_space();
+                    let name = room
+                        .cached_display_name()
+                        .map(|s| s.to_string())
+                        .or_else(|| room.name())
+                        .unwrap_or_else(|| room.room_id().to_string());
+                    (is_space, name, room.room_id().to_string())
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    joined.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase()))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    joined
+        .into_iter()
+        .map(|(is_space, name, id)| {
+            let label = if is_space {
+                format!("[Space] {name} ({id})")
+            } else {
+                format!("{name} ({id})")
+            };
+            (label, id)
+        })
+        .collect()
+}
+
+fn matrix_service_requires_room(service: &str) -> bool {
+    service.starts_with("matrix.")
+        && !matches!(
+            service,
+            "matrix.profile"
+                | "matrix.user_profile"
+                | "matrix.device"
+                | "matrix.account_info"
+                | "matrix.ignored_users"
+                | "matrix.dm_open"
+        )
+}
+
+fn package_requests_room_access(capabilities: &[String]) -> bool {
+    capabilities.iter().any(|capability| matrix_service_requires_room(capability))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn tempfile_path_for_room_test() -> std::path::PathBuf {
         std::env::temp_dir().join(format!("rinx-import-room-test-{}", std::process::id()))
+    }
+
+    #[test]
+    fn resource_consent_keys_cancel_on_escape_move_on_tab_and_never_confirm_on_return() {
+        use ConfirmationKey::*;
+        assert_eq!(provider_confirmation_key(KeyCode::Escape, false, None, 2, false), Cancel);
+        assert_eq!(provider_confirmation_key(KeyCode::Escape, false, Some(1), 2, true), Cancel);
+        // Tab: Cancel, then the action, then around; Shift+Tab backwards.
+        assert_eq!(provider_confirmation_key(KeyCode::Tab, false, None, 2, false), Focus(0));
+        assert_eq!(provider_confirmation_key(KeyCode::Tab, false, Some(0), 2, false), Focus(1));
+        assert_eq!(provider_confirmation_key(KeyCode::Tab, false, Some(1), 2, false), Focus(0));
+        assert_eq!(provider_confirmation_key(KeyCode::Tab, true, None, 2, false), Focus(1));
+        // While the action is unavailable only Cancel takes focus.
+        assert_eq!(provider_confirmation_key(KeyCode::Tab, false, Some(0), 1, false), Focus(0));
+        // Return never confirms, even on the focused action.
+        for code in [KeyCode::ReturnKey, KeyCode::NumpadEnter] {
+            assert_eq!(provider_confirmation_key(code, false, Some(1), 2, false), Ignore);
+            assert_eq!(provider_confirmation_key(code, false, None, 2, false), Ignore);
+            assert_eq!(provider_confirmation_key(code, false, Some(0), 2, false), Cancel);
+            assert_eq!(provider_confirmation_key(code, false, None, 2, true), Pass, "a new line in the tool list");
+        }
+        // Space still presses whichever button has focus.
+        assert_eq!(provider_confirmation_key(KeyCode::Space, false, Some(1), 2, false), Pass);
     }
 
     #[test]
@@ -2400,5 +2776,195 @@ mod tests {
         panel.show_import(&mut cx);
         assert!(!panel.navigate_back(&mut cx));
         assert!(panel.showing_catalog, "Catalog import returns to the catalog");
+    }
+
+    #[test]
+    fn matrix_room_capability_detection_distinguishes_room_and_account_services() {
+        for service in [
+            "matrix.rooms_list",
+            "matrix.spaces",
+            "matrix.space_info",
+            "matrix.space_rooms",
+            "matrix.rooms_messages",
+            "matrix.read_messages",
+            "matrix.room_info",
+            "matrix.send_message",
+            "matrix.rooms_send",
+            "matrix.invites",
+            "matrix.dm_find",
+        ] {
+            assert!(
+                matrix_service_requires_room(service),
+                "{service} should require an allowed room"
+            );
+        }
+        for service in [
+            "matrix.profile",
+            "matrix.user_profile",
+            "matrix.device",
+            "matrix.account_info",
+            "matrix.ignored_users",
+            "matrix.dm_open",
+            "octos.turn.start",
+            "hagency.resources.list",
+        ] {
+            assert!(
+                !matrix_service_requires_room(service),
+                "{service} should not require an allowed room"
+            );
+        }
+    }
+
+    #[test]
+    fn import_room_picker_syncs_with_input_and_warns_when_room_access_is_empty() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let (mut panel, value) = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::i18n::install(vm);
+            makepad_code_editor::script_mod(vm);
+            crate::shared::script_mod(vm);
+            vm.bx.captured_errors = Some(Vec::new());
+            crate::miniapps::script_mod(vm);
+            let value = vm.eval(script! {use mod.prelude.widgets.* use mod.widgets.* MiniAppsPanel{}});
+            let panel = MiniAppsPanel::script_from_value(vm, value);
+            let errors = vm.take_errors();
+            assert!(errors.is_empty(), "Mini-app panel script errors: {errors:?}");
+            (panel, value)
+        });
+        panel.open = true;
+        panel.show_import(&mut cx);
+        panel.set_import_rooms(
+            &mut cx,
+            vec![
+                ("Observatory (!obs:example.org)".into(), "!obs:example.org".into()),
+                ("[Space] Arena (!space:example.org)".into(), "!space:example.org".into()),
+            ],
+        );
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/miniapps/matrix-octos-script");
+        let snapshots = std::env::temp_dir().join(format!("rinx-import-room-picker-test-{}", std::process::id()));
+
+        // Account-only bundle (`matrix.profile`) gets no empty-room warning.
+        let account_only = Package::load_in(&path, &snapshots).expect("example bundle");
+        panel.review_package(&mut cx, account_only).expect("account-only review");
+        assert!(panel.review_notice.contains("Allowed room: None\n"));
+        assert!(!panel.review_notice.contains("all Matrix room and space access will be denied"));
+
+        // Bundle declaring Matrix room/space capabilities warns clearly when room is empty.
+        let mut room_bundle = Package::load_in(&path, &snapshots).expect("example bundle");
+        room_bundle.manifest.capabilities.push("matrix.rooms_list".into());
+        room_bundle.manifest.capabilities.push("matrix.spaces".into());
+        panel.review_package(&mut cx, room_bundle).expect("empty-room review");
+        assert!(panel.reviewed_room.is_empty());
+        assert!(panel.review_notice.contains("Allowed room: None (all Matrix room and space access will be denied)"));
+        assert!(panel.review_notice.contains("Warning: This bundle requests Matrix room/space services"));
+
+        // Selecting a joined room from the dropdown populates `import_form.room` and clears the warning on review.
+        let picker = panel.view.drop_down(&cx, ids!(import_form.room_picker));
+        let select_room = cx.capture_actions(|cx| {
+            cx.widget_action(picker.widget_uid(), DropDownAction::Select(1));
+        });
+        panel.handle_event(&mut cx, &Event::Actions(select_room), &mut Scope::empty());
+        assert_eq!(panel.view.text_input(&cx, ids!(import_form.room)).text(), "!obs:example.org");
+        assert_eq!(picker.selected_item(), 1);
+
+        let mut room_bundle = Package::load_in(&path, &snapshots).expect("example bundle");
+        room_bundle.manifest.capabilities.push("matrix.rooms_list".into());
+        panel.review_package(&mut cx, room_bundle).expect("allowed-room review");
+        assert_eq!(panel.reviewed_room, "!obs:example.org");
+        assert!(panel.review_notice.contains("Allowed room: !obs:example.org\n"));
+        assert!(!panel.review_notice.contains("Warning: This bundle requests Matrix room/space services"));
+
+        // Reapplying theme preserves the room picker labels and selection.
+        cx.with_vm(|vm| panel.script_apply(vm, &Apply::Rebake, &mut Scope::empty(), value));
+        assert_eq!(picker.selected_item(), 1);
+        assert_eq!(picker.selected_label(), "Observatory (!obs:example.org)");
+
+        // Selecting a Space also populates its ID.
+        let select_space = cx.capture_actions(|cx| {
+            cx.widget_action(picker.widget_uid(), DropDownAction::Select(2));
+        });
+        panel.handle_event(&mut cx, &Event::Actions(select_space), &mut Scope::empty());
+        assert_eq!(panel.view.text_input(&cx, ids!(import_form.room)).text(), "!space:example.org");
+
+        // Typing a custom room ID updates the picker to show a custom label instead of "No room access".
+        let input = panel.view.text_input(&cx, ids!(import_form.room));
+        input.set_text(&mut cx, "!custom:example.org");
+        let typed = cx.capture_actions(|cx| {
+            cx.widget_action(input.widget_uid(), TextInputAction::Changed("!custom:example.org".into()));
+        });
+        panel.handle_event(&mut cx, &Event::Actions(typed), &mut Scope::empty());
+        assert_eq!(picker.selected_label(), "Custom room ID: !custom:example.org");
+
+        // Choosing "No room access" clears the input back to empty.
+        let clear_room = cx.capture_actions(|cx| {
+            cx.widget_action(picker.widget_uid(), DropDownAction::Select(0));
+        });
+        panel.handle_event(&mut cx, &Event::Actions(clear_room), &mut Scope::empty());
+        assert!(panel.view.text_input(&cx, ids!(import_form.room)).text().is_empty());
+        assert_eq!(picker.selected_item(), 0);
+        assert_eq!(picker.selected_label(), "No room access");
+
+        let _ = std::fs::remove_dir_all(snapshots);
+    }
+
+    #[test]
+    fn catalog_renders_and_configures_persisted_local_imports() {
+        use makepad_widgets::makepad_draw::cx_draw::CxDraw;
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut panel = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::i18n::install(vm);
+            makepad_code_editor::script_mod(vm);
+            crate::shared::script_mod(vm);
+            vm.bx.captured_errors = Some(Vec::new());
+            crate::miniapps::script_mod(vm);
+            let value = vm.eval(script! {use mod.prelude.widgets.* use mod.widgets.* MiniAppsPanel{}});
+            let panel = MiniAppsPanel::script_from_value(vm, value);
+            let errors = vm.take_errors();
+            assert!(errors.is_empty(), "Mini-app panel script errors: {errors:?}");
+            panel
+        });
+        panel.open = true;
+        panel.show_catalog(&mut cx);
+        panel.imported_apps_owner = None;
+        panel.imported_apps = vec![super::super::local_imports::ImportedApp {
+            id: "space-pulse".into(),
+            name: "Space Pulse".into(),
+            version: "0.2.0".into(),
+            source_path: "/tmp/space-pulse".into(),
+            room: Some("!obs:example.org".into()),
+            capabilities: vec!["matrix.rooms_list".into()],
+            bundle_blake3: "abc".into(),
+            snapshot_digest: "def".into(),
+            bundle_key: "key".into(),
+            updated_at_ms: 1,
+        }];
+        for width in [360.0, 440.0, 1024.0] {
+            let pass = DrawPass::new(&mut cx);
+            pass.set_size(&mut cx, dvec2(width, 760.0));
+            let mut list = DrawList2d::new(&mut cx);
+            let event = DrawEvent::default();
+            let mut draw = CxDraw::new(&mut cx, &event);
+            let mut cx2d = Cx2d::new(&mut draw);
+            cx2d.begin_pass(&pass, None);
+            list.begin_always(&mut cx2d);
+            cx2d.begin_root_turtle(dvec2(width, 760.0), Layout::flow_overlay());
+            panel.draw_all(&mut cx2d, &mut Scope::empty());
+            cx2d.end_pass_sized_turtle();
+            list.end(&mut cx2d);
+            cx2d.end_pass(&pass);
+        }
+        assert!(panel.catalog_rows.contains(&CatalogRow::ImportedHeader));
+        assert!(panel.catalog_rows.contains(&CatalogRow::Imported("space-pulse".into())));
+
+        panel.configure_imported(&mut cx, "space-pulse").expect("configure saved import");
+        assert!(!panel.showing_catalog);
+        assert_eq!(panel.view.text_input(&cx, ids!(import_form.path)).text(), "/tmp/space-pulse");
+        assert_eq!(panel.view.text_input(&cx, ids!(import_form.room)).text(), "!obs:example.org");
+        assert_eq!(
+            panel.view.drop_down(&cx, ids!(import_form.room_picker)).selected_label(),
+            "Custom room ID: !obs:example.org"
+        );
     }
 }

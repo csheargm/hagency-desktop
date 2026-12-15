@@ -577,6 +577,15 @@ pub fn forget_identity() {
 /// A title and a short summary of what the Agent asked for: the tool and the
 /// command, file or address it would act on, in the UI language.
 pub fn describe(row: &Value) -> (String, String) {
+    describe_request(row, false)
+}
+
+/// Interactive review must show the complete action. Keep notification previews short.
+pub fn describe_for_review(row: &Value) -> (String, String) {
+    describe_request(row, true)
+}
+
+fn describe_request(row: &Value, review: bool) -> (String, String) {
     use crate::i18n::{format, tr};
     let a = &row["approval"];
     let agent = || ("agent", a["agentName"].as_str().unwrap_or("Agent").to_owned());
@@ -606,7 +615,13 @@ pub fn describe(row: &Value) -> (String, String) {
         }
         Some(method @ ("claude/can_use_tool" | "octos/can_use_tool" | "antigravity/can_use_tool")) => {
             let tool = params["toolName"].as_str().unwrap_or("tool");
-            lines.push(tool_target(method, tool, &params["input"]));
+            if review && method == "antigravity/can_use_tool" {
+                // Keep all provider fields, including Cwd and sandbox flags, even
+                // when the command alone is longer than the notification preview.
+                lines.push(std::format!("{:#}", params["input"]));
+            } else {
+                lines.push(tool_target(method, tool, &params["input"]));
+            }
             format("{agent} wants to use {tool}", &[agent(), ("tool", tool.to_owned())])
         }
         Some("item/permissions/requestApproval") => {
@@ -720,6 +735,24 @@ mod tests {
             "request":{"method":"item/commandExecution/requestApproval","params":{"command":["git","push"],"cwd":"/w","reason":"deploy"},"sessionAllowed":true},
             "expiresAtMs": now_ms() + 100_000},
             "digest":"d","decision":null,"canDecide":can})
+    }
+
+    #[test]
+    fn review_preserves_the_entire_antigravity_action() {
+        let input = json!({
+            "CommandLine": std::format!("{} && final_step", "中文".repeat(90)),
+            "Cwd": "/workspace", "BypassSandbox": false
+        });
+        let mut pending = json!({"approval":{"request":{
+            "method":"antigravity/can_use_tool",
+            "params":{"toolName":"antigravity.run_command","input":input}
+        }}});
+        let (title, details) = describe_for_review(&pending);
+        assert_eq!(title, describe(&pending).0);
+        assert_eq!(serde_json::from_str::<Value>(&details).unwrap(), input);
+        assert!(!describe(&pending).1.contains("final_step"));
+        pending["encryptedPending"] = json!(true);
+        assert!(!describe_for_review(&pending).1.contains("final_step"));
     }
 
     #[test]

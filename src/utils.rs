@@ -275,11 +275,21 @@ pub fn is_interactive_hit_event(event: &Event) -> bool {
 
 /// Returns true if the given MIME type is an image format that makepad can display.
 pub fn is_supported_image_mimetype(mimetype: &str) -> bool {
+    let mime = mimetype.split(';').next().unwrap_or(mimetype).trim();
+    mime.eq_ignore_ascii_case("image/svg+xml") || is_supported_raster_image_mimetype(mime)
+}
+
+/// Returns true if the given MIME type is a raster image format supported for inline chat previews,
+/// clipboard image detection, and raster attachment previews (excludes SVG).
+pub fn is_supported_raster_image_mimetype(mimetype: &str) -> bool {
+    let mime = mimetype.split(';').next().unwrap_or(mimetype).trim();
     matches!(
-        mimetype,
+        mime.to_ascii_lowercase().as_str(),
         "image/png"
+            | "image/apng"
             | "image/jpeg"
             | "image/jpg"
+            | "image/pjpeg"
             | "image/gif"
             | "image/webp"
             | "image/bmp"
@@ -289,7 +299,14 @@ pub fn is_supported_image_mimetype(mimetype: &str) -> bool {
             | "image/vnd.microsoft.icon"
             | "image/qoi"
             | "image/x-qoi"
-            | "image/svg+xml"
+    )
+}
+
+/// Returns true if the given file extension (without leading dot) is a supported raster image format.
+pub fn is_supported_raster_image_extension(ext: &str) -> bool {
+    matches!(
+        ext.trim().to_ascii_lowercase().as_str(),
+        "png" | "apng" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "qoi"
     )
 }
 
@@ -951,127 +968,378 @@ pub fn escape_text_and_line_breaks(text: &str) -> Cow<'_, str> {
 pub fn linkify_get_urls<'t>(
     text: &'t str,
     is_html: bool,
+    links_found: Option<&mut Vec<Url>>,
+) -> Cow<'t, str> {
+    if is_html {
+        return linkify_html_get_urls(text, links_found);
+    }
+    linkify_plaintext_get_urls(text, links_found)
+}
+
+fn linkify_plaintext_get_urls<'t>(
+    text: &'t str,
     mut links_found: Option<&mut Vec<Url>>,
 ) -> Cow<'t, str> {
-    const MAILTO: &str = "mailto:";
-
-    use linkify::{Link, LinkFinder, LinkKind};
+    use linkify::{LinkFinder, LinkKind};
     use std::fmt::Write as _;
-    let mut links = LinkFinder::new()
-        .links(text)
-        .peekable();
+
+    let mut links = LinkFinder::new().links(text).peekable();
     if links.peek().is_none() {
         return Cow::Borrowed(text);
     }
 
-    // Closure to escape text if it's not HTML.
-    let escaped = |text| {
-        if is_html {
-            Cow::from(text)
-        } else {
-            // Once a plain message is promoted to HTML for a URL, literal
-            // newlines would otherwise collapse into spaces in the Html widget.
-            escape_text_and_line_breaks(text)
-        }
-    };
-    // Closure to escape attributes if it's not HTML.
-    let escaped_attribute = |text| {
-        if is_html {
-            Cow::from(text)
-        } else {
-            htmlize::escape_attribute(text)
-        }
-    };
-    let parse_url = |text: &str| {
-        if is_html {
-            Url::parse(&htmlize::unescape(text))
-        } else {
-            Url::parse(text)
-        }
-    };
-
     let mut linkified_text = String::with_capacity(text.len() + 64);
     let mut last_end_index = 0;
-    let mut did_linkify = false;
     for link in links {
         let link_txt = link.as_str();
-
-        // Only linkify the URL if it's not already part of an HTML or mailto href attribute.
-        let is_link_within_href_attr = text.get(.. link.start())
-            .is_some_and(ends_with_href);
-        let is_link_within_html_tag = |link: &Link| {
-            text.get(link.end() ..)
-                .is_some_and(|after| after.trim_end().starts_with("</a>"))
-        };
-        let is_mailto_link_within_href_attr = |link: &Link| {
-            if !matches!(link.kind(), LinkKind::Email) { return false; }
-            let mailto_start = link.start().saturating_sub(MAILTO.len());
-            text.get(mailto_start .. link.start())
-                .is_some_and(|t| t == MAILTO)
-                .then(|| text.get(.. mailto_start))
-                .flatten()
-                .is_some_and(ends_with_href)
-        };
-        // A URL in any other attribute isn't a link either, e.g., an `<img>`'s `src`.
-        let is_link_within_other_attr = |link: &Link| {
-            text.get(.. link.start())
-                .is_some_and(|before| before.rfind('<') > before.rfind('>'))
-        };
-
-        // The above checks are relevant to real HTML, but plaintext links are just regular text,
-        // not html attributes/tags, so we have to linkify + escap) the URL.
-        if is_html && (
-            is_link_within_href_attr
-                || is_link_within_html_tag(&link)
-                || is_mailto_link_within_href_attr(&link)
-        ) {
-            linkified_text.push_str(text.get(last_end_index..link.end()).unwrap_or_default());
-            if let Some(links_found) = links_found.as_mut() {
-                if let Ok(url) = parse_url(link_txt) {
-                    links_found.push(url);
-                }
-            }
-        } else if is_html && is_link_within_other_attr(&link) {
-            linkified_text.push_str(text.get(last_end_index..link.end()).unwrap_or_default());
-        } else {
-            match link.kind() {
-                LinkKind::Url => {
-                    let _ = write!(
-                        linkified_text,
-                        "{}<a href=\"{}\">{}</a>",
-                        escaped(text.get(last_end_index..link.start()).unwrap_or_default()),
-                        escaped_attribute(link_txt),
-                        escaped(link_txt),
-                    );
-                    did_linkify = true;
-                    if let Some(links_found) = links_found.as_mut() {
-                        if let Ok(url) = parse_url(link_txt) {
-                            links_found.push(url);
-                        }
+        match link.kind() {
+            LinkKind::Url => {
+                let _ = write!(
+                    linkified_text,
+                    "{}<a href=\"{}\">{}</a>",
+                    // Once a plain message is promoted to HTML for a URL, literal
+                    // newlines would otherwise collapse into spaces in the Html widget.
+                    escape_text_and_line_breaks(text.get(last_end_index..link.start()).unwrap_or_default()),
+                    htmlize::escape_attribute(link_txt),
+                    escape_text_and_line_breaks(link_txt),
+                );
+                if let Some(links_found) = links_found.as_mut() {
+                    if let Ok(url) = Url::parse(link_txt) {
+                        links_found.push(url);
                     }
                 }
-                LinkKind::Email => {
-                    let _ = write!(
-                        linkified_text,
-                        "{}<a href=\"mailto:{}\">{}</a>",
-                        escaped(text.get(last_end_index..link.start()).unwrap_or_default()),
-                        escaped_attribute(link_txt),
-                        escaped(link_txt),
-                    );
-                    did_linkify = true;
-                }
-                _ => return Cow::Borrowed(text), // unreachable
             }
+            LinkKind::Email => {
+                let _ = write!(
+                    linkified_text,
+                    "{}<a href=\"mailto:{}\">{}</a>",
+                    escape_text_and_line_breaks(text.get(last_end_index..link.start()).unwrap_or_default()),
+                    htmlize::escape_attribute(link_txt),
+                    escape_text_and_line_breaks(link_txt),
+                );
+            }
+            _ => return Cow::Borrowed(text), // unreachable
         }
         last_end_index = link.end();
     }
-    if !did_linkify && is_html {
-        return Cow::Borrowed(text);
-    }
     linkified_text.push_str(
-        &escaped(text.get(last_end_index..).unwrap_or_default())
+        &escape_text_and_line_breaks(text.get(last_end_index..).unwrap_or_default())
     );
     Cow::Owned(linkified_text)
+}
+
+/// Finds the exclusive byte end of an HTML tag or comment starting at `open_lt`.
+/// Returns `None` when `<` does not start a valid tag/comment (e.g. literal `a < b`).
+fn find_html_tag_end(text: &str, open_lt: usize) -> Option<usize> {
+    let rest = text.get(open_lt..)?;
+    if rest.starts_with("<!--") {
+        return Some(
+            rest[4..]
+                .find("-->")
+                .map_or(text.len(), |rel| open_lt + 4 + rel + 3),
+        );
+    }
+    let bytes = rest.as_bytes();
+    let starts_tag = match bytes.get(1) {
+        Some(b) if b.is_ascii_alphabetic() => true,
+        Some(b'/') => bytes.get(2).is_some_and(|b| b.is_ascii_alphabetic()),
+        Some(b'!' | b'?') => true,
+        _ => false,
+    };
+    if !starts_tag {
+        return None;
+    }
+
+    let mut quote: Option<u8> = None;
+    for (idx, &b) in bytes.iter().enumerate().skip(1) {
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'>' => return Some(open_lt + idx + 1),
+            None => {}
+        }
+    }
+    None
+}
+
+/// Parses `(is_closing, tag_name, is_self_closing)` from a `<...>` slice.
+fn parse_html_tag_info(tag: &str) -> (bool, &str, bool) {
+    if tag.starts_with("<!--") || tag.starts_with("<!") || tag.starts_with("<?") {
+        return (false, "", true);
+    }
+    let inner = &tag[1..tag.len().saturating_sub(1)];
+    let (is_closing, rest) = match inner.strip_prefix('/') {
+        Some(r) => (true, r),
+        None => (false, inner),
+    };
+    let name_end = rest
+        .bytes()
+        .position(|b| !b.is_ascii_alphanumeric() && b != b'-')
+        .unwrap_or(rest.len());
+    let name = &rest[..name_end];
+    let is_self_closing = !is_closing && inner.trim_end().ends_with('/');
+    (is_closing, name, is_self_closing)
+}
+
+/// Extracts decoded HTTP/URL `href` values from an HTML opening tag for link previews.
+fn collect_href_urls_from_tag(tag: &str, links_found: &mut Vec<Url>) {
+    use linkify::{LinkFinder, LinkKind};
+
+    let bytes = tag.as_bytes();
+    let len = bytes.len().saturating_sub(1); // exclude trailing '>'
+    let mut i = 1; // skip leading '<'
+    while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-') {
+        i += 1;
+    }
+    while i < len {
+        while i < len && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
+        }
+        let name_start = i;
+        while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' && bytes[i] != b'/' {
+            i += 1;
+        }
+        let attr_name = &tag[name_start..i];
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1; // skip '='
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        let val = if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let q = bytes[i];
+            i += 1;
+            let val_start = i;
+            while i < len && bytes[i] != q {
+                i += 1;
+            }
+            let s = &tag[val_start..i];
+            if i < len {
+                i += 1;
+            }
+            s
+        } else {
+            let val_start = i;
+            while i < len && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            &tag[val_start..i]
+        };
+        if attr_name.eq_ignore_ascii_case("href") {
+            let unescaped = htmlize::unescape(val.trim());
+            let mut finder = LinkFinder::new();
+            finder.kinds(&[LinkKind::Url]);
+            for link in finder.links(unescaped.as_ref()) {
+                if let Ok(url) = Url::parse(link.as_str()) {
+                    links_found.push(url);
+                }
+            }
+        }
+    }
+}
+
+/// Decodes HTML character references in a text segment while mapping every decoded
+/// byte back to its original `(start, end)` byte span in `segment`.
+///
+/// Running `LinkFinder` on the decoded text ensures escaped delimiters like `&lt;`,
+/// `&gt;`, and `&quot;` terminate URLs cleanly instead of being absorbed and sliced
+/// before their trailing `;`, while entities such as `&amp;` stay intact inside URLs.
+fn decode_html_text_with_spans(segment: &str) -> (String, Vec<(usize, usize)>) {
+    let mut decoded = String::with_capacity(segment.len());
+    let mut byte_spans = Vec::with_capacity(segment.len());
+    let bytes = segment.as_bytes();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            let rest = &segment[i..];
+            let search_len = rest.len().min(36);
+            let mut semi_rel = None;
+            for (rel, &b) in rest.as_bytes()[1..search_len].iter().enumerate() {
+                if b == b';' {
+                    semi_rel = Some(rel + 1);
+                    break;
+                }
+                if b.is_ascii_whitespace() || b == b'&' || b == b'<' {
+                    break;
+                }
+            }
+            if let Some(rel) = semi_rel {
+                let ent_end = i + rel + 1;
+                let ent = &segment[i..ent_end];
+                let unescaped = htmlize::unescape(ent);
+                if unescaped.as_ref() != ent {
+                    decoded.push_str(unescaped.as_ref());
+                    for _ in 0..unescaped.len() {
+                        byte_spans.push((i, ent_end));
+                    }
+                    i = ent_end;
+                    continue;
+                }
+            }
+        }
+        let ch = segment[i..].chars().next().unwrap();
+        let ch_end = i + ch.len_utf8();
+        decoded.push(ch);
+        for _ in 0..ch.len_utf8() {
+            byte_spans.push((i, ch_end));
+        }
+        i = ch_end;
+    }
+
+    (decoded, byte_spans)
+}
+
+fn linkify_html_text_segment(
+    segment: &str,
+    out: &mut String,
+    did_linkify: &mut bool,
+    links_found: &mut Option<&mut Vec<Url>>,
+) {
+    use linkify::{LinkFinder, LinkKind};
+    use std::fmt::Write as _;
+
+    if segment.is_empty() {
+        return;
+    }
+
+    let decoded_buf;
+    let spans_buf;
+    let (scan_text, spans): (&str, Option<&[(usize, usize)]>) = if segment.contains('&') {
+        let (d, s) = decode_html_text_with_spans(segment);
+        decoded_buf = d;
+        spans_buf = s;
+        (&decoded_buf, Some(&spans_buf))
+    } else {
+        (segment, None)
+    };
+
+    let mut seg_last_end = 0;
+    for link in LinkFinder::new().links(scan_text) {
+        let (orig_start, orig_end) = match spans {
+            Some(spans) => {
+                let start = spans[link.start()].0;
+                let end = spans[link.end().saturating_sub(1)].1;
+                (start, end)
+            }
+            None => (link.start(), link.end()),
+        };
+        if orig_start < seg_last_end || orig_end <= orig_start {
+            continue;
+        }
+        let orig_link_txt = &segment[orig_start..orig_end];
+        match link.kind() {
+            LinkKind::Url => {
+                let _ = write!(
+                    out,
+                    "{}<a href=\"{}\">{}</a>",
+                    &segment[seg_last_end..orig_start],
+                    orig_link_txt,
+                    orig_link_txt,
+                );
+                *did_linkify = true;
+                if let Some(links_found) = links_found.as_mut() {
+                    if let Ok(url) = Url::parse(link.as_str()) {
+                        links_found.push(url);
+                    }
+                }
+            }
+            LinkKind::Email => {
+                let _ = write!(
+                    out,
+                    "{}<a href=\"mailto:{}\">{}</a>",
+                    &segment[seg_last_end..orig_start],
+                    orig_link_txt,
+                    orig_link_txt,
+                );
+                *did_linkify = true;
+            }
+            _ => continue,
+        }
+        seg_last_end = orig_end;
+    }
+
+    out.push_str(&segment[seg_last_end..]);
+}
+
+fn linkify_html_get_urls<'t>(
+    text: &'t str,
+    mut links_found: Option<&mut Vec<Url>>,
+) -> Cow<'t, str> {
+    let mut out = String::with_capacity(text.len() + 64);
+    let mut did_linkify = false;
+    let mut a_depth: usize = 0;
+    let mut pre_depth: usize = 0;
+    let mut pos = 0;
+    let mut text_start = 0;
+
+    while pos < text.len() {
+        let Some(rel_lt) = text[pos..].find('<') else {
+            break;
+        };
+        let lt_idx = pos + rel_lt;
+        let Some(tag_end) = find_html_tag_end(text, lt_idx) else {
+            pos = lt_idx + 1;
+            continue;
+        };
+
+        // Flush the text segment before this tag.
+        let segment = &text[text_start..lt_idx];
+        if a_depth == 0 && pre_depth == 0 {
+            linkify_html_text_segment(segment, &mut out, &mut did_linkify, &mut links_found);
+        } else {
+            out.push_str(segment);
+        }
+
+        // Preserve the tag verbatim, updating nesting depths and extracting href URLs.
+        let tag = &text[lt_idx..tag_end];
+        out.push_str(tag);
+
+        let (is_closing, name, is_self_closing) = parse_html_tag_info(tag);
+        if !is_closing && pre_depth == 0 {
+            if let Some(links_found) = links_found.as_mut() {
+                collect_href_urls_from_tag(tag, links_found);
+            }
+        }
+        if name.eq_ignore_ascii_case("pre") {
+            if is_closing {
+                pre_depth = pre_depth.saturating_sub(1);
+            } else if !is_self_closing {
+                pre_depth += 1;
+            }
+        } else if name.eq_ignore_ascii_case("a") {
+            if is_closing {
+                a_depth = a_depth.saturating_sub(1);
+            } else if !is_self_closing {
+                a_depth += 1;
+            }
+        }
+
+        pos = tag_end;
+        text_start = tag_end;
+    }
+
+    // Flush any remaining trailing text segment.
+    let tail = &text[text_start..];
+    if a_depth == 0 && pre_depth == 0 {
+        linkify_html_text_segment(tail, &mut out, &mut did_linkify, &mut links_found);
+    } else {
+        out.push_str(tail);
+    }
+
+    if !did_linkify {
+        Cow::Borrowed(text)
+    } else {
+        Cow::Owned(out)
+    }
 }
 
 /// Looks for bare links in the given `text` and converts them into proper HTML links.
@@ -1698,6 +1966,70 @@ mod tests_linkify {
         let text = "If you have any questions please drop us an email to:legal@matrix.org";
         let expected = "If you have any questions please drop us an email to:<a href=\"mailto:legal@matrix.org\">legal@matrix.org</a>";
         assert_eq!(linkify(text, false).as_ref(), expected);
+    }
+
+    #[test]
+    fn test_linkify_html_skips_pre_code_blocks_and_previews() {
+        let text = "<p>Submit via:</p><pre><code>- Repo: https://gitcode.com/&lt;user&gt;/&lt;repo&gt;\n- Docs: https://example.com/guide</code></pre><p>See https://example.org/ok</p>";
+        let mut links = Vec::new();
+        let actual = linkify_get_urls(text, true, Some(&mut links));
+        assert_eq!(
+            actual.as_ref(),
+            "<p>Submit via:</p><pre><code>- Repo: https://gitcode.com/&lt;user&gt;/&lt;repo&gt;\n- Docs: https://example.com/guide</code></pre><p>See <a href=\"https://example.org/ok\">https://example.org/ok</a></p>",
+        );
+        assert_eq!(
+            links.iter().map(|u| u.as_str()).collect::<Vec<_>>(),
+            vec!["https://example.org/ok"],
+        );
+    }
+
+    #[test]
+    fn test_linkify_html_preserves_delimiter_entities_without_splitting() {
+        assert_eq!(
+            linkify("<p>&lt;https://example.com&gt;</p>", true).as_ref(),
+            "<p>&lt;<a href=\"https://example.com\">https://example.com</a>&gt;</p>",
+        );
+        assert_eq!(
+            linkify("<p>&quot;https://example.com/a?x=1&amp;y=2&quot;</p>", true).as_ref(),
+            "<p>&quot;<a href=\"https://example.com/a?x=1&amp;y=2\">https://example.com/a?x=1&amp;y=2</a>&quot;</p>",
+        );
+        assert_eq!(
+            linkify("<code>https://gitcode.com/tyrese/&lt;repo&gt;</code>", true).as_ref(),
+            "<code><a href=\"https://gitcode.com/tyrese/\">https://gitcode.com/tyrese/</a>&lt;repo&gt;</code>",
+        );
+        assert_eq!(
+            linkify("<p>Mail &lt;john@example.com&gt;</p>", true).as_ref(),
+            "<p>Mail &lt;<a href=\"mailto:john@example.com\">john@example.com</a>&gt;</p>",
+        );
+        // A trailing `&amp;` entity must never be split before `;`.
+        let trailing_amp = linkify("<p>https://example.com/?a=1&amp;</p>", true);
+        assert!(!trailing_amp.contains("&amp</a>;"), "split entity: {trailing_amp}");
+    }
+
+    #[test]
+    fn test_linkify_html_does_not_nest_inside_anchor_with_trailing_text() {
+        let text = "<a href=\"https://example.com\">Visit https://example.com now</a> and https://other.example";
+        let expected = "<a href=\"https://example.com\">Visit https://example.com now</a> and <a href=\"https://other.example\">https://other.example</a>";
+        let mut links = Vec::new();
+        let actual = linkify_get_urls(text, true, Some(&mut links));
+        assert_eq!(actual.as_ref(), expected);
+        assert_eq!(
+            links.iter().map(|u| u.as_str()).collect::<Vec<_>>(),
+            vec!["https://example.com/", "https://other.example/"],
+        );
+    }
+
+    #[test]
+    fn test_linkify_html_ignores_non_href_attributes_and_comments() {
+        let text = "<!-- https://comment.example --><img src=\"https://img.example/a.png\" title=\"a > b\"> https://real.example";
+        let expected = "<!-- https://comment.example --><img src=\"https://img.example/a.png\" title=\"a > b\"> <a href=\"https://real.example\">https://real.example</a>";
+        let mut links = Vec::new();
+        let actual = linkify_get_urls(text, true, Some(&mut links));
+        assert_eq!(actual.as_ref(), expected);
+        assert_eq!(
+            links.iter().map(|u| u.as_str()).collect::<Vec<_>>(),
+            vec!["https://real.example/"],
+        );
     }
 }
 

@@ -38,6 +38,33 @@ thread_local! {
     ///
     /// We fetch each image in full, since most are small emoji that may be animated.
     static INLINE_IMAGE_CACHE: RefCell<MediaCache> = RefCell::new(MediaCache::new(None));
+    /// Tracks whether the enclosing `Message` currently being drawn belongs to the local user.
+    /// `MakepadHtml` replaces `Scope.props` when descending into HTML children, so we propagate
+    /// own-message ownership via a scoped RAII guard instead.
+    static DRAWING_OWN_MESSAGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// RAII guard restoring [`DRAWING_OWN_MESSAGE`] when leaving a `Message::draw_walk`.
+pub struct OwnMessageDrawGuard(bool);
+impl Drop for OwnMessageDrawGuard {
+    fn drop(&mut self) {
+        DRAWING_OWN_MESSAGE.with(|c| c.set(self.0));
+    }
+}
+
+/// Marks whether the `Message` currently drawing belongs to the local user.
+pub fn enter_message_draw(is_own: bool) -> OwnMessageDrawGuard {
+    let prev = DRAWING_OWN_MESSAGE.with(|c| {
+        let prev = c.get();
+        c.set(is_own);
+        prev
+    });
+    OwnMessageDrawGuard(prev)
+}
+
+/// Returns `true` if currently inside a `Message::draw_walk` for the local user's own message.
+pub fn is_drawing_own_message() -> bool {
+    DRAWING_OWN_MESSAGE.with(|c| c.get())
 }
 
 /// How far along an `InlineImage` is with showing its image.
@@ -50,6 +77,8 @@ enum FetchState {
     Fetching,
     /// We've loaded it into our `Image`.
     Fetched,
+    /// Not in local cache and `auto_download_images` is disabled for incoming messages.
+    BlockedByAutoDownload,
 }
 
 /// An `mxc://` image drawn inline with text, like a custom emoji.
@@ -121,6 +150,18 @@ impl Widget for InlineImage {
                 self.redraw(cx);
             }
         }
+        if let Event::Actions(actions) = event
+            && self.fetch_state == FetchState::BlockedByAutoDownload
+            && actions.iter().any(|action| {
+                matches!(
+                    action.downcast_ref::<crate::settings::app_preferences::AppPreferencesAction>(),
+                    Some(crate::settings::app_preferences::AppPreferencesAction::AutoDownloadImagesChanged(true))
+                )
+            })
+        {
+            self.fetch_state = FetchState::NotFetched;
+            self.redraw(cx);
+        }
 
         // We only hit-test mouse moves, so that pressing on this image still presses what it's in, e.g., a message.
         if !self.tooltip.is_empty() && matches!(event, Event::MouseMove(_) | Event::MouseLeave(_)) {
@@ -160,8 +201,26 @@ impl Widget for InlineImage {
             }
             return DrawStep::done();
         }
-        if self.fetch_state != FetchState::Fetched {
+        if self.fetch_state == FetchState::BlockedByAutoDownload
+            && (crate::settings::app_preferences::auto_download_images() || is_drawing_own_message())
+        {
+            self.fetch_state = FetchState::NotFetched;
+        }
+        if self.fetch_state != FetchState::Fetched
+            && self.fetch_state != FetchState::BlockedByAutoDownload
+        {
             self.load_image(cx);
+        }
+        if self.fetch_state == FetchState::BlockedByAutoDownload {
+            if let Some(tf) = scope.data.get_mut::<TextFlow>() {
+                let fallback = if self.alt_text.is_empty() {
+                    "[image]"
+                } else {
+                    &self.alt_text
+                };
+                tf.draw_text(cx, fallback);
+            }
+            return DrawStep::done();
         }
 
         // In HTML, we size ourselves to fit the text around us.
@@ -225,9 +284,19 @@ impl InlineImage {
         let Some(mxc_uri) = self.mxc_uri.as_ref() else {
             return;
         };
+        let is_local = mxc_uri
+            .server_name()
+            .is_ok_and(|n| n == "send-queue.localhost");
+        let allow_network = crate::settings::app_preferences::auto_download_images()
+            || is_drawing_own_message()
+            || is_local;
         let entry = INLINE_IMAGE_CACHE.with_borrow_mut(|cache| {
             cache
-                .try_get_media_or_fetch(&MediaSource::Plain(mxc_uri.clone()), MediaFormat::File)
+                .try_get_media_or_fetch_with_policy(
+                    &MediaSource::Plain(mxc_uri.clone()),
+                    MediaFormat::File,
+                    allow_network,
+                )
                 .0
         });
         self.fetch_state = match entry {
@@ -246,6 +315,7 @@ impl InlineImage {
                 FetchState::Fetched
             }
             MediaCacheEntry::Requested => FetchState::Fetching,
+            MediaCacheEntry::NotCached => FetchState::BlockedByAutoDownload,
             MediaCacheEntry::Failed(_) => FetchState::NotFetched,
         };
     }

@@ -16,7 +16,7 @@ host.request=fn(service,args,done){sent.push({service:service args:args}) callba
 A.submit=fn(service,args){sent.push({service:service args:args})}
 '''
 CASES={
-'default_only_change':'A.edit_resource_configuration() A.choose_resource_default("edit",true) A.submit_resource_configuration() assert(sent.len()==1 && sent[0].args.executionPolicy.yolo && sent[0].args.profile.kind=="preserve" && sent[0].args.ceiling.kind=="preserve")',
+'default_only_change':'A.edit_resource_configuration() A.choose_resource_default("edit",true) assert(!H.resource_edit_draft.yolo && H.create_trust_ask=="edit" && A.alert_kind()=="create_trust" && sent.len()==0) A.confirm_resource_trust() assert(H.resource_edit_draft.yolo && H.create_trust_ask=="") A.submit_resource_configuration() assert(sent.len()==1 && sent[0].args.executionPolicy.yolo && sent[0].args.profile.kind=="preserve" && sent[0].args.ceiling.kind=="preserve")',
 'default_existing_preserved':'H.resource_detail.executionPolicy={yolo:true} A.edit_resource_configuration() assert(H.resource_edit_draft.yolo) H.resource_edit_draft.tokens="450" A.submit_resource_configuration() let {executionPolicy=nil}=sent[0].args assert(executionPolicy==nil)',
 'default_disable_explicit':'H.resource_detail.executionPolicy={yolo:true} A.edit_resource_configuration() A.choose_resource_default("edit",false) A.submit_resource_configuration() assert(sent.len()==1 && sent[0].args.executionPolicy.yolo==false)',
 'default_unsupported_refused':'H.resource_detail.resource.framework="octos" A.edit_resource_configuration() A.choose_resource_default("edit",true) assert(!H.resource_edit_draft.yolo) H.resource_edit_draft.yolo=true A.submit_resource_configuration() assert(sent.len()==0)',
@@ -43,13 +43,14 @@ CASES={
 'changed_first_attempt_settles_only_original':'''H.command={service:"hagency.resources.edit" args:{commandId:"original"}} A.retry_command() callback({is_ok:false error:"management_resource_edit_changed"}) assert(H.command==nil && sent.len()==2 && sent[1].service=="hagency.intent.acknowledge" && sent[1].args.commandId=="original")''',
 'saved_result_opens_same_resource':'''let opened="" A.open_resource=fn(id){opened=id} A.acknowledge=fn(id){} H.resource_edit_draft={tokens:"450"} H.command={service:"hagency.resources.edit" args:{commandId:"original"}} A.retry_command() callback({is_ok:true data:{resourceId:"resource_original" revision:"new_revision"}}) assert(H.command==nil && H.resource_edit_draft==nil && opened=="resource_original")''',
 'recovered_result_opens_same_resource':'''let opened="" A.open_resource=fn(id){opened=id} A.acknowledge=fn(id){} H.resource_edit_draft={tokens:"450"} A.recover_native({commandId:"original" operation:"edit_local_resource"}) assert(sent[0].service=="hagency.intent.retry") callback({is_ok:true data:{operation:"edit_local_resource" data:{resourceId:"resource_original" revision:"new_revision"}}}) assert(H.resource_edit_draft==nil && opened=="resource_original")''',
-'render_editor_choices':'''A.edit_resource_configuration() H.resource_edit_models_open=true let page=View{@@EDITOR@@} let texts=[] let collect=fn(v){if !v.is_object(){return} let {text=""}=v if text!=""{texts.push(text)} for i key child in v {collect(child)}} collect(page) let has=fn(text){for v in texts {if v==text{return true}}return false} assert(has(A.t("Resource configuration","资源配置")) && has(A.t("Review in Hagency","在 Hagency 中确认")) && has("other-model"))'''
+'render_editor_choices':'''A.edit_resource_configuration() H.resource_edit_models_open=true let page=View{@@EDITOR@@} let texts=[] let collect=fn(v){if !v.is_object(){return} let {text=""}=v if text!=""{texts.push(text)} for i key child in v {collect(child)}} collect(page) let has=fn(text){for v in texts {if v==text{return true}}return false} assert(has(A.t("MODEL","模型")) && has("gpt-5.6-sol") && has("other-model") && has(A.t("New Agent permissions","新 Agent 默认权限"))) assert(A.page_bar_visible() && A.page_bar_mode()=="resource_edit" && A.page_bar_title()==A.t("Model","模型"))'''
 }
 def main():
  p=argparse.ArgumentParser();p.add_argument('vm',type=Path);p.add_argument('--output',type=Path,required=True);a=p.parse_args();a.output.mkdir(parents=True,exist_ok=True);source=(APP/'bundle/main.splash').read_text();rows=[]
  for lang in ['en','zh-CN']:
   for name,code in CASES.items():
-   editor=source[source.index('        if H.page=="resource_edit" &&'):source.index('        if H.page == "personal_agents" {mod.widgets.HagencyDetailCard{')]
+   start=source.index('        if H.page=="resource_edit" &&')
+   editor=source[start:source.index('\n        if H.page==',start)]
    code=code.replace('@@EDITOR@@',editor)
    path=a.output/f'{lang}-{name}.splash';path.write_text(fixture(source+'\nmod.resource_edit_actions=A\nmod.resource_edit_host=host\n',lang)+SETUP+code+'\ntrue\n')
    r=subprocess.run([str(a.vm.resolve()),'eval',str(path)],text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT);path.with_suffix('.log').write_text(r.stdout);rows.append({'language':lang,'case':name,'passed':r.returncode==0})

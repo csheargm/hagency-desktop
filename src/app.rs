@@ -26,7 +26,7 @@ use crate::{
         event_source_modal::{EventSourceModalAction, EventSourceModalWidgetRefExt}, invite_modal::{InviteModalAction, InviteModalWidgetRefExt}, main_desktop_ui::MainDesktopUiAction, navigation_tab_bar::{NavigationBarAction, SelectedTab}, new_message_context_menu::NewMessageContextMenuWidgetRefExt, room_context_menu::RoomContextMenuWidgetRefExt, room_screen::{InviteAction, MessageAction, clear_timeline_states, invalidate_single_timeline_state}, rooms_list::{RoomsListAction, RoomsListRef, RoomsListUpdate, clear_all_invited_rooms, enqueue_rooms_list_update}
     }, join_leave_room_modal::{
         JoinLeaveModalKind, JoinLeaveRoomModalAction, JoinLeaveRoomModalWidgetRefExt
-    }, login::login_screen::LoginAction, logout::logout_confirm_modal::{LogoutAction, LogoutConfirmModalAction, LogoutConfirmModalWidgetRefExt}, persistence, profile::user_profile_cache::clear_user_profile_cache, room::BasicRoomDetails, settings::app_preferences::{AppPreferences, UiZoom}, shared::{confirmation_modal::{ConfirmationModalContent, ConfirmationModalWidgetRefExt}, context_menu::{ContextMenuClosed, menu_position_margin}, image_viewer::{ImageViewerAction, ImageViewerWidgetRefExt, LoadState}, popup_list::{PopupKind, enqueue_popup_notification}}, sliding_sync::{DirectMessageRoomAction, MatrixRequest, TimelineKind, current_user_id, submit_async_request}, utils::RoomNameId, verification::{VerificationAction, ScopedVerificationAction}, verification_modal::{
+    }, login::login_screen::{LoginAction, LoginScreenWidgetRefExt}, logout::logout_confirm_modal::{LogoutAction, LogoutConfirmModalAction, LogoutConfirmModalWidgetRefExt}, persistence, profile::user_profile_cache::clear_user_profile_cache, room::BasicRoomDetails, settings::app_preferences::{AppPreferences, UiZoom}, shared::{confirmation_modal::{ConfirmationModalContent, ConfirmationModalWidgetRefExt}, context_menu::{ContextMenuClosed, menu_position_margin}, image_viewer::{ImageViewerAction, ImageViewerWidgetRefExt, LoadState}, popup_list::{PopupKind, enqueue_popup_notification}}, sliding_sync::{DirectMessageRoomAction, MatrixRequest, TimelineKind, current_user_id, submit_async_request}, utils::RoomNameId, verification::{VerificationAction, ScopedVerificationAction}, verification_modal::{
         VerificationModalAction,
         VerificationModalWidgetRefExt,
     }
@@ -80,8 +80,11 @@ mod account_overlay {
 
     impl Widget for AccountOverlay {
         fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
-            // Makepad normally forwards actions, signals and keyboard events to
-            // invisible Views. Only teardown may reach the signed-out workspace.
+            // Keep the signed-out workspace from reacting to anything but
+            // teardown. A hidden View below still drops actions (Makepad holds
+            // them for hidden subtrees), so widgets there may never see
+            // ClearAppState: session state must be cleared by
+            // `clear_session_ui`, which replaces this whole subtree.
             let clearing = matches!(event, Event::Actions(actions) if actions.iter().any(|action|
                 matches!(action.downcast_ref(), Some(super::LogoutAction::ClearAppState { .. }))));
             if self.view.visible() || clearing {
@@ -611,6 +614,7 @@ impl MatchEvent for App {
                     robius_speech::cancel_all();
                     self.app_state.logged_in = false;
                     self.ui.modal(cx, ids!(logout_confirm_modal)).close(cx);
+                    self.ui.login_screen(cx, ids!(login_screen_view.login_screen)).reset_after_login_success(cx);
                     self.update_login_visibility(cx);
                     self.ui.redraw(cx);
                     continue;
@@ -628,6 +632,7 @@ impl MatchEvent for App {
                 cx.action(MainDesktopUiAction::LoadDockFromAppState);
                 crate::shared::recent_emojis::restore_recent_emojis(cx, ready.session.owner(), self.app_state.recent_emojis.clone());
                 cx.action(LoginAction::LoginSuccess);
+                self.ui.login_screen(cx, ids!(login_screen_view.login_screen)).reset_after_login_success(cx);
                 SignalToUI::set_ui_signal();
                 // Restore only previously enabled local Room runtimes after the
                 // SDK has established this account, even when opening Chats.
@@ -2578,6 +2583,80 @@ mod session_state_tests {
     }
 
     #[test]
+    fn switching_to_an_account_without_spaces_leaves_none_of_the_previous_accounts_spaces() {
+        use crate::home::spaces_bar::{SpacesBarWidgetRefExt, SpacesListUpdate, clear_pending_updates, enqueue_spaces_list_update, test_space};
+        use makepad_widgets::makepad_draw::cx_draw::CxDraw;
+        use futures_util::FutureExt;
+        let size = dvec2(1280.0, 800.0);
+        // HomeScreen draws from the AppState in its scope.
+        let draw = |cx: &mut Cx, app: &mut App| {
+            cx.redraw_all();
+            let pass = DrawPass::new(cx);
+            pass.set_size(cx, size);
+            let mut list = DrawList2d::new(cx);
+            let overlay = cx.with_vm(|vm| Overlay::script_new(vm));
+            let event = DrawEvent::default();
+            let mut draw = CxDraw::new(cx, &event);
+            let mut cx2d = Cx2d::new(&mut draw);
+            cx2d.begin_pass(&pass, None);
+            list.begin_always(&mut cx2d);
+            overlay.begin(&mut cx2d);
+            cx2d.begin_root_turtle(size, Layout::flow_overlay());
+            app.ui.draw_walk_all(&mut cx2d, &mut Scope::with_data(&mut app.app_state), Walk::fixed(size.x, size.y));
+            cx2d.end_pass_sized_turtle();
+            overlay.end(&mut cx2d);
+            list.end(&mut cx2d);
+            cx2d.end_pass(&pass);
+        };
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        // A desktop-sized window, so the spaces sit in the left rail.
+        cx.display_context.screen_size = size;
+        let mut app = super::back_navigation_tests::embedded_app(&mut cx);
+        clear_pending_updates();
+
+        // Account A has many spaces and has scrolled down the rail.
+        app.app_state.logged_in = true;
+        app.update_login_visibility(&mut cx);
+        draw(&mut cx, &mut app);
+        for i in 0..30 {
+            enqueue_spaces_list_update(SpacesListUpdate::AddJoinedSpace(test_space(i)));
+        }
+        app.ui.handle_event(&mut cx, &Event::Signal, &mut Scope::with_data(&mut app.app_state));
+        draw(&mut cx, &mut app);
+        let old_bar = app.ui.widget(&cx, ids!(root_spaces_bar));
+        let old_list = old_bar.portal_list(&cx, ids!(spaces_list));
+        let old_profile = app.ui.widget(&cx, ids!(profile_icon));
+        assert!(!old_list.is_empty() && !old_profile.is_empty());
+        assert_eq!(old_bar.as_spaces_bar().borrow().unwrap().joined_space_counts(), (30, 30));
+        old_list.set_first_id_and_scroll(20, 0.0);
+
+        // Switching hides the workspace before the old session is cleared.
+        app.app_state.logged_in = false;
+        app.update_login_visibility(&mut cx);
+        let barrier = std::sync::Arc::new(tokio::sync::Notify::new());
+        let actions = cx.capture_actions(|cx| {
+            cx.action(LogoutAction::ClearAppState { on_clear_appstate: barrier.clone() });
+        });
+        AppMain::handle_event(&mut app, &mut cx, &Event::Actions(actions));
+        assert!(barrier.notified().now_or_never().is_some());
+
+        // Account B has no spaces: its sync sends nothing for the rail to show.
+        app.app_state.logged_in = true;
+        app.update_login_visibility(&mut cx);
+        app.ui.handle_event(&mut cx, &Event::Signal, &mut Scope::with_data(&mut app.app_state));
+        draw(&mut cx, &mut app);
+        let bar = app.ui.widget(&cx, ids!(root_spaces_bar));
+        let list = bar.portal_list(&cx, ids!(spaces_list));
+        let profile = app.ui.widget(&cx, ids!(profile_icon));
+        assert!(!bar.is_empty() && !list.is_empty() && !profile.is_empty());
+        assert_ne!(old_bar.widget_uid(), bar.widget_uid());
+        assert_ne!(old_list.widget_uid(), list.widget_uid());
+        assert_ne!(old_profile.widget_uid(), profile.widget_uid());
+        assert_eq!(bar.as_spaces_bar().borrow().unwrap().joined_space_counts(), (0, 0));
+        assert_eq!(list.first_id(), 0);
+    }
+
+    #[test]
     fn switching_between_two_sdk_sessions_only_activates_and_saves_the_matching_ui() {
         use crate::matrix_context::SessionPin;
         use crate::settings::crypto_settings::test_support::{Server, install_link_client};
@@ -2700,6 +2779,141 @@ mod session_state_tests {
         assert!(!state.logged_in);
         assert!(state.app_prefs.send_on_enter);
         assert!(state.saved_dock_state_home.room_order.is_empty());
+    }
+
+    #[test]
+    fn login_continue_button_recovers_after_session_ready_hides_login_and_logout() {
+        use crate::matrix_context::SessionPin;
+        use crate::settings::crypto_settings::test_support::install_link_client;
+        use futures_util::FutureExt;
+        const TEST: &str = "app::session_state_tests::login_continue_button_recovers_after_session_ready_hides_login_and_logout";
+        if std::env::var_os("HAGENCY_LOGIN_LOGOUT_CONTINUE_TEST").is_none() {
+            let profile = tempfile::tempdir().unwrap();
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--test-threads=1"])
+                .env("HAGENCY_LOGIN_LOGOUT_CONTINUE_TEST", "1")
+                .env("HAGENCY_DESKTOP_DATA_DIR", profile.path())
+                .env("HAGENCY_OWNER_DAEMON_HOME", profile.path().join("owner"))
+                .env("HAGENCY_NATIVE_CREDENTIAL_IO", "deny")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+            return;
+        }
+        crate::sliding_sync::backend_runtime().block_on(async {
+            let client = matrix_sdk::Client::builder()
+                .homeserver_url("https://hagency.local")
+                .server_versions([matrix_sdk::ruma::api::MatrixVersion::V1_0])
+                .build()
+                .await
+                .unwrap();
+            client
+                .matrix_auth()
+                .restore_session(
+                    serde_json::from_value(serde_json::json!({
+                        "access_token": "fixture",
+                        "user_id": "@alice:hagency.local",
+                        "device_id": "ALICE",
+                    }))
+                    .unwrap(),
+                    Default::default(),
+                )
+                .await
+                .unwrap();
+            install_link_client(Some(client.clone()));
+
+            let mut cx = Cx::new(Box::new(|_, _| {}));
+            let mut app = super::back_navigation_tests::embedded_app(&mut cx);
+            app.update_login_visibility(&mut cx);
+            assert!(app.ui.view(&cx, ids!(login_screen_view)).visible());
+
+            let login = app.ui.widget(&cx, ids!(login_screen_view.login_screen));
+            login.text_input(&cx, ids!(user_id_input)).set_text(&mut cx, "@alice:hagency.local");
+            login.text_input(&cx, ids!(password_input)).set_text(&mut cx, "secret");
+            login.text_input(&cx, ids!(homeserver_input)).set_text(&mut cx, "https://hagency.local");
+
+            // 1. Session restore / sign-in marks LoginScreen pending and disables Continue.
+            let status_actions = cx.capture_actions(|cx| {
+                cx.action(LoginAction::Status {
+                    title: "Connecting".into(),
+                    status: "Setting up sync service...".into(),
+                });
+            });
+            AppMain::handle_event(&mut app, &mut cx, &Event::Actions(status_actions));
+            assert!(!login.button(&cx, ids!(continue_server_button)).borrow().unwrap().enabled());
+            assert!(login.modal(&cx, ids!(login_status_modal)).is_open());
+
+            // 2. SessionReady hides login_screen_view immediately while queuing LoginSuccess
+            //    for the next action pass (which the hidden View will drop).
+            let ready = Box::new(SessionReady {
+                session: SessionPin::capture(&client).unwrap(),
+                app_state: AppState::default(),
+            }) as Action;
+            let follow_up = cx.capture_actions(|cx| {
+                AppMain::handle_event(&mut app, cx, &Event::Actions(vec![ready]));
+            });
+            assert!(follow_up.iter().any(|a| matches!(a.downcast_ref(), Some(LoginAction::LoginSuccess))));
+            assert!(!app.ui.view(&cx, ids!(login_screen_view)).visible());
+            AppMain::handle_event(&mut app, &mut cx, &Event::Actions(follow_up));
+
+            // 3. Logout clears session state and returns to the login screen without AccountPickerReady.
+            let barrier = std::sync::Arc::new(tokio::sync::Notify::new());
+            let clear = cx.capture_actions(|cx| {
+                cx.action(LogoutAction::ClearAppState { on_clear_appstate: barrier.clone() });
+            });
+            AppMain::handle_event(&mut app, &mut cx, &Event::Actions(clear));
+            assert!(barrier.notified().now_or_never().is_some());
+            let logout_success = cx.capture_actions(|cx| {
+                cx.action(LogoutAction::LogoutSuccess {
+                    revocation_pending: false,
+                    epoch: crate::account_session::epoch(),
+                });
+            });
+            AppMain::handle_event(&mut app, &mut cx, &Event::Actions(logout_success));
+            assert!(app.ui.view(&cx, ids!(login_screen_view)).visible());
+            assert!(!login.modal(&cx, ids!(login_status_modal)).is_open());
+            assert!(login.text_input(&cx, ids!(user_id_input)).text().is_empty());
+            assert!(login.text_input(&cx, ids!(password_input)).text().is_empty());
+            assert!(login.text_input(&cx, ids!(homeserver_input)).text().is_empty());
+            assert!(login.button(&cx, ids!(continue_server_button)).borrow().unwrap().enabled());
+
+            // 4. Switching servers in the dropdown must keep Continue enabled.
+            let dropdown = login.drop_down(&cx, ids!(recent_servers));
+            let select = cx.capture_actions(|cx| {
+                cx.widget_action(dropdown.widget_uid(), DropDownAction::Select(0));
+            });
+            AppMain::handle_event(&mut app, &mut cx, &Event::Actions(select));
+            assert!(login.view(&cx, ids!(manual_server_row)).visible());
+            assert!(login.button(&cx, ids!(continue_server_button)).borrow().unwrap().enabled());
+
+            // 5. LogoutSuccess alone must also recover a pending login screen.
+            let pending = cx.capture_actions(|cx| {
+                cx.action(LoginAction::Status {
+                    title: "Connecting".into(),
+                    status: "Restoring session...".into(),
+                });
+            });
+            AppMain::handle_event(&mut app, &mut cx, &Event::Actions(pending));
+            assert!(!login.button(&cx, ids!(continue_server_button)).borrow().unwrap().enabled());
+            let logout_again = cx.capture_actions(|cx| {
+                cx.action(LogoutAction::LogoutSuccess {
+                    revocation_pending: false,
+                    epoch: crate::account_session::epoch(),
+                });
+            });
+            AppMain::handle_event(&mut app, &mut cx, &Event::Actions(logout_again));
+            assert!(login.button(&cx, ids!(continue_server_button)).borrow().unwrap().enabled());
+            assert!(!login.modal(&cx, ids!(login_status_modal)).is_open());
+
+            install_link_client(None);
+            let _ = crate::hagency::backend::Service::stop_current().await;
+        });
     }
 }
 

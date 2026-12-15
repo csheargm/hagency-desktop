@@ -10,6 +10,8 @@ pub(crate) fn known_code(code: &str) -> Option<&'static str> {
         "owner_root_invalid",
         "owner_root_record_invalid",
         "owner_root_registry_unavailable",
+        "owner_resource_registry_busy",
+        "native_owner_root_busy",
         "owner_daemon_hosting_required",
         "owner_daemon_management_required",
         "daemon_command_pending",
@@ -57,6 +59,10 @@ pub(crate) fn message(code: &str) -> Option<&'static str> {
         "owner_root_invalid" | "owner_root_record_invalid" | "owner_root_registry_unavailable" => (
             "This computer's hosting data could not be opened safely. Check the Hagency data folders and their permissions.",
             "无法安全打开这台电脑的托管数据。请检查 Hagency 数据目录及其权限。",
+        ),
+        "owner_resource_registry_busy" | "native_owner_root_busy" => (
+            "This computer’s hosting service or another Hagency window is using the resource registry. Pause and stop hosting for the account holding it, or close the other window, then open a fresh device setup review.",
+            "这台电脑的托管服务或另一个 Hagency 窗口正在使用资源登记处。请停止占用登记处的账号托管，或关闭另一个窗口，然后重新打开设备设置确认。",
         ),
         "daemon_command_pending" | "request_id_reused" => (
             "The original request is not confirmed. Its identity is saved. Recover that request from saved commands; do not create a replacement.",

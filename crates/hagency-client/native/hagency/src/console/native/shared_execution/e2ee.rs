@@ -286,7 +286,7 @@ impl SharedExecutionTransport {
             .await?
             .capabilities
             .iter()
-            .any(|v| v == "shared-agent-e2ee-v1")
+            .any(|v| v == crate::server_admission::SHARED_AGENT_E2EE)
         {
             return Ok(());
         }

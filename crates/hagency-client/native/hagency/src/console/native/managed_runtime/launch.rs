@@ -56,11 +56,12 @@ impl PreparedLaunch {
                 resource.model.clone(),
                 resource.reasoning.clone(),
             )
+            .await
         } else {
-            Self::for_owner(root, device)
+            Self::for_owner(root, device).await
         }
     }
-    pub(in crate::console::native) fn for_owner(
+    pub(in crate::console::native) async fn for_owner(
         root: &Path,
         device: &AuthorizedDevice,
     ) -> Result<Self, NativeError> {
@@ -77,8 +78,9 @@ impl PreparedLaunch {
             hagency_platform::helper_executable()
                 .map_err(|_| failure(409, "managed_runtime_launch_unavailable"))?,
         )
+        .await
     }
-    pub(in crate::console::native) fn for_shared_text(
+    pub(in crate::console::native) async fn for_shared_text(
         root: &Path,
         device: &AuthorizedDevice,
         model: String,
@@ -99,14 +101,15 @@ impl PreparedLaunch {
             guardian,
             Some((model, reasoning.unwrap_or_else(|| "medium".into()))),
         )
+        .await
     }
-    fn from_paths(
+    async fn from_paths(
         paths: owner_provider::ProviderPaths,
         guardian: PathBuf,
     ) -> Result<Self, NativeError> {
-        Self::from_paths_policy(paths, guardian, None)
+        Self::from_paths_policy(paths, guardian, None).await
     }
-    fn from_paths_policy(
+    async fn from_paths_policy(
         paths: owner_provider::ProviderPaths,
         guardian: PathBuf,
         text_model: Option<(String, String)>,
@@ -194,11 +197,12 @@ impl PreparedLaunch {
         if let Some(value) = std::env::var_os("SystemRoot") {
             environment.insert("SystemRoot".into(), value);
         }
-        Ok(Self {
+        let mut prepared = Self {
             guardian,
             launch: Launch {
                 executable: owner_provider::executable()
-                    .map_err(|_| failure(409, "managed_runtime_launch_unavailable"))?,
+                    .await
+                    .map_err(|error| failure(error.status, error.code))?,
                 arguments,
                 directory,
                 environment,
@@ -219,7 +223,10 @@ impl PreparedLaunch {
             text_model,
             #[cfg(test)]
             fixture_prefix: Vec::new(),
-        })
+        };
+        prepared.launch.executable = owner_provider::managed_executable(prepared.launch.executable)
+            .map_err(|error| failure(error.status, error.code))?;
+        Ok(prepared)
     }
     pub(in crate::console::native) async fn discover(
         &self,
@@ -559,6 +566,7 @@ mod selected_provider_test {
             guardian,
             Some(("gpt-6-astra".into(), "low".into())),
         )
+        .await
         .unwrap()
         .with_live_web(true)
         .unwrap();
@@ -671,6 +679,7 @@ mod selected_provider_test {
             guardian,
             Some(("gpt-6.1-sol".into(), "low".into())),
         )
+        .await
         .unwrap();
         assert!(launch.discovery_required());
         let manager = Manager::default();
@@ -724,6 +733,7 @@ mod selected_provider_test {
             guardian,
             Some(("gpt-6-astra".into(), "low".into())),
         )
+        .await
         .unwrap()
         .with_live_web(true)
         .unwrap()
@@ -807,6 +817,7 @@ mod selected_provider_test {
             },
             guardian,
         )
+        .await
         .unwrap();
         assert!(
             !launch.launch.require_crash_containment,

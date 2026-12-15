@@ -31,31 +31,22 @@ pub(super) async fn run(
     telemetry: crate::console::native::telemetry::OwnerTelemetry,
 ) -> Result<(), DrainFailure> {
     let mut sender = Some(sender);
-    let route = guarded(&mut cancel, until, || resolve_route(&claimed, &io, until)).await;
-    let route = match route {
-        Ok(route) => route,
+    let session = guarded(&mut cancel, until, || {
+        prepare_session(&claimed, &io, &launch, until)
+    })
+    .await;
+    let session = match session {
+        Ok(session) => session,
         Err(error) => {
             let _ = sender.take().unwrap().send(Err(error));
             return Err(DrainFailure::Unknown);
         }
     };
-    let project = match route.as_ref().map(|r| r.room_id.as_str()) {
+    let project = match session.route_room() {
         Some(room) if launch.policy.tools() => super::project_folder::for_room(&io, room).await,
         _ => None,
     };
-    let scope_digest = match digest(&json!({
-        "version": 1,
-        "runtime": "antigravity",
-        "route": route.as_ref().map(|r| (&r.room_id, &r.thread_root)),
-        "command": claimed.root().command_id,
-    })) {
-        Ok(d) => d,
-        Err(error) => {
-            let _ = sender.take().unwrap().send(Err(error));
-            return Err(DrainFailure::Unknown);
-        }
-    };
-    if let Err(error) = launch.bind_scope(claimed.root(), &scope_digest, project) {
+    if let Err(error) = launch.bind_scope(claimed.root(), session.storage_scope(), project) {
         let _ = sender.take().unwrap().send(Err(error));
         return Err(DrainFailure::Unknown);
     }
@@ -112,7 +103,15 @@ pub(super) async fn run(
                 .send(Ok(SharedExecutionProgress::Running {
                     command_id: authority.id().into(),
                 }));
-            work(&mut active, &launch, &mut process, &mut cancel, &telemetry).await
+            work(
+                &mut active,
+                &launch,
+                &mut process,
+                session,
+                &mut cancel,
+                &telemetry,
+            )
+            .await
         }
         Err(error) => Err(error),
     };
@@ -155,11 +154,12 @@ pub(super) async fn run(
     }
 }
 
-async fn resolve_route(
+async fn prepare_session(
     claimed: &Claimed,
     io: &Io,
+    launch: &launch::AntigravityLaunch,
     until: Instant,
-) -> Result<Option<SharedSessionRoute>, NativeError> {
+) -> Result<SharedAntigravitySession, NativeError> {
     let route = match claimed {
         Claimed::Root(_) => None,
         Claimed::Attempt(c) => {
@@ -188,7 +188,14 @@ async fn resolve_route(
             .await
         }
     };
-    Ok(route)
+    let settings = launch.session_settings_digest()?;
+    match claimed {
+        Claimed::Root(c) => c.0.prepare_antigravity_session(route, settings),
+        Claimed::Attempt(c) => c.0.prepare_antigravity_session(route, settings),
+        #[cfg(feature = "shared-budget-execution")]
+        Claimed::Budget(c) => c.0.prepare_antigravity_session(route, settings),
+    }
+    .map_err(store)
 }
 
 struct SharedAntigravityHost {
@@ -199,6 +206,7 @@ struct SharedAntigravityHost {
     workspace: PathBuf,
     work: SharedWorkItem,
     session_id: String,
+    schemas: antigravity::RoomSchemas,
 }
 
 struct SharedAntigravityCapture {
@@ -212,6 +220,7 @@ fn make_capture(
     policy: SharedAntigravityPolicy,
     workspace: PathBuf,
     session_id: String,
+    schemas: antigravity::RoomSchemas,
     pending: SharedCallCustody,
 ) -> (SharedAntigravityHost, SharedAntigravityCapture) {
     let work = pending.work().clone();
@@ -225,6 +234,7 @@ fn make_capture(
             workspace,
             work,
             session_id,
+            schemas,
         },
         SharedAntigravityCapture {
             receive: Some(receive),
@@ -271,6 +281,10 @@ impl antigravity_turn::Host for SharedAntigravityHost {
         if self.live.proof().await.is_err() {
             return claude_turn::ToolAnswer::Deny;
         }
+        if self.schemas.is_descriptor_read(tool_call) {
+            tracing::info!("Antigravity requested an advertised room tool descriptor");
+            return claude_turn::ToolAnswer::Allow;
+        }
         match antigravity::evaluate_shared_tool(self.policy, &self.workspace, tool_call) {
             HostToolDecision::Deny => claude_turn::ToolAnswer::Deny,
             HostToolDecision::AutoAllow => {
@@ -288,17 +302,42 @@ impl antigravity_turn::Host for SharedAntigravityHost {
                     "sessionAllowed": false,
                     "managerCanDecide": true,
                 });
-                let allowed = tokio::time::timeout(
-                    Duration::from_secs(100),
+                // The bridge asks for 115s starting at server registration. Leave
+                // room for encrypted device setup, registration and the final take.
+                let result = tokio::time::timeout(
+                    Duration::from_secs(145),
                     bridge::permission(&self.live, &self.work, request),
-                )
-                .await
-                .is_ok_and(|res| res.unwrap_or(false));
-                claude_turn::ToolAnswer::allowed(allowed && self.live.proof().await.is_ok())
+                ).await;
+                let answer = approval_answer(result);
+                if answer == claude_turn::ToolAnswer::Allow && self.live.proof().await.is_err() {
+                    return claude_turn::ToolAnswer::Deny;
+                }
+                answer
             }
         }
     }
 }
+
+fn approval_answer(
+    result: Result<Result<bool, NativeError>, tokio::time::error::Elapsed>,
+) -> claude_turn::ToolAnswer {
+    use claude_turn::ToolAnswer;
+    match result {
+        Ok(Ok(allowed)) => ToolAnswer::allowed(allowed),
+        Ok(Err(error)) if error.code == "approval_expired" => ToolAnswer::Unanswered,
+        Err(_) => {
+            tracing::warn!("Shared Antigravity approval exchange timed out");
+            ToolAnswer::Unanswered
+        }
+        Ok(Err(error)) => {
+            tracing::warn!(code = %error.code, "Shared Antigravity approval exchange failed");
+            ToolAnswer::Deny
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
 
 impl antigravity_turn::Capture for SharedAntigravityCapture {
     async fn bind(&mut self, process: &OwnedAntigravitySession) -> codex::Result<()> {
@@ -334,7 +373,10 @@ impl antigravity_turn::Capture for SharedAntigravityCapture {
             .ok_or(codex::Error::Unknown)?
             .finish_antigravity(process, stop_reason, evidence, text)
             .await
-            .map_err(|_| codex::Error::Unknown)?;
+            .map_err(|error| {
+                tracing::warn!(%error, "Shared Antigravity receipt persistence failed");
+                codex::Error::Unknown
+            })?;
         self.receipt = Some(receipt);
         Ok(())
     }
@@ -369,6 +411,7 @@ async fn work(
     active: &mut Active,
     launch: &launch::AntigravityLaunch,
     process: &mut OwnedAntigravitySession,
+    mut session: SharedAntigravitySession,
     cancel: &mut watch::Receiver<bool>,
     telemetry: &crate::console::native::telemetry::OwnerTelemetry,
 ) -> Result<(), NativeError> {
@@ -559,6 +602,17 @@ async fn work(
         None
     };
 
+    active
+        .wait(cancel, async {
+            let (_, proof, _) = live.proof().await?;
+            session
+                .attach(proof, work.clone(), process)
+                .await
+                .map_err(store)
+        })
+        .await?;
+    launch.bind_admitted_scope(&session)?;
+
     let mut history = active
         .wait(cancel, async {
             let (b, _, _) = live.proof().await?;
@@ -690,6 +744,7 @@ async fn work(
         launch.policy,
         workspace.clone(),
         acp_session_id,
+        process.bind_room_schemas(room_tools.filter(|_| room_bridge.is_some())),
         issued,
     );
     let (started, mut began) = oneshot::channel();
@@ -780,7 +835,11 @@ async fn work(
             "Native messages remain in encrypted local custody"
         );
     }
-    matrix.finish(&result);
+    if result.is_ok() && matches!(&receipt, Ok(Some(r)) if r.state == "unknown") {
+        matrix.finish(&Err(failure(409, "shared_execution_event_unknown")));
+    } else {
+        matrix.finish(&result);
+    }
     if let Ok(done) = &result {
         let binding = hagency_metering::dashboard::ledger::ExecutionBinding {
             execution_id: call_id,

@@ -8,6 +8,10 @@
 
 use makepad_widgets::*;
 
+const DESKTOP_CONTENT_LEFT: f64 = 16.0;
+const DESKTOP_BODY_LEFT: f64 = 1.5;
+const MOBILE_PANEL_PADDING: f64 = 8.0;
+
 script_mod! {
     use mod.prelude.widgets.*
     use mod.widgets.*
@@ -19,7 +23,7 @@ script_mod! {
         width: Fill
         height: Fit
         flow: Down
-        padding: Inset{left: 16.0, bottom: 5.0, top: 2.0, right: 11.0}
+        padding: Inset{left: #(DESKTOP_CONTENT_LEFT), bottom: 5.0, top: 2.0, right: 11.0}
         cursor: MouseCursor.Hand,
         draw_bg +: {
             fade_start: uniform(1.0)
@@ -67,7 +71,7 @@ script_mod! {
         }
 
         reply_preview_body := HtmlOrPlaintext {
-            margin: Inset{left: 1.5}
+            margin: Inset{left: #(DESKTOP_BODY_LEFT)}
             html_view +: {
                 html +: {
                     font_size: (MESSAGE_REPLY_PREVIEW_FONT_SIZE)
@@ -145,6 +149,7 @@ script_mod! {
         height: Fit
         flow: Down
 
+        toggle_body_indent: #(DESKTOP_CONTENT_LEFT + DESKTOP_BODY_LEFT)
         preview_content := mod.widgets.ReplyPreviewContent { }
 
         // A vertical bar drawn along the left of a reply preview.
@@ -244,7 +249,7 @@ script_mod! {
             }
         }
         panel := RoundedView {
-            width: Fill height: Fit flow: Down spacing: 3 padding: 8
+            width: Fill height: Fit flow: Down spacing: 3 padding: #(MOBILE_PANEL_PADDING)
             draw_bg +: {color: mod.widgets.RINX_FIELD border_radius: 4}
             header := View {
                 width: Fill height: Fit flow: Right spacing: 4
@@ -267,6 +272,7 @@ script_mod! {
         }
     }
     mod.widgets.MobileRepliedToMessage = mod.widgets.CollapsiblePreview {
+        toggle_body_indent: #(MOBILE_PANEL_PADDING)
         expandable: true show_left_bar: false
         full_show_threshold: 72 collapsed_height: 56 fade_height: 12 texture_max_height: 110
         padding: 0 margin: 0
@@ -302,6 +308,7 @@ pub struct CollapsiblePreview {
     #[layout] layout: Layout,
     /// Whether this collapsed preview can be expanded.
     #[live] expandable: bool,
+    #[live] toggle_body_indent: f64,
     /// Whether to draw the vertical bar to the left of this in-timeline reply preview.
     #[live] show_left_bar: bool,
     #[live(150.0)] full_show_threshold: f64,
@@ -418,15 +425,14 @@ impl Widget for CollapsiblePreview {
         if collapsed {
             cx.turtle_mut().set_used(used.x, self.collapsed_height);
         }
-        let inner_rect = cx.end_turtle();
+        cx.end_turtle();
         // We only know the true height after it's first drawn, so use next frame
         // to cause another draw which will ensure a proper collapsed or expanded display.
         if collapsed != predict_collapsed {
             self.next_frame = cx.new_next_frame();
         }
 
-        // The "Show more"/"Show less" button is drawn below the content,
-        // with a left indent indented to align with the text.
+        // Position the toggle in the outer layout. The body may be drawn into a cached texture.
         self.toggle_button_rect = Rect::default();
         if self.collapsible && self.expandable {
             let (shown, hidden) = if self.is_expanded {
@@ -439,7 +445,7 @@ impl Widget for CollapsiblePreview {
             let button_walk = Walk {
                 width: Size::fit(),
                 height: Size::fit(),
-                margin: Inset { left: body_rect.pos.x - inner_rect.pos.x, top: 4.0, ..Inset::default() },
+                margin: Inset { left: preview_content.walk(cx).margin.left + self.toggle_body_indent, top: 4.0, ..Inset::default() },
                 ..Walk::default()
             };
             let _ = shown.draw_walk(cx, scope, button_walk);

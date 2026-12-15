@@ -26,7 +26,7 @@ SITE_URL=https://hagency-org.github.io/hagency-desktop/ npm run verify
 ## Structure
 
 - `src/content/book/zh-cn/` & `src/content/book/en/`: 12 bilingual Markdown chapters (`01` through `12`) organized across 4 parts — **Deployment & Setup** (`01–04`), **Core Usage** (`05–08`), **Team Playbook & Pools** (`09–10`), and **Operations & Reference** (`11–12`).
-- `src/components/ArchitectureMap.astro`: Cover-page 4-mode overview (`Local Personal`, `Multi-Agent Team`, `Resource Pool`, `Enterprise Self-Hosted`) paired with an interactive clickable 12-module overall architecture diagram that highlights each mode's path and navigates directly to every chapter.
+- `src/components/HeroWhatIs.astro` & `src/components/ArchitectureMap.astro`: Structured cover narrative starting with **What is Hagency** (definition, concept illustration, 3 value pillars) → **4 Running & Deployment Modes** → **Clickable 12-module Overall Architecture Diagram** that highlights each mode's path and links directly to every chapter.
 - `src/components/ScenarioFlow.tsx` & `src/data/flows*.ts`: Interactive `@xyflow/react` workflow diagrams with clickable node/edge inspectors, copyable command templates, and multi-view tabs for the cover page and every chapter.
 - `src/data/book.ts` & `src/data/screenshots.ts`: Site metadata, Deployment/Usage dual tracks, bilingual UI copy, and sanitized UI screenshot metadata.
 - `src/styles/book.css`: Design tokens and responsive 3-column documentation layout inherited from `hagency-website` (Geist / Geist Mono fonts, dark & light themes, `⌘K` search modal, screenshot lightbox, and ReactFlow styling).

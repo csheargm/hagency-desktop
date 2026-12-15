@@ -9,7 +9,8 @@ pub(crate) fn android_root_certificates() -> Vec<matrix_sdk::reqwest::Certificat
 }
 
 pub(crate) fn client_builder() -> matrix_sdk::reqwest::ClientBuilder {
-    let builder = matrix_sdk::reqwest::Client::builder();
+    let builder = matrix_sdk::reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10));
     // reqwest 0.13 defaults to a JVM-backed verifier on Android. Makepad
     // does not initialize that verifier; use the same bundled trust roots
     // as the Matrix SDK client, with certificate/hostname checks enabled.

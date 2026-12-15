@@ -101,7 +101,7 @@ export type ModeId = 'local' | 'team' | 'pool' | 'self-hosted';
 
 export interface HagencyMode {
   id: ModeId;
-  number: string;
+  icon: string;
   accent: 'blue' | 'amber' | 'teal';
   category: Text;
   title: Text;
@@ -114,65 +114,64 @@ export interface HagencyMode {
 export const hagencyModes: HagencyMode[] = [
   {
     id: 'local',
-    number: '01',
+    icon: 'chat',
     accent: 'blue',
-    category: b('USAGE · 10 MIN', '使用 · 个人单机'),
-    title: b('Local Personal Mode', '个人本地模式'),
+    category: b('Usage · Solo', '使用 · 个人'),
+    title: b('Local Personal', '个人本地模式'),
     tagline: b(
-      'Sign in to an existing server, reuse your 4 local CLIs with zero key upload, and drive Agents directly in DM.',
-      '连接已有服务端，本机零密钥复用 4 大 CLI，在私聊中 10 分钟跑通个人 Agent。',
+      'Connect an existing server and drive your signed-in local CLIs in private chat.',
+      '连已有服务端，私聊直驱本机已登录 CLI。',
     ),
     entrySlug: '05-create-first-agent',
-    cta: b('Start Ch 05', '第 05 章'),
+    cta: b('Quick start', '快速上手'),
     archNodes: ['overview', 'desktop', 'hosting', 'personal-agent', 'run-control'],
   },
   {
     id: 'team',
-    number: '02',
+    icon: 'people',
     accent: 'amber',
-    category: b('USAGE · SHARED REPO', '协作 · 团队项目'),
-    title: b('Multi-Agent Team Mode', '多 Agent 团队协作'),
+    category: b('Usage · Team', '使用 · 团队'),
+    title: b('Multi-Agent Team', '多 Agent 团队协作'),
     tagline: b(
-      'Create an Agent Space with a shared repo folder, bind role Agents to rooms, and ship in parallel under quota & approval guardrails.',
-      '共享项目目录 + 分工房间，多角色 Agent 并行研发，配三层额度与卡片审批护栏。',
+      'Share one repo folder across role rooms with quota caps and approval cards.',
+      '共享项目目录，多角色并行开发与卡片审批。',
     ),
     entrySlug: '09-multi-agent-team-scenario',
-    cta: b('Start Ch 09', '第 09 章'),
+    cta: b('Team guide', '团队实战'),
     archNodes: ['desktop', 'spaces', 'team-sprint', 'policy', 'hosting', 'run-control', 'recovery'],
   },
   {
     id: 'pool',
-    number: '03',
+    icon: 'fleet',
     accent: 'teal',
-    category: b('SHARING · SANDBOXED', '共享 · 算力复用'),
-    title: b('Resource Pool Mode', '资源池共享模式'),
+    category: b('Usage · Sharing', '使用 · 共享'),
+    title: b('Resource Pools', '资源池共享模式'),
     tagline: b(
-      'Owners publish local CLI capacity with monthly caps and allowlists; teammates request isolated Agents without local CLIs.',
-      '资源方发布本机额度与白名单，管理员准入，协作者免装本地 CLI 按额沙箱运行。',
+      'Publish local CLI capacity with allowlists; teammates run sandboxed Agents.',
+      '共享本机算力额度，协作者免装 CLI 沙箱运行。',
     ),
     entrySlug: '10-resource-pools',
-    cta: b('Start Ch 10', '第 10 章'),
+    cta: b('Pool guide', '资源池指南'),
     archNodes: ['desktop', 'server', 'policy', 'pools', 'hosting', 'recovery'],
   },
   {
     id: 'self-hosted',
-    number: '04',
+    icon: 'network',
     accent: 'teal',
-    category: b('DEPLOY · PRIVATE', '部署 · 私有化'),
-    title: b('Enterprise Self-Hosted', '企业自托管模式'),
+    category: b('Deploy · Private', '部署 · 私有化'),
+    title: b('Self-Hosted Server', '企业自托管模式'),
     tagline: b(
-      'Self-host the single-process Rust Hagency Server (Palpo + Pasion + 3 PG DBs + TLS) with full data sovereignty.',
-      '自建集成 Rust 服务端（Palpo + Pasion + PostgreSQL 三库 + TLS），数据完全自主掌控。',
+      'Deploy the single-process Rust server with PostgreSQL and TLS on your own infra.',
+      '私有部署单进程 Server、PostgreSQL 三库与 TLS。',
     ),
     entrySlug: '02-deploy-server',
-    cta: b('Start Ch 02', '第 02 章'),
+    cta: b('Deploy guide', '部署指南'),
     archNodes: ['overview', 'server', 'desktop', 'policy', 'pools', 'hosting', 'recovery', 'quick-ref'],
   },
 ];
 
 export interface ArchNodeDef {
   id: string;
-  chapter: string;
   slug: string;
   title: Text;
   sub: Text;
@@ -181,7 +180,6 @@ export interface ArchNodeDef {
 
 export interface ArchColumnDef {
   id: string;
-  badge: Text;
   title: Text;
   accent: 'blue' | 'amber' | 'teal';
   dashed?: boolean;
@@ -191,97 +189,85 @@ export interface ArchColumnDef {
 export const archColumns: ArchColumnDef[] = [
   {
     id: 'client',
-    badge: b('LAYER 01 · CLIENT & ROOMS', '交互层 · 客户端与协作房间'),
-    title: b('Hagency Desktop & Spaces', '协作入口与多 Agent 房间'),
+    title: b('Client & Rooms', '客户端与协作房间'),
     accent: 'blue',
     nodes: [
       {
         id: 'desktop',
-        chapter: '03',
         slug: '03-install-and-signin',
-        title: b('Desktop Client & Pasion Auth', '安装 Desktop 与 Pasion 登录'),
-        sub: b('macOS / Win / Source · Multi-account · E2EE', '安装包 / 源码 · 多账号隔离 · E2EE 恢复'),
+        title: b('Desktop & Pasion Auth', 'Desktop 安装与登录'),
+        sub: b('Install · Multi-account · E2EE', '安装包 · 多账号 · E2EE'),
         accent: 'blue',
       },
       {
         id: 'spaces',
-        chapter: '06',
         slug: '06-projects-spaces-rooms',
-        title: b('Agent Spaces & Shared Folder', 'Agent 空间、房间与共享目录'),
-        sub: b('~/Hagency Projects/ · Room bindings', '建空间开启共享目录 · 房间绑定与成员'),
+        title: b('Agent Spaces & Folders', 'Agent 空间与共享目录'),
+        sub: b('Shared repo · Room bindings', '共享仓库 · 房间绑定'),
         accent: 'blue',
       },
       {
         id: 'team-sprint',
-        chapter: '09',
         slug: '09-multi-agent-team-scenario',
-        title: b('5-Agent Team Sprint Playbook', '5-Agent 并行研发实战剧本'),
-        sub: b('Product → Arch → Parallel Dev/QA', '串行锁契约 · 三线并行 · 跨房转交'),
+        title: b('Multi-Agent Sprint', '多 Agent 协作实战'),
+        sub: b('Role rooms · Parallel delivery', '角色分工 · 并行交付'),
         accent: 'amber',
       },
     ],
   },
   {
     id: 'server-plane',
-    badge: b('LAYER 02 · CONTROL PLANE', '控制平面 · 服务端治理与路由'),
-    title: b('Hagency Server (Self-Hostable)', 'Hagency Server（可企业自托管）'),
+    title: b('Hagency Server', 'Hagency Server'),
     accent: 'amber',
     nodes: [
       {
         id: 'server',
-        chapter: '02',
         slug: '02-deploy-server',
-        title: b('Deploy Hagency Server', 'Hagency Server 私有化部署'),
-        sub: b('One Rust process · Palpo + Pasion · 3 PG DBs + TLS', '单进程集成 Palpo / Pasion · 三库 + TLS'),
+        title: b('Server Self-Hosting', '服务端私有化部署'),
+        sub: b('Palpo + Pasion · PostgreSQL · TLS', 'Palpo + Pasion · 三库 + TLS'),
         accent: 'amber',
       },
       {
         id: 'policy',
-        chapter: '07',
         slug: '07-quotas-permissions-approvals',
-        title: b('3-Layer Quotas & Approval Cards', '三层额度、权限边界与审批卡'),
-        sub: b('Agent ∩ Room ∩ Member · Postpaid ledger', '三层叠加限额 · 结构化精确审批'),
+        title: b('Quotas & Approvals', '额度、权限与审批卡'),
+        sub: b('3-layer caps · Approval cards', '三层限额 · 精确审批'),
         accent: 'amber',
       },
       {
         id: 'pools',
-        chapter: '10',
         slug: '10-resource-pools',
-        title: b('Shared Resource Pools', '共享算力资源池（发布 · 审批）'),
-        sub: b('Inline allowlist · Admission · Sandboxed runs', '内联搜人白名单 · 准入 · 沙箱隔离'),
+        title: b('Resource Pools', '共享算力资源池'),
+        sub: b('Allowlists · Admission · Quotas', '白名单 · 准入 · 申请审批'),
         accent: 'teal',
       },
     ],
   },
   {
     id: 'local-exec',
-    badge: b('LAYER 03 · YOUR COMPUTER', '执行层 · 你的电脑（零密钥上传）'),
-    title: b('Local Hosting & Coding CLIs', '本机托管守护与本地执行'),
+    title: b('Your Computer · No Keys Up', '你的电脑 · 零密钥上传'),
     accent: 'teal',
     dashed: true,
     nodes: [
       {
         id: 'hosting',
-        chapter: '04',
         slug: '04-local-hosting-and-clis',
-        title: b('Owner Daemon & 4 Local CLIs', '本机 Hosting 与 4 大本地 CLI'),
-        sub: b('Auto-discover Codex · Claude · Octos · agy', '自动发现复用登录态 · 守护进程常驻'),
+        title: b('Local Hosting & CLIs', '本机托管与 4 大 CLI'),
+        sub: b('Codex · Claude · Octos · agy', 'Codex · Claude · Octos · agy'),
         accent: 'teal',
       },
       {
         id: 'personal-agent',
-        chapter: '05',
         slug: '05-create-first-agent',
-        title: b('First Personal Local Agent', '创建并运行个人本地 Agent'),
-        sub: b('No Project needed · Direct DM without @', '无需先建项目 · 主人私聊免 @ 直驱'),
+        title: b('Personal Local Agent', '创建个人本地 Agent'),
+        sub: b('Direct DM · No Project needed', '私聊直驱 · 无需先建项目'),
         accent: 'teal',
       },
       {
         id: 'run-control',
-        chapter: '08',
         slug: '08-daily-agent-collaboration',
-        title: b('Run Control, Timers & Export', '运行控制、定时提醒与导出'),
-        sub: b('Add mid-run · Stop <7s · Copy / MD / PDF', '运行中追加 · 平滑停止 · 导出 MD/PDF'),
+        title: b('Run Control & Export', '运行控制与成果导出'),
+        sub: b('Add mid-run · Stop · MD / PDF', '追加指令 · 停止 · 导出'),
         accent: 'blue',
       },
     ],
@@ -291,26 +277,23 @@ export const archColumns: ArchColumnDef[] = [
 export const archFooterNodes: ArchNodeDef[] = [
   {
     id: 'overview',
-    chapter: '01',
     slug: '01-overview',
-    title: b('Architecture & Role Boundaries', '架构概览与本地 / 服务端职责边界'),
-    sub: b('Client vs Daemon vs Server · 3 role workspaces', '理清三层分工与管理者 / 资源方 / 管理员视角'),
+    title: b('Boundaries & Workspaces', '本地与服务端职责边界'),
+    sub: b('Client vs Daemon vs Server', '三层分工与角色视角'),
     accent: 'teal',
   },
   {
     id: 'recovery',
-    chapter: '11',
     slug: '11-lifecycle-recovery-troubleshooting',
-    title: b('Lifecycle, Recovery & Triage', '启停退役、断网幂等恢复与排障树'),
-    sub: b('Pause / Stop / Retire · commandId · 503 fixes', '原请求幂等恢复 · 常见报错快速定位'),
+    title: b('Lifecycle & Troubleshooting', '启停退役、恢复与排障'),
+    sub: b('Idempotent resume · Triage tree', '幂等恢复 · 常见报错分诊'),
     accent: 'muted',
   },
   {
     id: 'quick-ref',
-    chapter: '12',
     slug: '12-quick-reference',
-    title: b('Quick Reference & Shortcuts', '场景速查、环境变量与快捷键'),
-    sub: b('UI paths · CLI minimums · Env vars & hotkeys', '高频入口、最低版本与隔离环境变量速查'),
+    title: b('Quick Reference', '速查表、环境变量与快捷键'),
+    sub: b('UI paths · CLI versions · Hotkeys', '常用入口 · 最低版本 · 快捷键'),
     accent: 'muted',
   },
 ];
@@ -356,8 +339,8 @@ export const ui = {
   previous: b('Previous', '上一步'),
   replay: b('Replay', '重新演示'),
   step: b('Step', '步骤'),
-  partsTitle: b('All 12 Chapters · Complete Documentation', '全部 12 章完整目录'),
-  masterFlowTitle: b('Interactive Workflow & Deployment Map', '全景交互式流程图'),
+  partsTitle: b('Complete Documentation', '完整文档目录'),
+  masterFlowTitle: b('Interactive Workflow Diagrams', '场景交互流程图'),
   screenshotsHeading: b('Interface previews', '界面参考截图'),
   flowFallbackNote: b('Interactive flowchart requires JavaScript. Below are the steps in this workflow:', '交互式流程图需要启用 JavaScript，以下为本流程核心步骤：'),
   footerTagline: b('Open tools. Shared conversations. Human direction.', '开放工具，共同协作，由人掌舵。'),

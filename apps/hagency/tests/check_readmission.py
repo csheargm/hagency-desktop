@@ -65,7 +65,9 @@ def main():
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=False)
     source = (APP / 'bundle/main.splash').read_text()
-    pages = source[source.index('        if H.page=="connection_history" {mod.widgets.HagencyDetailCard{'):source.index('        if H.page == "action" && H.selected != nil {mod.widgets.HagencyDetailCard{')]
+    # The history and re-offer pages are adjacent; the owner's connection page follows them.
+    start = source.index('        if H.page=="connection_history" {')
+    pages = source[start:source.index('\n        if H.page=="action"', start)]
     results = []
     for language in ['en', 'zh-CN']:
         for name, code in CASES.items():

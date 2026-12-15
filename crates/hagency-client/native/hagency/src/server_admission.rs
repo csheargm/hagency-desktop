@@ -2,6 +2,9 @@
 use reqwest::Url;
 use serde_json::Value;
 use std::{fmt, time::Duration};
+
+pub(crate) const SHARED_AGENT_E2EE: &str = "shared-agent-e2ee-v1";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServerMetadata {
     pub product: String,
@@ -91,9 +94,10 @@ pub fn validate_metadata(origin: &str, value: &Value) -> Result<ServerMetadata, 
     if value["product"] != "hagency-server" {
         return Err(AdmissionError::UnsupportedServer);
     }
-    if value["protocolVersion"].as_u64() != Some(3) {
-        return Err(AdmissionError::UnsupportedProtocol);
-    }
+    let protocol_version = value["protocolVersion"]
+        .as_u64()
+        .filter(|&version| version == 3)
+        .ok_or(AdmissionError::UnsupportedProtocol)?;
     let version = value["version"]
         .as_str()
         .filter(|s| {
@@ -149,7 +153,7 @@ pub fn validate_metadata(origin: &str, value: &Value) -> Result<ServerMetadata, 
     Ok(ServerMetadata {
         product: "hagency-server".into(),
         version: version.into(),
-        protocol_version: 2,
+        protocol_version,
         capabilities,
         homeserver: server.to_string(),
         issuer,
@@ -172,24 +176,46 @@ fn transport_failure(stage: &'static str, error: reqwest::Error) -> AdmissionErr
     AdmissionError::Unavailable
 }
 
+const DISCOVERY_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const DISCOVERY_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const DISCOVERY_RETRY_BACKOFF: Duration = Duration::from_millis(250);
+const DISCOVERY_MAX_ATTEMPTS: usize = 2;
+
 pub async fn discover(origin: &str) -> Result<ServerMetadata, AdmissionError> {
     let server = normalize_origin(origin)?;
+    let url = server
+        .join("/hagency/api/v1/discovery")
+        .map_err(|_| AdmissionError::InvalidServer)?;
     let client = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(15))
+        .connect_timeout(DISCOVERY_CONNECT_TIMEOUT)
+        .timeout(DISCOVERY_REQUEST_TIMEOUT)
         .build()
         .map_err(|e| transport_failure("build", e))?;
-    let mut response = client
-        .get(
-            server
-                .join("/hagency/api/v1/discovery")
-                .map_err(|_| AdmissionError::InvalidServer)?,
-        )
-        .send()
-        .await
-        .map_err(|e| transport_failure("send", e))?;
+    let mut response = {
+        let mut attempt = 1;
+        loop {
+            match client.get(url.clone()).send().await {
+                Ok(resp) => break resp,
+                Err(error)
+                    if attempt < DISCOVERY_MAX_ATTEMPTS
+                        && (error.is_timeout() || error.is_connect() || error.is_request()) =>
+                {
+                    tracing::warn!(
+                        stage = "send_retry",
+                        attempt,
+                        timeout = error.is_timeout(),
+                        connect = error.is_connect(),
+                        "Retrying Hagency discovery after transient transport error"
+                    );
+                    attempt += 1;
+                    tokio::time::sleep(DISCOVERY_RETRY_BACKOFF).await;
+                }
+                Err(error) => return Err(transport_failure("send", error)),
+            }
+        }
+    };
     if response.status().is_server_error() || response.status().as_u16() == 429 {
         tracing::warn!(stage = "http", code = "hagency_server_unavailable",
             status = response.status().as_u16(), "Public Hagency discovery failed");
@@ -239,17 +265,14 @@ mod tests {
                 Err(AdmissionError::UnsupportedServer)
             );
         }
-        assert_eq!(
-            validate_metadata("https://hagency.test/", &metadata())
-                .unwrap()
-                .version,
-            "0.1.0"
-        );
+        let server = validate_metadata("https://hagency.test/", &metadata()).unwrap();
+        assert_eq!(server.version, "0.1.0");
+        assert_eq!(server.protocol_version, 3);
     }
     #[test]
     fn admission_requires_supported_protocol_capabilities_and_same_origin_issuer() {
         let mut value = metadata();
-        for version in [1, 2] {
+        for version in [1, 2, 4] {
             value["protocolVersion"] = json!(version);
             assert_eq!(
                 validate_metadata("https://hagency.test/", &value),
@@ -306,7 +329,7 @@ mod tests {
             .await
             .expect("standard HTTPS certificate/hostname and Hagency metadata validation");
         assert_eq!(metadata.product, "hagency-server");
-        assert_eq!(metadata.protocol_version, 2);
+        assert_eq!(metadata.protocol_version, 3);
     }
     #[tokio::test]
     async fn public_http_admission_never_follows_redirects_or_reads_credentials_for_matrix() {
@@ -403,6 +426,49 @@ mod tests {
         .err()
         .unwrap();
         assert_eq!(error.code, "unsupported_hagency_server");
+        task.await.unwrap();
+    }
+    #[tokio::test]
+    async fn discovery_retries_once_after_transient_transport_drop() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}/", listener.local_addr().unwrap());
+        let expected_origin = origin.clone();
+        let task = tokio::spawn(async move {
+            // First attempt: close TCP stream immediately without sending HTTP response.
+            let (first, _) = listener.accept().await.unwrap();
+            drop(first);
+
+            // Second attempt: serve valid discovery metadata.
+            let (mut second, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4096];
+            let n = second.read(&mut request).await.unwrap();
+            assert!(String::from_utf8_lossy(&request[..n]).starts_with("GET /hagency/api/v1/discovery "));
+            let body = serde_json::json!({
+                "product": "hagency-server",
+                "version": "0.1.0",
+                "protocolVersion": 3,
+                "capabilities": [
+                    "pasion-oauth",
+                    "owner-agent-appservice-v1",
+                    "global-agent-identity-v2",
+                    "execution-device-v1",
+                    "owner-direct-v1"
+                ],
+                "homeserver": expected_origin,
+                "issuer": format!("{expected_origin}auth/"),
+            })
+            .to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            second.write_all(response.as_bytes()).await.unwrap();
+        });
+        let metadata = discover(&origin)
+            .await
+            .expect("discovery should succeed on retry");
+        assert_eq!(metadata.product, "hagency-server");
         task.await.unwrap();
     }
 }

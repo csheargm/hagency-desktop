@@ -30,6 +30,11 @@ pub struct AppPreferences {
     /// Max height of image thumbnails in the room timeline.
     #[serde(default, deserialize_with = "crate::utils::deserialize_or_default")]
     pub thumbnail_max_height: ThumbnailMaxHeight,
+    /// Whether incoming images in chat rooms are automatically downloaded and previewed.
+    /// When `false`, uncached incoming images wait until clicked; cached images and your own
+    /// uploads still appear automatically.
+    #[serde(default = "default_true", deserialize_with = "deserialize_or_true")]
+    pub auto_download_images: bool,
     /// UI-wide zoom level, which scaled the entire UI (not just text).
     #[serde(default, deserialize_with = "crate::utils::deserialize_or_default")]
     pub ui_zoom: UiZoom,
@@ -78,6 +83,7 @@ impl Default for AppPreferences {
             desktop_sidebar_collapsed: false,
             send_on_enter: true,
             thumbnail_max_height: ThumbnailMaxHeight::default(),
+            auto_download_images: true,
             ui_zoom: UiZoom::default(),
             read_receipts_privacy: ReadReceiptsPrivacy::default(),
             mark_as_read_behavior: MarkAsReadBehavior::default(),
@@ -143,17 +149,27 @@ impl AppPreferences {
     pub fn on_thumbnail_max_height_changed(&self, cx: &mut Cx) {
         cx.global::<AppPreferencesGlobal>().0.thumbnail_max_height = self.thumbnail_max_height;
         let px = self.thumbnail_max_height.to_pixels() as f64;
+        let max_w = (px * 1.5).clamp(96.0, 680.0);
         // The `use mod.prelude.widgets.*` is required so `FitBound`
         // resolves in runtime script scope.
         script_eval!(cx, {
             use mod.prelude.widgets.*
             mod.widgets.IMG_MSG_FIT.max = FitBound.Abs(#(px))
+            mod.widgets.IMG_MSG_WIDTH_FILL.max = #(max_w)
         });
 
-        // Now that we've updated the `IMG_MSG_FIT.max` object in place,
-        // we need to instruct every widget that uses this object to re-read
-        // the new value and update their whole widget tree accordingly.
+        // Now that we've updated the `IMG_MSG_FIT.max` and `IMG_MSG_WIDTH_FILL.max`
+        // objects in place, we need to instruct every widget that uses them to re-read
+        // the new values and update their whole widget tree accordingly.
         cx.request_script_reapply();
+    }
+
+    /// Broadcasts the current `auto_download_images` preference to listening widgets.
+    pub fn on_auto_download_images_changed(&self, cx: &mut Cx) {
+        cx.global::<AppPreferencesGlobal>().0.auto_download_images = self.auto_download_images;
+        AUTO_DOWNLOAD_IMAGES.store(self.auto_download_images, Ordering::Relaxed);
+        cx.action(AppPreferencesAction::AutoDownloadImagesChanged(self.auto_download_images));
+        cx.redraw_all();
     }
 
     /// Applies the current `ui_zoom` value by overriding the window's dpi factor.
@@ -254,6 +270,7 @@ impl AppPreferences {
         self.on_desktop_sidebar_collapsed_changed(cx);
         self.on_send_on_enter_changed(cx);
         self.on_thumbnail_max_height_changed(cx);
+        self.on_auto_download_images_changed(cx);
         self.on_ui_zoom_changed(cx);
         self.on_read_receipts_privacy_changed(cx);
         self.on_mark_as_read_behavior_changed(cx);
@@ -322,12 +339,12 @@ impl ViewModeOverride {
 /// The maximum height (in pixels) of image thumbnails in the room timeline.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ThumbnailMaxHeight {
-    /// 200 pixels.
+    /// 84 pixels.
     Small,
-    /// 300 pixels.
+    /// 112 pixels (compact default).
     #[default]
     Medium,
-    /// 400 pixels.
+    /// 220 pixels.
     Large,
     /// A user-specified maximum height in pixels.
     Custom(u32),
@@ -337,9 +354,9 @@ impl ThumbnailMaxHeight {
     /// Returns the max height in pixels.
     pub fn to_pixels(&self) -> u32 {
         match self {
-            Self::Small => 200,
-            Self::Medium => 300,
-            Self::Large => 400,
+            Self::Small => 84,
+            Self::Medium => 112,
+            Self::Large => 220,
             Self::Custom(v) => *v,
         }
     }
@@ -398,6 +415,9 @@ impl MarkAsReadBehavior {
 /// A way to allow `read_receipts_privacy` to be accessed by all threads.
 static SHOW_READ_RECEIPTS: AtomicBool = AtomicBool::new(true);
 pub fn show_read_receipts() -> bool { SHOW_READ_RECEIPTS.load(Ordering::Relaxed) }
+
+static AUTO_DOWNLOAD_IMAGES: AtomicBool = AtomicBool::new(true);
+pub fn auto_download_images() -> bool { AUTO_DOWNLOAD_IMAGES.load(Ordering::Relaxed) }
 
 static SEND_PUBLIC_READ_RECEIPTS: AtomicBool = AtomicBool::new(true);
 
@@ -492,6 +512,7 @@ pub enum AppPreferencesAction {
     TabbedChatsChanged(bool),
     DesktopSidebarCollapsedChanged(bool),
     SendOnEnterChanged(bool),
+    AutoDownloadImagesChanged(bool),
     UiZoomChanged(UiZoom),
 }
 
@@ -531,5 +552,57 @@ mod startup_zoom_tests {
         preferences.ui_zoom = UiZoom::default();
         preferences.on_ui_zoom_changed(&mut cx);
         assert_eq!(cx.windows[id].dpi_override, None);
+    }
+
+    #[test]
+    fn auto_download_images_defaults_true_persists_false_and_updates_global() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        // Legacy JSON missing `auto_download_images` must deserialize to `true`.
+        let legacy: AppPreferences = serde_json::from_str("{}").unwrap();
+        assert!(legacy.auto_download_images);
+        assert_eq!(legacy.thumbnail_max_height.to_pixels(), 112);
+        assert_eq!(ThumbnailMaxHeight::Small.to_pixels(), 84);
+        assert_eq!(ThumbnailMaxHeight::Large.to_pixels(), 220);
+
+        let mut prefs = legacy;
+        prefs.auto_download_images = false;
+        let json = serde_json::to_string(&prefs).unwrap();
+        let roundtrip: AppPreferences = serde_json::from_str(&json).unwrap();
+        assert!(!roundtrip.auto_download_images);
+
+        roundtrip.on_auto_download_images_changed(&mut cx);
+        assert!(!cx.global::<AppPreferencesGlobal>().0.auto_download_images);
+        assert!(!auto_download_images());
+
+        // Restore global atomic back to default `true` so other tests aren't affected.
+        let restored = AppPreferences::default();
+        restored.on_auto_download_images_changed(&mut cx);
+        assert!(cx.global::<AppPreferencesGlobal>().0.auto_download_images);
+        assert!(auto_download_images());
+    }
+
+    #[test]
+    fn on_thumbnail_max_height_changed_updates_script_objects_without_errors() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+            vm.bx.captured_errors = Some(Vec::new());
+        });
+        let mut prefs = AppPreferences::default();
+        for variant in [
+            ThumbnailMaxHeight::Small,
+            ThumbnailMaxHeight::Medium,
+            ThumbnailMaxHeight::Large,
+            ThumbnailMaxHeight::Custom(160),
+        ] {
+            prefs.thumbnail_max_height = variant;
+            prefs.on_thumbnail_max_height_changed(&mut cx);
+        }
+        let errors = cx.with_vm(|vm| vm.take_errors());
+        assert!(
+            errors.is_empty(),
+            "on_thumbnail_max_height_changed produced VM errors: {errors:?}"
+        );
     }
 }

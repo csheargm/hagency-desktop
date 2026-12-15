@@ -388,7 +388,17 @@ where
         return Err(HostError::Code("daemon_logout_pending"));
     }
     let existing_executor = matches!(executor, Executor::InPlace { .. });
-    let opened = open_for_registration(&enrollment, &custody, control.clone()).await;
+    // Enrollment is durable, so Desktop can now suspend the previous owner
+    // under this exact assignment. Wait briefly for its original OS locks.
+    let opened = wait_for_registration_handoff(|| {
+        let (home, enrollment, custody, control) = (home.to_path_buf(), enrollment.clone(), custody.clone(), control.clone());
+        async move {
+            if super::revocation::load(&home)?.is_some() {
+                return Err("daemon_logout_pending");
+            }
+            open_for_registration(&enrollment, &custody, control).await
+        }
+    }).await;
     let report = match opened {
         Ok(native) => {
             if super::revocation::load(home)
@@ -421,6 +431,22 @@ where
     Ok(report)
 }
 
+async fn wait_for_registration_handoff<T, F, Fut>(mut open: F) -> Result<T, &'static str>
+where
+    F: FnMut() -> Fut + Send,
+    Fut: std::future::Future<Output = Result<T, &'static str>> + Send,
+{
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    loop {
+        match open().await {
+            Err(code) if super::runtime::waiting_for_owner_handoff(code) && tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            result => return result,
+        }
+    }
+}
+
 async fn open_for_registration(
     enrollment: &Enrollment,
     custody: &Arc<SdkCustody>,
@@ -433,7 +459,7 @@ async fn open_for_registration(
         let selection = if root.exists() {
             CurrentProfileSelection::load_for_host(root, &enrollment.origin, &enrollment.owner)
                 .await
-                .map_err(|_| "current_profile_initializer_unavailable")?
+                .map_err(|error| registration_code(&error.code))?
         } else {
             None
         };
@@ -470,6 +496,9 @@ async fn open_for_registration(
 fn registration_code(code: &str) -> &'static str {
     match code {
         "native_owner_state_unavailable" => "owner_root_busy_or_invalid",
+        "native_owner_root_busy" => "native_owner_root_busy",
+        "owner_resource_registry_busy" => "owner_resource_registry_busy",
+        "current_profile_initializer_unavailable" => "current_profile_initializer_unavailable",
         "matrix_account_mismatch" => "matrix_account_mismatch",
         "native_resume_missing" => "native_resume_missing",
         "native_resume_revoked" => "native_resume_revoked",
@@ -512,6 +541,25 @@ pub async fn sign_out(home: &Path) -> Result<(), HostError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn registration_handoff_waits_for_a_writer_then_retries_the_open() {
+        let mut attempts = 0;
+        let result = wait_for_registration_handoff(|| {
+            attempts += 1;
+            std::future::ready(match attempts {
+                1 => Err("native_owner_root_busy"),
+                2 => Err("owner_resource_registry_busy"),
+                _ => Ok("registered"),
+            })
+        }).await;
+        assert_eq!(result, Ok("registered"));
+        assert_eq!(attempts, 3);
+        let instant = tokio::time::Instant::now();
+        let offline = wait_for_registration_handoff(|| std::future::ready(Err::<(), _>("server_unavailable"))).await;
+        assert_eq!(offline, Err("server_unavailable"));
+        assert_eq!(instant.elapsed(), Duration::ZERO);
+    }
 
     fn short_home() -> tempfile::TempDir {
         tempfile::Builder::new()
