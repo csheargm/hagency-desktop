@@ -382,7 +382,15 @@ pub async fn run<H: Host, C: Capture>(
                     }
                 };
                 if let Some(answer) = answer {
-                    let outcome = select_permission_outcome(&request, answer);
+                    // A shared decision is for one call, including a descriptor read.
+                    let outcome = if wire.policy().is_some() && matches!(answer, claude_turn::ToolAnswer::Allow) {
+                        request.options.iter()
+                            .find(|option| option.kind == PermissionOptionKind::AllowOnce)
+                            .map(|option| RequestPermissionOutcome::Selected { option_id: option.option_id.clone() })
+                            .unwrap_or(RequestPermissionOutcome::Cancelled)
+                    } else {
+                        select_permission_outcome(&request, answer)
+                    };
                     wire.respond_permission(&request_id, outcome)
                         .await
                         .map_err(|_| Error::Protocol("Antigravity permission response"))?;

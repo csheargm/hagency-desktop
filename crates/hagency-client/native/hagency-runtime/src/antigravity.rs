@@ -1,5 +1,9 @@
 //! Google Gemini Antigravity (`agy acp --stdio`) specialization built on top
 //! of Hagency's 100% ACP v1 protocol foundation (`crate::acp`).
+#[path = "antigravity_room_schemas.rs"]
+mod room_schemas;
+pub use room_schemas::RoomSchemas;
+
 use crate::acp::{
     self, Error,
     schema::{NewSessionResponse, ToolCallInfo, ToolKind},

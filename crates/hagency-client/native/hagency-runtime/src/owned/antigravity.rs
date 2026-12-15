@@ -199,6 +199,20 @@ impl OwnedAntigravitySession {
         self.driver.phase()
     }
 
+    pub fn bind_room_schemas(
+        &mut self,
+        tools: Option<crate::room_tools::RoomTools>,
+    ) -> crate::antigravity::RoomSchemas {
+        let schemas = match (self.isolated_gemini_dir.as_deref(), tools, self.policy) {
+            (Some(dir), Some(tools), Some(policy)) if policy.tools() => {
+                crate::antigravity::RoomSchemas::new(dir, tools)
+            }
+            _ => Default::default(),
+        };
+        self.driver.set_room_schemas(schemas.clone());
+        schemas
+    }
+
     pub fn policy(&self) -> Option<SharedAntigravityPolicy> {
         self.policy
     }

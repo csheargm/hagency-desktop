@@ -235,6 +235,12 @@ where
         })
     }
 
+    pub(crate) fn set_room_schemas(&mut self, schemas: crate::antigravity::RoomSchemas) {
+        if let Some(fs) = &mut self.fs {
+            fs.room_schemas = schemas;
+        }
+    }
+
     pub fn phase(&self) -> Phase {
         self.phase
     }
