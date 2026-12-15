@@ -10436,7 +10436,7 @@ dependencies = [
 
 [[package]]
 name = "rinx"
-version = "0.5.0-rc.22"
+version = "0.5.0-rc.23"
 dependencies = [
  "anyhow",
  "arboard",
