@@ -109,7 +109,7 @@ async fn native_agent_work_preserves_partial_usage_and_exact_paging_without_jour
     let unknown = row("work_a", Value::Null);
     let partial = row(
         "work_b",
-        json!({"knownConsumedTokens":17,"retainedTokens":null,"complete":false,"periodKey":"2026-10"}),
+        json!({"knownConsumedTokens":17,"retainedTokens":null,"complete":false,"periodKey":"2026-12-09"}),
     );
     install(&f, page(vec![unknown, partial], Some("work_b")));
     let first = m.central(query(None, Some(2))).await.unwrap();
