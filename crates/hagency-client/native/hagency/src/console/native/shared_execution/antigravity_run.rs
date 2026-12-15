@@ -295,17 +295,42 @@ impl antigravity_turn::Host for SharedAntigravityHost {
                     "sessionAllowed": false,
                     "managerCanDecide": true,
                 });
-                let allowed = tokio::time::timeout(
-                    Duration::from_secs(100),
+                // The bridge asks for 115s starting at server registration. Leave
+                // room for encrypted device setup, registration and the final take.
+                let result = tokio::time::timeout(
+                    Duration::from_secs(145),
                     bridge::permission(&self.live, &self.work, request),
-                )
-                .await
-                .is_ok_and(|res| res.unwrap_or(false));
-                claude_turn::ToolAnswer::allowed(allowed && self.live.proof().await.is_ok())
+                ).await;
+                let answer = approval_answer(result);
+                if answer == claude_turn::ToolAnswer::Allow && self.live.proof().await.is_err() {
+                    return claude_turn::ToolAnswer::Deny;
+                }
+                answer
             }
         }
     }
 }
+
+fn approval_answer(
+    result: Result<Result<bool, NativeError>, tokio::time::error::Elapsed>,
+) -> claude_turn::ToolAnswer {
+    use claude_turn::ToolAnswer;
+    match result {
+        Ok(Ok(allowed)) => ToolAnswer::allowed(allowed),
+        Ok(Err(error)) if error.code == "approval_expired" => ToolAnswer::Unanswered,
+        Err(_) => {
+            tracing::warn!("Shared Antigravity approval exchange timed out");
+            ToolAnswer::Unanswered
+        }
+        Ok(Err(error)) => {
+            tracing::warn!(code = %error.code, "Shared Antigravity approval exchange failed");
+            ToolAnswer::Deny
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
 
 impl antigravity_turn::Capture for SharedAntigravityCapture {
     async fn bind(&mut self, process: &OwnedAntigravitySession) -> codex::Result<()> {
