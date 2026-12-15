@@ -3533,5 +3533,7 @@
   "Imported apps": "本地导入的小应用",
   "Local import": "本地导入",
   "Configure": "配置",
-  "Review the bundle to update its permissions or room access.": "请重新点击 Review bundle 以确认更新后的权限或房间授权。"
+  "Review the bundle to update its permissions or room access.": "请重新点击 Review bundle 以确认更新后的权限或房间授权。",
+  "Your Agent list could not be loaded. Retrying automatically…": "无法加载你的 Agent 列表，正在自动重试…",
+  "Model resources could not be verified. Retrying automatically…": "未能验证模型资源，正在自动重试…"
 }

@@ -475,8 +475,36 @@ fn navigate_agent_chat(cx: &mut Cx, room: matrix_sdk::ruma::OwnedRoomId, owner_d
         destination_room: crate::room::BasicRoomDetails::RoomId(name),
     });
 }
-fn agent_empty_message(loaded: bool, loading: bool) -> &'static str {
+/// A read-only load that failed and is read again on its own: the Agent list, or one
+/// local Agent's model resources. Only that read is repeated, never the command that
+/// failed, so a write is never replayed. It stops on success, after the last delay, or
+/// when the account, page or Agent changes.
+#[derive(Clone, Debug, PartialEq)]
+enum ReadRetryKind {
+    Agents,
+    RuntimeResources(String),
+}
+#[derive(Clone, Debug)]
+struct ReadRetry {
+    identity: String,
+    kind: ReadRetryKind,
+    attempts: u8,
+}
+const READ_RETRY_DELAYS: [f64; 5] = [2.0, 4.0, 8.0, 16.0, 30.0];
+/// The wait before retry number `attempts + 1`, or `None` once every retry is spent.
+fn read_retry_delay(attempts: u8) -> Option<f64> {
+    READ_RETRY_DELAYS.get(usize::from(attempts)).copied()
+}
+/// Errors that another identical read can clear; sign-in and ledger problems need the user.
+fn read_retryable(error: &str) -> bool {
+    !(error.contains("ledger_recovery_required")
+        || matches!(error, "matrix_oauth_sign_in_required" | "matrix_authorization_required" | "matrix_sign_in_required"
+            | "sign_in_required" | "native_resume_missing" | "native_resume_revoked" | "device_authorization_required"
+            | "configuration_authority_changed" | "configuration_authority_invalidated"))
+}
+fn agent_empty_message(loaded: bool, loading: bool, retrying: bool) -> &'static str {
     if loading { "Loading your Agents…" }
+    else if !loaded && retrying { "Your Agent list could not be loaded. Retrying automatically…" }
     else if !loaded { "Your Agent list could not be loaded. Refresh to retry." }
     else { "No Agents yet. Create an Agent, then configure this device and add it to Rooms." }
 }
@@ -1149,6 +1177,8 @@ pub struct HagencyPanel {
     #[rust] wanted_run: Option<(String,String)>,
     #[rust] direct_timer: Timer,
     #[rust] direct_retry: Option<(String,String,u8)>,
+    #[rust] read_retry_timer: Timer,
+    #[rust] read_retry: Option<ReadRetry>,
     #[rust] direct_encrypting: Option<String>,
     #[rust] direct_encrypted: HashSet<String>,
     #[rust] approval_timer: Timer,
@@ -1225,6 +1255,7 @@ impl HagencyPanel {
         self.detail_scroll_key.clear();self.view.view(cx,ids!(details_scroll)).set_scroll_pos(cx,dvec2(0.0,0.0));
     }
     fn enter_detail(&mut self,cx:&mut Cx,kind:&str,id:&str) {
+        self.cancel_read_retry(cx);
         let key=format!("{}:{kind}:{id}",self.identity);
         if self.detail_scroll_key!=key {
             self.view.view(cx,ids!(details_scroll)).set_scroll_pos(cx,dvec2(0.0,0.0));self.detail_scroll_key=key;
@@ -1382,11 +1413,70 @@ impl HagencyPanel {
         // already have side effects. Only stop accepting its old UI response.
         self.request = nonce();
         self.policy_saving = None;
+        let (agents, runtime) = (self.agents_loading, self.runtime_resources_loading);
         self.agents_loading = false;
         if self.runtime_resources_loading {self.runtime_resources_loading=false;self.runtime_resources_checked=false;}
         self.set_busy(cx, false);
         self.status(cx, crate::i18n::tr(user_error("management_request_unavailable")));
+        if agents { self.schedule_read_retry(cx, ReadRetryKind::Agents); }
+        else if runtime && let Some(agent) = self.agent(cx) { self.schedule_read_retry(cx, ReadRetryKind::RuntimeResources(agent)); }
+        self.sync_navigation(cx);
+        self.view.redraw(cx);
         true
+    }
+    fn cancel_read_retry(&mut self, cx: &mut Cx) {
+        cx.stop_timer(self.read_retry_timer);
+        self.read_retry_timer = Timer::default();
+        self.read_retry = None;
+    }
+    /// Stops a pending retry of the Agent list (`agents`) or of model resources.
+    fn finish_read_retry(&mut self, cx: &mut Cx, agents: bool) {
+        if self.read_retry.as_ref().is_some_and(|r| matches!(r.kind, ReadRetryKind::Agents) == agents) {
+            self.cancel_read_retry(cx);
+        }
+    }
+    fn read_retrying(&self, agents: bool) -> bool {
+        self.read_retry.as_ref().is_some_and(|r| r.identity == self.identity && matches!(r.kind, ReadRetryKind::Agents) == agents)
+    }
+    /// Schedules the next bounded retry of a failed read; false once they are spent.
+    fn schedule_read_retry(&mut self, cx: &mut Cx, kind: ReadRetryKind) -> bool {
+        let attempts = self.read_retry.as_ref().filter(|r| r.identity == self.identity && r.kind == kind).map_or(0, |r| r.attempts);
+        cx.stop_timer(self.read_retry_timer);
+        self.read_retry_timer = Timer::default();
+        let Some(delay) = read_retry_delay(attempts) else {
+            self.read_retry = None;
+            return false;
+        };
+        self.read_retry = Some(ReadRetry { identity: self.identity.clone(), kind, attempts: attempts + 1 });
+        self.read_retry_timer = cx.start_timeout(delay);
+        true
+    }
+    /// The retry's time came: read again only if the same account still shows it.
+    fn run_read_retry(&mut self, cx: &mut Cx) {
+        let Some(retry) = self.read_retry.clone() else { return; };
+        if retry.identity != self.identity {
+            self.cancel_read_retry(cx);
+            self.sync_navigation(cx);
+            self.view.redraw(cx);
+            return;
+        }
+        if self.busy { self.read_retry_timer = cx.start_timeout(2.0); return; }
+        match retry.kind {
+            ReadRetryKind::Agents if self.page == Page::Agents => self.run(cx, Target::Agents, Command::Agents),
+            ReadRetryKind::RuntimeResources(agent)
+                if self.agent(cx).as_deref() == Some(agent.as_str())
+                    && self.view.view(cx, ids!(runtime_section)).visible()
+                    && self.local_agent(cx) => {
+                self.load_runtime_resources(cx);
+                if !self.busy { self.runtime_resources_loading = false; }
+            }
+            _ => {}
+        }
+        if !self.busy {
+            self.cancel_read_retry(cx);
+            self.sync_navigation(cx);
+            self.view.redraw(cx);
+        }
     }
     fn cancel_direct_retry(&mut self, cx:&mut Cx) {
         cx.stop_timer(self.direct_timer);
@@ -2140,7 +2230,7 @@ impl HagencyPanel {
             && !self.credential_ref.is_empty() && string(profile,"credential_ref") == self.selected_credential(cx)
             && (string(profile,"reasoning_effort").is_empty() || self.runtime_efforts.iter().any(|e|e==string(profile,"reasoning_effort")))
             && !self.input(cx,ids!(workspace)).is_empty() && string(profile,"workspace_root") == self.input(cx,ids!(workspace));
-        let reason=if self.runtime_resources_loading {"Checking the saved model and connected local account…"} else if self.view.view(cx,ids!(runtime_section)).visible() && !self.runtime_resources_checked {"Model resources could not be verified. Refresh this Service page to retry."} else if !assigned_here {"Assign this Agent to this device in Agent and device."} else if !self.provider_authenticated {"Connect your account in Model & resources."} else if !model_ready || self.runtime_efforts.is_empty() {"Save a model in Model & resources. A private workspace is created automatically."} else {"Ready to start. Actual usage is charged after each task."};
+        let reason=if self.runtime_resources_loading {"Checking the saved model and connected local account…"} else if self.view.view(cx,ids!(runtime_section)).visible() && !self.runtime_resources_checked {if self.read_retrying(false) {"Model resources could not be verified. Retrying automatically…"} else {"Model resources could not be verified. Refresh this Service page to retry."}} else if !assigned_here {"Assign this Agent to this device in Agent and device."} else if !self.provider_authenticated {"Connect your account in Model & resources."} else if !model_ready || self.runtime_efforts.is_empty() {"Save a model in Model & resources. A private workspace is created automatically."} else {"Ready to start. Actual usage is charged after each task."};
         self.view.label(cx,ids!(start_requirements)).set_text(cx,crate::i18n::tr(reason));
         let start_ready=self.provider_authenticated && model_ready && !self.runtime_efforts.is_empty() && !self.runtime_resources_loading && self.runtime_resources_checked;
         self.view.button(cx,ids!(service_toggle)).set_enabled(cx, assigned_here && no_host.is_none() && runtime_known && !self.busy && (self.runtime_room_active || start_ready));
@@ -2377,6 +2467,7 @@ impl HagencyPanel {
             return false;
         }
         self.cancel_direct_retry(cx);
+        self.cancel_read_retry(cx);
         self.wanted_project = None;
         self.wanted_project_section = None;
         self.wanted_agent = None;
@@ -2873,6 +2964,7 @@ impl HagencyPanel {
                 }
             }
             Target::Agents => {
+                self.finish_read_retry(cx, true);
                 self.read_local_host();
                 self.agents_loaded = true;
                 self.agents_loading = false;
@@ -3256,6 +3348,7 @@ impl HagencyPanel {
                 self.render_models(cx);
                 self.runtime_resources_checked = true;
                 self.runtime_resources_loading = false;
+                self.finish_read_retry(cx, false);
                 if runtime_check {
                     self.local(cx,Target::Runtime,LocalAction::AgentServiceStatus,None);
                 }
@@ -3783,6 +3876,7 @@ impl Widget for HagencyPanel {
         }
         let Ok(service) = Service::for_current() else {
             self.cancel_direct_retry(cx);
+            self.cancel_read_retry(cx);
             self.cancel_read_wait(cx);
             self.active = false;
             self.request = nonce();
@@ -3798,6 +3892,7 @@ impl Widget for HagencyPanel {
         };
         if service.identity() != self.identity {
             self.cancel_direct_retry(cx);
+            self.cancel_read_retry(cx);
             self.cancel_read_wait(cx);
             self.active = false;
             self.busy = false;
@@ -3832,6 +3927,11 @@ impl Widget for HagencyPanel {
         }
         if self.read_timer.is_event(event).is_some() {
             self.expire_read_wait(cx, std::time::Instant::now());
+            return;
+        }
+        if self.read_retry_timer.is_event(event).is_some() {
+            self.read_retry_timer = Timer::default();
+            self.run_read_retry(cx);
             return;
         }
         if self.direct_timer.is_event(event).is_some() {
@@ -4038,7 +4138,26 @@ impl Widget for HagencyPanel {
                             self.view.label(cx,ids!(approval_feedback)).set_text(cx,crate::i18n::tr("Decision delivery is unconfirmed. Refresh status; do not resubmit this request."));
                             self.refresh_approvals(cx);
                         }
-                        if self.runtime_resources_loading && matches!(done.target, Target::Policy | Target::ProviderModels) {self.runtime_resources_loading=false;self.runtime_resources_checked=false;}
+                        if self.runtime_resources_loading && matches!(done.target, Target::Policy | Target::ProviderModels) {
+                            self.runtime_resources_loading=false;self.runtime_resources_checked=false;
+                            // Only the read-only resource check is repeated, never a save.
+                            if read_retryable(error) && let Some(agent) = self.agent(cx) {
+                                self.schedule_read_retry(cx, ReadRetryKind::RuntimeResources(agent));
+                            } else {
+                                self.finish_read_retry(cx, false);
+                            }
+                            self.sync_navigation(cx);
+                            self.view.redraw(cx);
+                        }
+                        if matches!(done.target, Target::Agents) {
+                            if read_retryable(error) {
+                                self.schedule_read_retry(cx, ReadRetryKind::Agents);
+                            } else {
+                                self.finish_read_retry(cx, true);
+                            }
+                            self.sync_navigation(cx);
+                            self.view.redraw(cx);
+                        }
                         let reauthenticate = matches!(
                             error.as_str(),
                             "matrix_oauth_sign_in_required"
@@ -4123,6 +4242,7 @@ impl Widget for HagencyPanel {
             return;
         }
         if self.view.button(cx, ids!(new_item)).clicked(actions) {
+            self.cancel_read_retry(cx);
             self.reset_detail_scroll(cx);
             self.list_page(cx);
             if self.page == Page::Projects {
@@ -4362,6 +4482,7 @@ impl Widget for HagencyPanel {
             (ids!(runtime_tab), ids!(runtime_section)),
         ] {
             if self.view.button(cx, id).clicked(actions) {
+                self.cancel_read_retry(cx);
                 self.section(cx, section);
                 if section == ids!(runtime_section) {self.load_runtime_resources(cx); return;}
                 if section == ids!(policy_section) || section == ids!(model_section) {
@@ -4428,6 +4549,7 @@ impl Widget for HagencyPanel {
         }
         if self.view.button(cx,ids!(configuration_refresh)).clicked(actions) {self.load_configuration(cx);return;}
         if self.view.button(cx, ids!(refresh)).clicked(actions) {
+            self.cancel_read_retry(cx);
             if self.page == Page::Projects {
                 self.run(cx, Target::Journal, Command::Creations);
             } else {
@@ -5000,6 +5122,7 @@ impl Widget for HagencyPanel {
             return;
         }
         if self.view.button(cx, ids!(runtime_check)).clicked(actions) {
+            self.cancel_read_retry(cx);
             self.load_runtime_resources(cx);
             return;
         }
@@ -5125,7 +5248,7 @@ impl Widget for HagencyPanel {
                             } else if !self.agents.is_empty() && self.agent_device_filter == 3 {
                                 "No retired Agents."
                             } else {
-                                agent_empty_message(self.agents_loaded, self.agents_loading)
+                                agent_empty_message(self.agents_loaded, self.agents_loading, self.read_retrying(true))
                             }),
                         );
                     }
@@ -5202,6 +5325,7 @@ impl HagencyPanelRef {
             return;
         };
         panel.cancel_direct_retry(cx);
+        panel.cancel_read_retry(cx);
         panel.cancel_read_wait(cx);
         if matches!(action,HagencyAction::AgentRun {..}|HagencyAction::OpenAgent {..}|HagencyAction::NewAgent {..}|HagencyAction::NewProject) {panel.reset_detail_scroll(cx);}
         panel.wanted_run=None;
@@ -6508,6 +6632,64 @@ mod tests {
         assert!(panel.view.button(&mut cx, ids!(disconnect_provider)).visible());
         assert!(!panel.busy, "registration tests contain no SDK account or executable model request");
     }
+    fn service_read_retry_fixture(cx: &mut Cx) -> HagencyPanel {
+        let mut panel = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm); crate::app::register_widgets(vm);
+            let value = script_eval!(vm, {mod.widgets.HagencyPanel {}});
+            HagencyPanel::script_from_value(vm, value)
+        });
+        panel.page = Page::Agents;
+        panel.identity = "same-account".into();
+        panel.agents = vec![json!({"id":"exact-agent"})];
+        panel.labels(cx, ids!(agents), "Select my Agent", &panel.agents.clone(), "id");
+        panel.view.drop_down(cx, ids!(agents)).set_selected_item(cx, 1);
+        panel.section(cx, ids!(runtime_section));
+        local_device_fixture(&mut panel, "exact-agent");
+        panel
+    }
+    #[test]
+    fn service_read_timeout_immediately_draws_retry_and_exhaustion_labels() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut panel = service_read_retry_fixture(&mut cx);
+        panel.active = true;
+        let command = Command::Local {
+            agent_id: "exact-agent".into(), action: LocalAction::AgentModel,
+            input: None, binding_id: None, requester: None,
+        };
+        for attempts in 0..=5 {
+            panel.busy = true;
+            panel.runtime_resources_loading = true;
+            panel.request = nonce();
+            panel.arm_read_wait(&mut cx, &command);
+            let deadline = panel.read_wait.as_ref().unwrap().deadline;
+            assert!(panel.expire_read_wait(&mut cx, deadline));
+            let retrying = read_retry_delay(attempts).is_some();
+            assert_eq!(panel.read_retrying(false), retrying);
+            assert_eq!(panel.read_retry_timer.is_empty(), !retrying);
+            let expected = if retrying {
+                "Model resources could not be verified. Retrying automatically…"
+            } else {
+                "Model resources could not be verified. Refresh this Service page to retry."
+            };
+            assert_eq!(panel.view.label(&mut cx, ids!(start_requirements)).text(), crate::i18n::tr(expected));
+        }
+    }
+    #[test]
+    fn service_read_retry_clears_state_when_request_is_not_dispatched() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut panel = service_read_retry_fixture(&mut cx);
+        panel.active = false;
+        assert!(panel.local_agent(&mut cx));
+        assert!(panel.schedule_read_retry(&mut cx, ReadRetryKind::RuntimeResources("exact-agent".into())));
+        panel.sync_navigation(&mut cx);
+        assert_eq!(panel.view.label(&mut cx, ids!(start_requirements)).text(),
+            crate::i18n::tr("Model resources could not be verified. Retrying automatically…"));
+        panel.run_read_retry(&mut cx);
+        assert!(!panel.busy && !panel.runtime_resources_loading);
+        assert!(panel.read_retry.is_none() && panel.read_retry_timer.is_empty());
+        assert_eq!(panel.view.label(&mut cx, ids!(start_requirements)).text(),
+            crate::i18n::tr("Model resources could not be verified. Refresh this Service page to retry."));
+    }
     #[tokio::test]
     async fn management_wait_expires_at_45_seconds_without_cancelling_original_work() {
         let mut cx = Cx::new(Box::new(|_, _| {}));
@@ -6640,14 +6822,36 @@ mod tests {
             let panel = HagencyPanel::script_from_value(vm, value);
             assert!(vm.take_errors().is_empty()); panel
         });
-        assert!(!agent_empty_message(panel.agents_loaded, panel.agents_loading).contains("No Agents"));
+        assert!(!agent_empty_message(panel.agents_loaded, panel.agents_loading, false).contains("No Agents"));
         panel.agents_loading = true;
-        assert_eq!(agent_empty_message(panel.agents_loaded, panel.agents_loading), "Loading your Agents…");
+        assert_eq!(agent_empty_message(panel.agents_loaded, panel.agents_loading, false), "Loading your Agents…");
         // A failed load stops the spinner without declaring the account empty.
         panel.agents_loading = false;
-        assert!(agent_empty_message(panel.agents_loaded, panel.agents_loading).contains("could not be loaded"));
+        assert!(agent_empty_message(panel.agents_loaded, panel.agents_loading, false).contains("could not be loaded"));
+        // A failed read-only load is read again on its own, with a bounded back-off.
+        assert_eq!((0..6).map(read_retry_delay).collect::<Vec<_>>(), vec![Some(2.0), Some(4.0), Some(8.0), Some(16.0), Some(30.0), None]);
+        assert!(read_retryable("server_unavailable") && read_retryable("management_request_unavailable"));
+        assert!(!read_retryable("matrix_sign_in_required") && !read_retryable("owner_ledger_recovery_required"));
+        for attempt in 1..=5 {
+            assert!(panel.schedule_read_retry(&mut cx, ReadRetryKind::Agents));
+            assert_eq!(panel.read_retry.as_ref().map(|r| r.attempts), Some(attempt));
+        }
+        assert!(panel.read_retrying(true) && !panel.read_retrying(false));
+        assert_eq!(agent_empty_message(panel.agents_loaded, panel.agents_loading, panel.read_retrying(true)), "Your Agent list could not be loaded. Retrying automatically…");
+        assert!(!panel.schedule_read_retry(&mut cx, ReadRetryKind::Agents), "the retries are bounded");
+        assert!(panel.read_retry.is_none() && !panel.read_retrying(true));
+        assert!(agent_empty_message(panel.agents_loaded, panel.agents_loading, panel.read_retrying(true)).ends_with("Refresh to retry."));
+        // A model-resource retry is counted on its own and is not ended by the list.
+        assert!(panel.schedule_read_retry(&mut cx, ReadRetryKind::RuntimeResources("agent_a".into())));
+        panel.finish_read_retry(&mut cx, true);
+        assert!(panel.read_retrying(false));
+        panel.finish_read_retry(&mut cx, false);
+        assert!(panel.read_retry.is_none());
+        // A successful list read ends its pending retry.
+        assert!(panel.schedule_read_retry(&mut cx, ReadRetryKind::Agents));
         panel.apply(&mut cx, Target::Agents, &json!({"agents":[], "projects":[]}));
-        assert!(agent_empty_message(panel.agents_loaded, panel.agents_loading).starts_with("No Agents yet"));
+        assert!(panel.read_retry.is_none());
+        assert!(agent_empty_message(panel.agents_loaded, panel.agents_loading, false).starts_with("No Agents yet"));
         panel.create_room = true; panel.creation_source(&mut cx);
         assert_eq!(panel.view.text_input(&mut cx, ids!(creation_name)).empty_text(), "Room name");
         panel.create_room = false; panel.creation_source(&mut cx);
