@@ -1552,3 +1552,16 @@ async fn reauthorized_device_refuses_non_terminal_old_device_grant_journal_and_s
     );
     f.stop().await;
 }
+
+#[tokio::test]
+async fn pool_window_expiry_is_distinct_from_an_account_change() {
+    let f = Fixture::new().await;
+    let cookie = f.service.cookie().await.unwrap();
+    let mut io = f.service.io(&cookie, Permission::ConsentGrants).await.unwrap();
+    io.check_window().unwrap();
+    io.host_gate = Some(Arc::new(|| false));
+    assert_eq!(io.check_window().unwrap_err().code, "management_scope_changed");
+    io.host_gate = None;
+    io.deadline = Instant::now();
+    assert_eq!(io.check_current().await.unwrap_err().code, "native_confirmation_expired");
+}

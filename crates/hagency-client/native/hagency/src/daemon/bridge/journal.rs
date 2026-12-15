@@ -257,11 +257,13 @@ mod tests {
             ("successor", OwnerOperation::PrepareSuccessor, "management_scope_changed", true),
             ("successor-access", OwnerOperation::PrepareSuccessor, "management_access_required", true),
             ("successor-unknown", OwnerOperation::PrepareSuccessor, "management_outcome_unknown", false),
+            ("expired", OwnerOperation::PrepareSuccessor, "native_confirmation_expired", true),
+            ("confirm-expired", OwnerOperation::ConfirmGrant, "native_confirmation_expired", false),
             ("confirm", OwnerOperation::ConfirmGrant, "management_access_required", false),
             ("unknown", OwnerOperation::PrepareGrant, "management_outcome_unknown", false),
         ] {
             assert!(matches!(journal.admit(id, "scope").unwrap(), Admission::New));
-            let status = if code == "management_outcome_unknown" { 409 } else { 401 };
+            let status = if matches!(code, "management_outcome_unknown" | "native_confirmation_expired") { 409 } else { 401 };
             journal.finish(id, &Err(Failure { status, code: code.into(), terminal: false })).unwrap();
             let result = journal.admit_with(id, "scope", |f| operation.settled_prepare_denial(f)).unwrap();
             if terminal {

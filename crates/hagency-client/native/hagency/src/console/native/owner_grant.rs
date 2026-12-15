@@ -146,10 +146,17 @@ impl NativeIo<'_> {
             })
         }
     }
-    async fn check_current(&self) -> Result<(), NativeError> {
-        if Instant::now() >= self.deadline || !(self.gate())() {
+    fn check_window(&self) -> Result<(), NativeError> {
+        if Instant::now() >= self.deadline {
+            return Err(failure(409, "native_confirmation_expired"));
+        }
+        if !(self.gate())() {
             return Err(failure(401, "management_scope_changed"));
         }
+        Ok(())
+    }
+    async fn check_current(&self) -> Result<(), NativeError> {
+        self.check_window()?;
         // The manager verifies the SDK source for this exact cookie. Keep the
         // original token, account, device and local-session fences on both sides.
         self.matrix.check_local().await.map_err(|e| failure(e.status, &e.code))?;
@@ -165,12 +172,10 @@ impl NativeIo<'_> {
             .authorize(&context, Permission::ReadResources)
             .map_err(storage)?;
         if DeviceIdentity::from(&device) != DeviceIdentity::from(&self.device)
-            || Instant::now() >= self.deadline
-            || !(self.gate())()
         {
             return Err(failure(401, "management_scope_changed"));
         }
-        Ok(())
+        self.check_window()
     }
     fn accepts(&self, binding: &Binding, registry: &OwnerResourceRegistry) -> bool {
         binding.registry_id == registry.id()
