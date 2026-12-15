@@ -286,7 +286,8 @@ async fn login(
             } else { None };
             let (client, client_session) = if let Some(stored) = existing.as_ref() {
                 let session = stored.client_session.clone();
-                let client = base_client_builder(&persistence::resolve_db_path(session.db_path.clone()), &session.passphrase)
+                let db_path = persistence::existing_device_store(session.db_path.clone()).await?;
+                let client = base_client_builder(&db_path, &session.passphrase)
                     .homeserver_url(&session.homeserver)
                     .sliding_sync_version_builder(VersionBuilder::DiscoverNative)
                     .build().await?;
