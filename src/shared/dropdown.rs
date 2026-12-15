@@ -130,3 +130,18 @@ script_mod! {
         }
     }
 }
+
+/// Popup menus draw in the window overlay, where Fill cannot see the field's parent.
+pub(crate) fn fit_agent_menu(cx: &mut Cx, mut picker: DropDownRef, last_width: &mut f64) {
+    let width = picker.area().rect(cx).size.x;
+    if width <= 0.0 || width == *last_width {
+        return;
+    }
+    script_apply_eval!(cx, picker, {
+        popup_menu: mod.widgets.RobrixSettingsPopupMenu {
+            width: #(width)
+            menu_item: mod.widgets.RobrixSettingsPopupMenuItem {height: 36}
+        }
+    });
+    *last_width = width;
+}

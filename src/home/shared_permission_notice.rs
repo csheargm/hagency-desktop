@@ -463,8 +463,10 @@ script_mod! {
             session := Button {width: Fill text: #(crate::i18n::tr("Always approve for this session")) i18n_text: "Always approve for this session"}
             deny := Button {width: Fill text: #(crate::i18n::tr("Deny")) i18n_text: "Deny"}
         }
-        dismiss_unknown := Button {visible:false text:#(crate::i18n::tr("Dismiss")) i18n_text:"Dismiss"}
-        execution_review := Button {visible:false width:Fill text:#(crate::i18n::tr("Review original task records")) i18n_text:"Review original task records"}
+        review_actions := View {visible: false width: Fill height: Fit flow: Flow.Right{wrap: true} spacing: 8
+            execution_review := Button {visible:false width:Fit height:36 text:#(crate::i18n::tr("Review original task records")) i18n_text:"Review original task records"}
+            dismiss_unknown := Button {visible:false width:Fit height:36 text:#(crate::i18n::tr("Dismiss")) i18n_text:"Dismiss"}
+        }
         execution_resend := Button {visible:false width:Fill text:#(crate::i18n::tr("Send again")) i18n_text:"Send again"}
         recovery := View {width: Fill height: Fit flow: Down spacing: 6 visible: false
             recovery_hint := Label {width: Fill height: Fit flow: Flow.Right{wrap: true} draw_text.color: mod.widgets.RINX_MUTED}
@@ -723,6 +725,7 @@ impl SharedPermissionNotice {
         let dismiss=self.rows.is_empty() && !self.shows_error() && self.execution_source.as_ref().and_then(Self::unknown_key).is_some();
         self.view.widget(cx,ids!(dismiss_unknown)).set_visible(cx,dismiss);
         let review=self.review()==Some(Review::Offered);
+        self.view.widget(cx,ids!(review_actions)).set_visible(cx,review || dismiss);
         self.view.widget(cx,ids!(execution_review)).set_visible(cx,review);
         self.view.button(cx,ids!(execution_review)).set_enabled(cx,self.active && !self.loading);
         // Offered with the run's state only: a waiting request or a failed

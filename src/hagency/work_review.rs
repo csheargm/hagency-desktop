@@ -252,7 +252,11 @@ script_mod! {
         ScrollYView {width: Fill height: Fill flow: Down spacing: 12
             source := Label {width: Fill height: Fit flow: Flow.Right{wrap:true} draw_text.color:mod.widgets.RINX_MUTED}
             status := Label {width: Fill height: Fit flow: Flow.Right{wrap:true} draw_text.color:mod.widgets.RINX_MUTED}
-            groups := DropDown {width: Fill labels:[]}
+            groups := RobrixSettingsDropDown {
+                width: Fill height: 40 margin: 0 labels: []
+                popup_menu_position: PopupMenuPosition.BelowInput
+                popup_max_height: 288.0
+            }
             show_group := Button {width: Fill text:#(crate::i18n::tr("Read selected Agent history")) i18n_text:"Read selected Agent history"}
             entries := Label {width: Fill height: Fit flow: Flow.Right{wrap:true} draw_text.color:mod.widgets.RINX_INK}
         }
@@ -274,6 +278,8 @@ pub struct WorkReview {
     query: Option<Query>,
     #[rust]
     groups: Vec<Value>,
+    #[rust]
+    group_menu_width: f64,
     #[rust]
     groups_after: Option<String>,
     #[rust]
@@ -497,6 +503,10 @@ impl Widget for WorkReview {
                 );
                 cx.action(WorkReviewAction::Close);
             }
+        }
+        if self.context.is_some() && !self.groups.is_empty() {
+            let picker = self.view.drop_down(cx, ids!(groups));
+            crate::shared::dropdown::fit_agent_menu(cx, picker, &mut self.group_menu_width);
         }
         self.view.handle_event(cx, event, scope);
     }

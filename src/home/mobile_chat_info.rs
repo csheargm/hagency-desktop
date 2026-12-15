@@ -180,7 +180,8 @@ script_mod! {
                     draw_bg.border_radius: 4
                     popup_menu_position: PopupMenuPosition.BelowInput
                     draw_text.text_style: theme.font_regular{font_size: (12 * mod.widgets.RINX_TEXT_SCALE)}
-                    popup_menu: RobrixSettingsPopupMenu {width: 400 menu_item: RobrixSettingsPopupMenuItem {height: 36}}}
+                    popup_max_height: 288.0
+                }
                 ModalBody {margin: Inset{top: 12}
                     text: #(crate::i18n::tr("Only available Agents are listed. If a pool Agent is missing, check its resource authorization in Agent → My Agents."))
                     i18n_text: "Only available Agents are listed. If a pool Agent is missing, check its resource authorization in Agent → My Agents."
@@ -590,6 +591,7 @@ pub struct MobileChatInfo {
     #[rust] agents: Vec<serde_json::Value>,
     #[rust] agent_command: Option<(String, String)>,
     #[rust] agent_picker_open: bool,
+    #[rust] agent_menu_width: f64,
     #[rust] services_open: bool,
     #[rust] services_busy: bool,
     #[rust] services_request: u64,
@@ -1211,6 +1213,8 @@ impl Widget for MobileChatInfo {
         }
         // Let the overlay consume input before the underlying members panel.
         if self.agent_picker_open && !matches!(event, Event::Actions(_) | Event::Signal) {
+            let picker = self.view.drop_down(cx, ids!(my_agents));
+            crate::shared::dropdown::fit_agent_menu(cx, picker, &mut self.agent_menu_width);
             self.view.modal(cx, ids!(agent_picker_modal)).handle_event(cx, event, scope);
         } else {
             self.view.handle_event(cx, event, scope);

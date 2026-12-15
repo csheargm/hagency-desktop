@@ -9235,6 +9235,7 @@ mod desktop_information_columns_tests {
         render(&mut cx, &mut screen);
         let rect = dropdown.area().rect(&cx);
         assert!(rect.size.x > 100.0, "the real picker must be open");
+        let field = rect;
         let point = rect.pos + rect.size * 0.5;
         assert!(!screen.is_over_desktop_chat_info(&mut cx, &Event::MouseDown(MouseDownEvent {
             abs: point, button: MouseButton::PRIMARY, window_id: WindowId(0,0),
@@ -9246,6 +9247,9 @@ mod desktop_information_columns_tests {
         dropdown.borrow().unwrap().children(&mut |id, item| {if id == LiveId(1) {agent_item = item;}});
         let rect = agent_item.area().rect(&cx);
         assert!(rect.size.x > 100.0, "the eligible Agent must appear in the popup");
+        // The menu has four logical pixels of padding on each side.
+        assert!((rect.pos.x - field.pos.x - 4.0).abs() < 1.0, "{field:?} {rect:?}");
+        assert!((field.size.x - rect.size.x - 8.0).abs() < 1.0, "{field:?} {rect:?}");
         click(&mut cx, &mut screen, rect.pos + rect.size * 0.5);
         assert_eq!(dropdown.selected_item(), 1, "the timeline must not consume the Agent selection");
         // Escape dismisses the modal even when its dropdown is still open.
