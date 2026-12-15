@@ -99,14 +99,53 @@ impl SharedCallSink {
             self.usage_unaccounted = true;
         }
         self.sequence = self.sequence.saturating_add(1);
-        self.terminal = Some(match stop_reason {
-            StopReason::EndTurn | StopReason::MaxTokens | StopReason::MaxTurnRequests => {
-                TurnResult::Completed
-            }
-            StopReason::Cancelled => TurnResult::Interrupted,
-            StopReason::Refusal => TurnResult::Failed,
-        });
+        self.terminal = Some(terminal_result(stop_reason, text));
         self.append_text(text);
         self.persist(false).await
+    }
+}
+
+fn terminal_result(stop: StopReason, text: &str) -> TurnResult {
+    match stop {
+        // A provider can end on a tool call or its token limit. Its final
+        // usage is still evidence even when there is no deliverable reply.
+        StopReason::EndTurn | StopReason::MaxTokens | StopReason::MaxTurnRequests
+            if text.is_empty() =>
+        {
+            TurnResult::Unknown
+        }
+        StopReason::EndTurn | StopReason::MaxTokens | StopReason::MaxTurnRequests => {
+            TurnResult::Completed
+        }
+        StopReason::Cancelled => TurnResult::Interrupted,
+        StopReason::Refusal => TurnResult::Failed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_usage_can_be_recorded_without_fabricating_an_answer() {
+        for stop in [
+            StopReason::EndTurn,
+            StopReason::MaxTokens,
+            StopReason::MaxTurnRequests,
+        ] {
+            assert!(matches!(terminal_result(stop, ""), TurnResult::Unknown));
+            assert!(matches!(
+                terminal_result(stop, "done"),
+                TurnResult::Completed
+            ));
+        }
+        assert!(matches!(
+            terminal_result(StopReason::Cancelled, ""),
+            TurnResult::Interrupted
+        ));
+        assert!(matches!(
+            terminal_result(StopReason::Refusal, ""),
+            TurnResult::Failed
+        ));
     }
 }
