@@ -15,6 +15,8 @@ fn activation_failure_code(code: &str) -> &'static str {
     match code {
         "current_profile_required" => "current_profile_required",
         "current_profile_initializer_unavailable" => "current_profile_initializer_unavailable",
+        "owner_resource_registry_busy" => "owner_resource_registry_busy",
+        "native_owner_root_busy" => "native_owner_root_busy",
         "current_profile_scope_changed" => "current_profile_scope_changed",
         "current_profile_outcome_unknown" => "current_profile_outcome_unknown",
         "current_profile_not_started" => "current_profile_not_started",
@@ -59,8 +61,13 @@ impl Service {
         if !selection.matches_host(self.root()?, &self.0.origin, &self.0.owner) {
             return Err("current_profile_scope_changed".into());
         }
-        let _native = self.0.native.lock().await;
+        let native = self.0.native.lock().await;
         self.check()?;
+        if self.daemon_home()?.is_some() {
+            drop(native);
+            drop(selection);
+            return self.remote_client().await?.map(|_| ()).ok_or("daemon_owner_assignment_changed".into());
+        }
         self.local_management_only()?;
         *self
             .0
@@ -334,10 +341,16 @@ impl Service {
                 .and_then(|v| v);
             *task = ActivationTask::Complete(result);
         }
-        match task {
+        let result = match task {
             ActivationTask::Complete(value) => value.clone(),
             _ => Err("current_profile_not_started".into()),
+        };
+        if result.as_ref().is_err_and(|code| matches!(code.as_str(), "owner_resource_registry_busy" | "native_owner_root_busy")) {
+            // The writer lock refused entry before initialization. A fresh
+            // device review can proceed once the current writer releases it.
+            *task = ActivationTask::Empty;
         }
+        result
     }
     #[cfg(feature = "resource-adoption")]
     pub(crate) async fn recover_activation_task(
@@ -367,6 +380,15 @@ impl Service {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn activation_lock_refusals_allow_a_fresh_device_review() {
+        for code in ["owner_resource_registry_busy", "native_owner_root_busy"] {
+            let mut task = ActivationTask::Complete(Err(code.into()));
+            assert_eq!(Service::await_activation(&mut task).await.err().unwrap(), code);
+            assert!(matches!(task, ActivationTask::Empty));
+        }
+    }
 
     #[tokio::test]
     async fn cancelled_activation_waiter_preserves_one_task_and_exact_result() {

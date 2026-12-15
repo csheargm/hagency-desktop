@@ -347,7 +347,14 @@ impl NativeOwner {
         let registry = tokio::task::spawn_blocking(|| activation_registry(false))
             .await
             .map_err(|_| error("current_profile_registry_unavailable"))?
-            .map_err(management::store_error)?;
+            .map_err(|store_error| {
+                let error = match store_error {
+                    hagency_store::Error::Locked => error("owner_resource_registry_busy"),
+                    error => management::store_error(error),
+                };
+                tracing::warn!(stage = "device_setup_registry_open", code = %error.code, "Device setup did not reach initialization");
+                error
+            })?;
         let profile = profile(&device)?;
         let digest=hagency_core::canonical::digest(&serde_json::json!({"kind":"current_profile","registry":registry.id(),"profile":profile}))
             .map_err(|_|error("current_profile_registry_unavailable"))?;

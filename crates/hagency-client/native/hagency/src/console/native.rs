@@ -508,6 +508,8 @@ impl NativeError {
         match self.code.as_str() {
             "management_capacity"
             | "management_unavailable"
+            | "owner_resource_registry_busy"
+            | "native_owner_root_busy"
             | "matrix_authorization_unavailable" => Said::NotAsked,
             "domain_writer_busy" if self.status == 503 => Said::NotAsked,
             // An execution step of this host's own Agents that reached no
@@ -1364,6 +1366,12 @@ struct Inner {
     managed_runtime: managed_runtime::Manager,
     shared_execution: shared_execution::Manager,
 }
+fn owner_host_error(error: crate::owner_host::Error) -> NativeError {
+    match error {
+        crate::owner_host::Error::AlreadyRunning => failure(409, "native_owner_root_busy"),
+        _ => failure(409, "native_owner_state_unavailable"),
+    }
+}
 impl Drop for Inner {
     fn drop(&mut self) {
         self.shared_execution.close();
@@ -1469,11 +1477,11 @@ impl NativeOwner {
                 .local_addr()
                 .map_err(|_| failure(503, "native_callback_unavailable"))?;
             let host = OwnerHost::open_native(state, address)
-                .map_err(|_| failure(409, "native_owner_state_unavailable"))?;
+                .map_err(owner_host_error)?;
             (host, Some(acceptor))
         } else {
             let host = OwnerHost::open_embedded(state)
-                .map_err(|_| failure(409, "native_owner_state_unavailable"))?;
+                .map_err(owner_host_error)?;
             (host, None)
         };
         let address = host.authority.clone();

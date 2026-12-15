@@ -61,7 +61,10 @@ fn prepare(path: &Path) -> Result<State, Error> {
     let lock = hagency_store::private::open(&path.join(LOCK), true)
         .or_else(|_| hagency_store::private::open(&path.join(LOCK), false))
         .map_err(|_| Error::State)?;
-    lock.try_lock().map_err(|_| Error::AlreadyRunning)?;
+    lock.try_lock().map_err(|error| match error {
+        std::fs::TryLockError::WouldBlock => Error::AlreadyRunning,
+        std::fs::TryLockError::Error(_) => Error::State,
+    })?;
     if has_marker {
         let bytes =
             hagency_store::private::read_secret(&path.join(MARKER)).map_err(|_| Error::State)?;

@@ -481,6 +481,24 @@ fn a_clock_ahead_tells_the_owner_to_set_the_clock_not_that_the_server_is_unreach
     let zh = card(HostingState::Offline, Some("execution_clock_ahead"), Locale::ZhHans).body;
     assert!(zh.contains("时钟") && zh.contains("自动设置日期与时间"), "{zh}");
 }
+#[test]
+fn owner_writer_contention_shows_waiting_for_hosting_handoff() {
+    for locale in [Locale::En, Locale::ZhHans] {
+        let mut state = fixtures::scenario("offline").unwrap();
+        state.locale = locale;
+        for code in ["native_owner_root_busy", "owner_resource_registry_busy"] {
+            for hosting in [HostingState::Starting, HostingState::Offline] {
+                let status = &mut state.snapshot.as_mut().unwrap().hosting;
+                status.state = hosting;
+                status.detail = Some(code.into());
+                let card = state.present(clock()).hosting.unwrap();
+                assert_eq!(card.title, tr(locale, Msg::StateOwnerHandoffTitle));
+                assert_eq!(card.body, tr(locale, Msg::StateOwnerHandoffBody));
+                assert_eq!(card.detail.as_deref(), Some(code));
+            }
+        }
+    }
+}
 
 #[test]
 fn refresh_keeps_content_and_shows_progress() {

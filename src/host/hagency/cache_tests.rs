@@ -106,7 +106,7 @@ async fn retired_host_cache_releases_profile_before_fresh_native_authorization()
     assert!(old.upgrade().is_some());
     assert_eq!(
         fixture.open_detached().await.err().unwrap().code,
-        "native_owner_state_unavailable"
+        "native_owner_root_busy"
     );
 
     // The production cache lookup drops that retired Arc before the host can
@@ -176,7 +176,7 @@ async fn failed_adoption_cache_eviction_releases_original_profile_before_recover
     drop(owner);
     assert_eq!(
         fixture.open_detached().await.err().unwrap().code,
-        "native_owner_state_unavailable"
+        "native_owner_root_busy"
     );
     host.evict_retired_setup_caches().unwrap();
     assert!(host.0.manager.lock().unwrap().is_none());
