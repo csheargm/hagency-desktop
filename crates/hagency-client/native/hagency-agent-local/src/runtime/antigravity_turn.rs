@@ -733,6 +733,23 @@ async fn serve_mcp(
     ))
 }
 
+#[cfg(test)]
+#[tokio::test]
+async fn agy_missing_send_id_reports_the_advertised_contract_before_dispatch() {
+    let state = Arc::new(Mutex::new(None));
+    let params = json!({"name":"send_file","arguments":{"path":"private-name.zip"}});
+    let result = call_room_tool(&state, RoomTools::history_and_files(), &params).await;
+    assert_eq!(result["isError"], true);
+    let text = result["content"][0]["text"].as_str().unwrap();
+    let error: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(error["error"], "invalid_room_tool_arguments");
+    assert_eq!(error["executed"], false);
+    assert_eq!(error["inputSchema"]["required"], json!(["call_id", "path"]));
+    assert!(!text.contains("private-name.zip"));
+    let hidden = call_room_tool(&state, RoomTools::history(), &params).await;
+    assert_eq!(hidden["content"][0]["text"], RoomReply::unavailable().text());
+}
+
 async fn call_room_tool(
     state: &Arc<Mutex<Option<ActiveRoomTurn>>>,
     tools: RoomTools,
@@ -747,8 +764,29 @@ async fn call_room_tool(
     let Some(name) = params["name"].as_str() else {
         return text_result(RoomReply::unavailable());
     };
-    let Ok(operation) = tools.parse(name, &params["arguments"]) else {
-        return text_result(RoomReply::unavailable());
+    let operation = match tools.parse(name, &params["arguments"]) {
+        Ok(operation) => operation,
+        Err(hagency_runtime::room_tools::Error::Malformed) => {
+            // Only an advertised tool can be malformed. Report the published
+            // contract without echoing input or allocating a delivery identity.
+            let Some(definition) = tools.definitions().into_iter().find(|d| d["name"] == name) else {
+                return text_result(RoomReply::unavailable());
+            };
+            let error = json!({
+                "error": "invalid_room_tool_arguments",
+                "executed": false,
+                "tool": name,
+                "description": definition["description"],
+                "inputSchema": definition["inputSchema"],
+            });
+            return json!({
+                "isError": true,
+                "content": [{"type": "text", "text": error.to_string()}]
+            });
+        }
+        Err(hagency_runtime::room_tools::Error::Unsupported) => {
+            return text_result(RoomReply::unavailable());
+        }
     };
     let admission = {
         let locked = state.lock().unwrap_or_else(|e| e.into_inner());
