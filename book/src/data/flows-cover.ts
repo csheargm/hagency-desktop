@@ -257,7 +257,7 @@ export const coverFlows: FlowViewDef[] = [
         title: b('Install & Pasion Sign-in', '安装并 Pasion 登录'),
         hint: b('Ch 03 · OAuth / PKCE', '第 03 章 · 一次浏览器授权'),
         summary: b('Install Desktop, enter your Hagency Server URL, sign in through Pasion and save your E2EE recovery key.', '安装客户端，输入 Hagency Server 地址完成 Pasion 授权并备份加密恢复密钥。'),
-        entry: b('Login screen → Continue → Sign in in browser', '登录页 → Continue → 浏览器授权'),
+        entry: b('Continue → Create an account or Continue with single sign-on', '继续 → 注册账号或使用单点登录继续'),
         linkSlug: '03-install-and-signin',
       },
       {

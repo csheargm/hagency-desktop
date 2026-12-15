@@ -27,12 +27,39 @@ function readPage(relPath) {
   return fs.readFileSync(full, 'utf8');
 }
 
-test('root redirect and all bilingual cover & 12 chapter routes are built', () => {
+test('root redirect, covers, quick starts and all 12 chapters are built in both languages', () => {
   readPage('index.html');
   for (const lang of locales) {
     readPage(path.join(lang, 'index.html'));
+    readPage(path.join(lang, 'quick-start', 'index.html'));
     for (const slug of chapters) {
       readPage(path.join(lang, slug, 'index.html'));
+    }
+  }
+});
+
+test('Quick Start leads from the cover to a copyable task with working section links', () => {
+  for (const lang of locales) {
+    const cover = readPage(path.join(lang, 'index.html'));
+    const guide = readPage(path.join(lang, 'quick-start', 'index.html'));
+    const other = lang === 'zh-cn' ? 'en' : 'zh-cn';
+    assert.ok(cover.match(/class="whatis-actions"[^>]*>\s*<a [^>]+href="[^"]*\/quick-start\/"/));
+    assert.ok(guide.includes(`/${other}/quick-start/"`));
+    assert.ok(guide.includes('https://github.com/hagency-org/hagency-desktop/releases'));
+    assert.ok(guide.includes('hagency-desktop-macos-arm64.dmg'));
+    assert.ok(guide.includes('hagency-desktop-windows-amd64.exe'));
+    assert.ok(guide.includes('data-language="text"'));
+    assert.ok(guide.includes('data-screenshot'));
+    const steps = lang === 'zh-cn'
+      ? ['注册账号', '提交给资源 owner', '启用消息响应', '小林周三前']
+      : ['Create an account', 'Submit to resource owner', 'Enable message responses', 'Sam will deliver'];
+    let pos = guide.indexOf('class="prose chapter-prose"');
+    for (const step of steps) {
+      pos = guide.indexOf(step, pos + 1);
+      assert.ok(pos >= 0, `Missing or out of order in ${lang}: ${step}`);
+    }
+    for (const [, hash] of guide.matchAll(/href="#([^"]+)"/g)) {
+      assert.ok(guide.includes(`id="${decodeURIComponent(hash)}"`), `Broken anchor in ${lang}: ${hash}`);
     }
   }
 });
@@ -57,7 +84,7 @@ test('all built HTML pages exclude private test hostnames, local user paths and 
     }
   }
   walk(distDir);
-  assert.ok(htmlFiles.length >= 27, `Expected at least 27 HTML pages, got ${htmlFiles.length}`);
+  assert.ok(htmlFiles.length >= 29, `Expected at least 29 HTML pages, got ${htmlFiles.length}`);
 
   for (const file of htmlFiles) {
     const content = fs.readFileSync(file, 'utf8');

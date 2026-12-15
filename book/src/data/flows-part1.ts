@@ -244,9 +244,9 @@ export const flowsPart1: Record<string, FlowViewDef[]> = {
           y: 20,
           color: 'teal',
           badge: b('03 · BROWSER OAUTH', '03 · 浏览器授权'),
-          title: b('Pasion Sign-in / Signup', 'Pasion 登录或创建账号'),
+          title: b('Pasion Sign-in / Signup', 'Pasion 登录或注册账号'),
           hint: b('PKCE → http://127.0.0.1 callback', '300 秒内完成回调 · 支持 Cancel'),
-          summary: b('Complete login (or Create account when prompt=create is advertised) in the system browser; callback activates both Matrix and management.', '在系统浏览器完成登录（服务器允许注册时支持「创建账号」），回调后同时打通 Matrix 与 Agent 管理。'),
+          summary: b('Choose Continue with single sign-on or, if available, Create an account. Approve access in the browser to use chats and Agents.', '选择「使用单点登录继续」或「注册账号」（需服务器开放注册）。在浏览器中完成授权后即可使用聊天和 Agent。'),
           bullets: [
             b('Cancel button aborts callback cleanly anytime', '授权未完成前可随时在客户端点 Cancel 取消'),
             b('One authorization establishes both chat and owner sessions', '无需复制 token 或二次登录 Matrix'),

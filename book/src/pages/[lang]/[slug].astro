@@ -2,6 +2,7 @@
 import { getCollection, render } from 'astro:content';
 import {
   bookMeta,
+  chapterTitle,
   formatChapter,
   links,
   parts,
@@ -36,7 +37,7 @@ const currentIndex = allChapters.findIndex(e => e.data.chapterSlug === entry.dat
 const prevChapter = currentIndex > 0 ? allChapters[currentIndex - 1] : null;
 const nextChapter = currentIndex < allChapters.length - 1 ? allChapters[currentIndex + 1] : null;
 
-const currentPart = parts.find(p => p.id === entry.data.part)!;
+const currentPart = parts.find(p => p.id === entry.data.part);
 const hasScreenshots = entry.data.screenshots.length > 0;
 const flowViews = chapterFlows[entry.data.chapterSlug];
 
@@ -51,19 +52,19 @@ const tocHeadings = [
 <BookLayout
   lang={lang}
   slug={entry.data.chapterSlug}
-  title={`${String(entry.data.chapter).padStart(2, '0')} · ${entry.data.title}`}
+  title={chapterTitle(entry.data)}
   description={entry.data.description}
 >
   <div class="book-shell book-shell-doc">
     <BookSidebar lang={lang} activeSlug={entry.data.chapterSlug} chapters={allChapters} />
 
     <article class="book-main">
-      <header class:list={['chapter-doc-header', currentPart.color]}>
+      <header class:list={['chapter-doc-header', currentPart?.color ?? 'teal']}>
         <div class="breadcrumb">
           <a href={url(lang)}>{t(bookMeta.shortTitle, lang)}</a>
           <span>/</span>
           <span style="color: var(--accent)">
-            PART {currentPart.number} · {t(currentPart.title, lang)} · {formatChapter(entry.data.chapter, lang)}
+            {currentPart && `PART ${currentPart.number} · ${t(currentPart.title, lang)} · `}{formatChapter(entry.data.chapter, lang)}
           </span>
         </div>
         <h1>{entry.data.title}</h1>
@@ -138,7 +139,7 @@ const tocHeadings = [
           <a class="pager-card prev" href={url(lang, prevChapter.data.chapterSlug)}>
             <span>← {t(ui.previousChapter, lang)}</span>
             <strong>
-              {String(prevChapter.data.chapter).padStart(2, '0')} · {prevChapter.data.title}
+              {chapterTitle(prevChapter.data)}
             </strong>
           </a>
         ) : (
@@ -149,7 +150,7 @@ const tocHeadings = [
           <a class="pager-card next" href={url(lang, nextChapter.data.chapterSlug)}>
             <span>{t(ui.nextChapter, lang)} →</span>
             <strong>
-              {String(nextChapter.data.chapter).padStart(2, '0')} · {nextChapter.data.title}
+              {chapterTitle(nextChapter.data)}
             </strong>
           </a>
         ) : (

@@ -2,6 +2,8 @@
 
 Bilingual Astro + ReactFlow (`@xyflow/react`) usage and deployment documentation for **Hagency Server** and **Hagency Desktop**, matching the visual language of [hagency-website](https://github.com/hagency-org/hagency-website) and grounded in real-world workflows verified on `v0.5.0-rc.22`.
 
+Start with the [入门手册](src/content/book/zh-cn/quick-start.md) or [Quick Start](src/content/book/en/quick-start.md) for installation, signup, a resource pool request, and a first chat. This unnumbered guide appears before the 12 chapters at `/{lang}/quick-start/`.
+
 ## Develop and verify
 
 Requires Node 22.12+.
@@ -31,4 +33,4 @@ SITE_URL=https://hagency-org.github.io/hagency-desktop/ npm run verify
 - `src/data/book.ts` & `src/data/screenshots.ts`: Site metadata, Deployment/Usage dual tracks, bilingual UI copy, and sanitized UI screenshot metadata.
 - `src/styles/book.css`: Design tokens and responsive 3-column documentation layout inherited from `hagency-website` (Geist / Geist Mono fonts, dark & light themes, `⌘K` search modal, screenshot lightbox, and ReactFlow styling).
 - `public/fonts/`, `public/brand/`, `public/images/screenshots/`: Local Geist fonts (SIL OFL), Hagency SVG mark, and sanitized UI screenshots.
-- `tests/book.test.mjs`: Automated verification of all 27 static routes, privacy/sanitization guardrails, interactive flowchart islands, visible prose rendering, and internal link integrity.
+- `tests/book.test.mjs`: Automated verification of all 29 static routes, privacy/sanitization guardrails, interactive flowchart islands, visible prose rendering, and internal link integrity.

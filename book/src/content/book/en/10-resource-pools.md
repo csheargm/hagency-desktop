@@ -63,15 +63,15 @@ An account with `canAdmitResources` completes admission in seconds:
 
 Once admitted, allowlisted teammates get started in four steps:
 
-1. Open **Agent → Agent manager → Pools** and search or filter by **Available**. (Creating or publishing pools requires a computer; mobile builds block pool creation with an explicit notice.)
-2. Click **Request Agent** on the desired pool:
+1. Open **Agent → Agent manager → Pools** and search or filter by **Open**. See the [Meeting Assistant example](../quick-start/#3-request-an-agent-from-a-pool) for a sample request. Creating or publishing pools requires a computer.
+2. Click **Request** on the desired pool.
    - Name the Agent and choose one of the pool’s supported capabilities;
    - Set a positive token ceiling with the slider, exact input, or `10% / 25% / 50% / 100%` presets (bounded automatically by the minimum of per-request cap, published quota and available device capacity);
    - Click **Submit to resource owner**. Desktop re-checks pool revision right before submitting so stale quotas or paused pools never slip through silently.
 3. **Owner approval**: The Resource Owner sees the **Requests** badge increment and approves in one click. (If requested tokens exceed available capacity, Approve stays disabled with quick links to raise the monthly cap or stop an older Agent.)
-4. **Enable message responses & bind to a Room**: Once approved, open **My Agents → the pooled Agent detail**:
-   - Open **Message responses** and click **Enable message responses**;
-   - Add the Agent to your Project Room via **Chat info → Members → Add agent**, then `@mention` it to start collaborating.
+4. **Enable message responses**. Open the Agent under **My Agents**. Wait for the resource device to confirm capacity and the conversation to be verified. Open **Message responses** and click **Enable message responses**.
+   - For personal use, find the original conversation under **Chats** and send your task directly.
+   - For team use, open a room you have joined in your Agent Space. Choose **Chat information → Members → Add agent**, then type `@` and select the Agent from the suggestions.
 
 ## 4. Top-ups, pausing & stopping supply
 

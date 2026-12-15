@@ -4,6 +4,7 @@ import {
   asset,
   b,
   bookMeta,
+  chapterTitle,
   formatChapter,
   links,
   parts,
@@ -43,7 +44,7 @@ const searchItems = [
     keywords: 'home index toc overview handbook 首页 目录 概览',
   },
   ...allChapters.map(ch => ({
-    title: `${String(ch.data.chapter).padStart(2, '0')} · ${ch.data.title}`,
+    title: chapterTitle(ch.data),
     description: ch.data.description,
     href: url(lang, ch.data.chapterSlug),
     type: formatChapter(ch.data.chapter, lang),
@@ -131,8 +132,8 @@ const fontMonoUrl = asset('fonts/GeistMonoVF.woff2');
             {t(ui.deployGuide, lang)}
           </a>
           <a
-            class:list={{ current: slug === '05-create-first-agent' }}
-            href={url(lang, '05-create-first-agent')}
+            class:list={{ current: slug === 'quick-start' }}
+            href={url(lang, 'quick-start')}
           >
             {t(ui.usageGuide, lang)}
           </a>
@@ -194,7 +195,7 @@ const fontMonoUrl = asset('fonts/GeistMonoVF.woff2');
       <div class="mobile-drawer-nav">
         <a href={url(lang)}>{t(ui.cover, lang)}</a>
         <a href={url(lang, '02-deploy-server')}>{t(ui.deployGuide, lang)}</a>
-        <a href={url(lang, '05-create-first-agent')}>{t(ui.usageGuide, lang)}</a>
+        <a href={url(lang, 'quick-start')}>{t(ui.usageGuide, lang)}</a>
         <a href={url(lang, '12-quick-reference')}>{t(ui.quickRef, lang)}</a>
         <a href={links.website} target="_blank" rel="noopener noreferrer">{t(ui.website, lang)} ↗</a>
         <a href={links.desktopRepo} target="_blank" rel="noopener noreferrer">GitHub ↗</a>
@@ -239,7 +240,7 @@ const fontMonoUrl = asset('fonts/GeistMonoVF.woff2');
           <div class="footer-links">
             <a href={url(lang)}>{t(ui.cover, lang)}</a>
             <a href={url(lang, '02-deploy-server')}>{t(ui.deployGuide, lang)}</a>
-            <a href={url(lang, '05-create-first-agent')}>{t(ui.usageGuide, lang)}</a>
+            <a href={url(lang, 'quick-start')}>{t(ui.usageGuide, lang)}</a>
             <a href={url(lang, '12-quick-reference')}>{t(ui.quickRef, lang)}</a>
             <a href={links.website} target="_blank" rel="noopener noreferrer">hagency.org ↗</a>
             <a href={links.desktopRepo} target="_blank" rel="noopener noreferrer">GitHub ↗</a>

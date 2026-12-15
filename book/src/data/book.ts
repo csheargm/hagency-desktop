@@ -16,9 +16,13 @@ export const url = (lang: Locale, slug = ''): string =>
   asset(`${lang}/${slug ? `${slug.replace(/^\/+|\/+$/g, '')}/` : ''}`);
 
 export const formatChapter = (num: number, lang: Locale): string => {
+  if (num === 0) return t(ui.usageGuide, lang);
   const padded = String(num).padStart(2, '0');
   return lang === 'zh-cn' ? `第 ${padded} 章` : `Chapter ${padded}`;
 };
+
+export const chapterTitle = ({ chapter, title }: { chapter: number; title: string }): string =>
+  chapter === 0 ? title : `${String(chapter).padStart(2, '0')} · ${title}`;
 
 export const links = {
   website: 'https://hagency.org/',
@@ -29,7 +33,7 @@ export const links = {
 
 export const bookMeta = {
   version: 'v0.5.0-rc.22',
-  updated: '2026-12-08',
+  updated: '2026-12-15',
   title: b('Hagency Usage & Deployment Docs', 'Hagency 使用与部署文档'),
   shortTitle: b('Usage & Deployment Docs', '使用与部署文档'),
   eyebrow: b('HAGENCY DOCS · v0.5.0-rc.22', 'HAGENCY DOCS · v0.5.0-rc.22'),
@@ -302,9 +306,9 @@ export const ui = {
   bookBadge: b('Usage & Deployment', '使用与部署文档'),
   cover: b('Docs Home', '文档首页'),
   deployGuide: b('Deployment', '部署指南'),
-  usageGuide: b('Quick Start', '使用入门'),
+  usageGuide: b('Quick Start', '入门手册'),
   startReading: b('Start Deployment', '开始部署'),
-  startUsage: b('First Agent Guide', '首个 Agent 入门'),
+  startUsage: b('Get started with Desktop', '入门手册 · 从下载开始'),
   quickRef: b('Reference', '速查表'),
   website: b('hagency.org', '官网'),
   chaptersLabel: b('Documentation', '文档目录'),

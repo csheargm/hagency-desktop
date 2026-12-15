@@ -26,6 +26,14 @@ const groups = parts.map(part => ({
       <Icon name="book" size={14} />
       <span>{t(ui.cover, lang)}</span>
     </a>
+    <a
+      class:list={['sidebar-link', { active: activeSlug === 'quick-start' }]}
+      href={url(lang, 'quick-start')}
+      aria-current={activeSlug === 'quick-start' ? 'page' : undefined}
+    >
+      <Icon name="chat" size={14} />
+      <span>{t(ui.usageGuide, lang)}</span>
+    </a>
   </div>
 
   {groups.map(({ part, items }) => (

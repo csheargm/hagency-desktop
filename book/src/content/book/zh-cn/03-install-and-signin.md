@@ -14,6 +14,8 @@ tags:
   - 端到端加密
 ---
 
+第一次使用？跟着[入门手册](../quick-start/)下载安装、注册账号，再向团队的资源池申请 Agent，完成第一次对话。
+
 Hagency Desktop 采用“一次 Pasion 授权，同时打通 Matrix 聊天与 Agent 管理会话”的登录设计，不再需要手工复制 token 或配置外部机器人脚本。
 
 ## 1. 获取与安装客户端
@@ -34,10 +36,10 @@ Hagency Desktop 采用“一次 Pasion 授权，同时打通 Matrix 聊天与 Ag
 2. 点击 **Continue**，客户端会检查服务器元数据并显示 `Checking homeserver…`。
    - 服务器必须声明受支持的 Hagency 协议与 Pasion OAuth 端点；**普通 Matrix 服务器会被明确拒绝**。
    - 非 HTTPS 地址仅允许本机回环地址，带用户名密码或 `?`、`#` 的异常地址会被拦截。
-3. 点击 **Sign in in browser**，系统默认浏览器会打开 Pasion 登录与授权页。
+3. 已有账号时，点 **使用单点登录继续（Continue with single sign-on）**。新用户在服务器开放注册时可点 **注册账号（Create an account）**。在默认浏览器中完成 Pasion 注册或登录并授权。
 4. 完成登录后，浏览器通过本地 `http://127.0.0.1` 回调把会话交回 Desktop，界面自动进入主工作区。
    - 浏览器授权默认有 **300 秒** 有效期；若中途不想继续，可在客户端弹窗点击 **Cancel** 取消。
-   - 如果服务器开启了注册（声明支持 `prompt=create`），页面还会显示 **创建账号（Create account）** 入口，注册并授权后直接登录 Desktop；服务器关闭注册时该入口会自动隐藏。
+   - 如果服务器没有声明支持 `prompt=create`，注册入口会隐藏。请联系服务器管理员开通账号。
 
 ## 3. 多账号添加与切换隔离
 

@@ -14,6 +14,8 @@ tags:
   - E2EE recovery
 ---
 
+New to Hagency? Follow the [Quick Start](../quick-start/) to install Desktop, sign up, request an Agent from your team’s pool, and start your first chat.
+
 Hagency Desktop uses a single **Pasion OAuth / PKCE** browser authorization to establish both your Matrix chat session and your native Agent management session—no manual token copying and no separate companion setup.
 
 ## 1. Choose an available installer
@@ -34,10 +36,10 @@ Published release `v0.5.0-rc.22` on GitHub Releases ships native installers with
 2. Click **Continue**. Desktop validates server discovery metadata (`Checking homeserver…`).
    - Your server must advertise supported Hagency management and Pasion OAuth metadata; **ordinary Matrix homeservers are explicitly rejected**.
    - Non-HTTPS origins are permitted only for loopback development addresses; malformed URLs with credentials, `?`, or `#` are refused.
-3. Click **Sign in in browser**. Your default browser opens Pasion sign-in and consent.
+3. Click **Continue with single sign-on** if you have an account. If registration is open, new users can click **Create an account**. Complete Pasion registration or sign-in and approve access in your default browser.
 4. Once approved, the browser redirects back through a local `http://127.0.0.1` callback and Desktop enters the main workspace.
    - Browser authorization expires after **300 seconds**; click **Cancel** in Desktop at any time to abort cleanly.
-   - When the server advertises registration (`prompt=create`), **Create account** appears as well, returning directly to an authenticated Desktop session after signup.
+   - If the server does not advertise registration (`prompt=create`), the signup option is hidden. Ask your administrator for an account.
 
 ## 3. Managing multiple accounts safely
 

@@ -11,8 +11,8 @@ const book = defineCollection({
   schema: z.object({
     lang: z.enum(['zh-cn', 'en']),
     chapterSlug: z.string(),
-    chapter: z.number().int().min(1),
-    part: z.enum(['part-1', 'part-2', 'part-3', 'part-4']),
+    chapter: z.number().int().min(0),
+    part: z.enum(['start', 'part-1', 'part-2', 'part-3', 'part-4']),
     title: z.string(),
     subtitle: z.string(),
     description: z.string(),
