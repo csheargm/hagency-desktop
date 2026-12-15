@@ -6968,7 +6968,7 @@ fn populate_shared_permission_card(
     let Some(pending) = pending_approvals::for_event(timeline_kind.room_id(), event_id.as_str(), in_room_timeline) else {
         return false;
     };
-    let (title, summary) = pending_approvals::describe(&pending.row);
+    let (title, summary) = pending_approvals::describe_for_review(&pending.row);
     // The same words as the notice at the end of the timeline; the card
     // translates labels and statuses through the catalog.
     let button = |id: &str, style: ActionStyle| ApprovalAction { id: id.into(), label: pending_approvals::decision_label(id).into(), style };

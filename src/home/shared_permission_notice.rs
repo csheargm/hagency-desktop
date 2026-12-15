@@ -635,7 +635,7 @@ impl SharedPermissionNotice {
         if !self.seen.contains(&id) {self.seen.push(id.clone());}
         let number=self.seen.iter().position(|seen|*seen==id).map_or(1,|i|i+1);
         let local=approvals::local_decision(&id);
-        let (asked,details)=approvals::describe(row);
+        let (asked,details)=approvals::describe_for_review(row);
         let recorded=row["decision"].as_str();
         let open=recorded.is_none() && matches!(local,LocalDecision::None|LocalDecision::Failed(..));
         let can=open && row["canDecide"]==true && row["encryptedPending"]!=true && self.error.is_empty();
