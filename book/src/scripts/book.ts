@@ -340,10 +340,11 @@ if (screenshotDialog) {
       const isLight = document.documentElement.dataset.theme === 'light';
       const lightImg = link.querySelector<HTMLImageElement>('img.shot-light');
       const targetSrc = isLight && lightImg ? lightImg.src : link.href;
+      const preview = link.querySelector('img');
 
-      screenshotDialog.querySelector('#screenshot-title')!.textContent = link.dataset.title ?? '';
+      screenshotDialog.querySelector('#screenshot-title')!.textContent = link.dataset.title ?? preview?.alt ?? '';
       screenshotDialog.querySelector('#screenshot-description')!.textContent =
-        link.dataset.description ?? '';
+        link.dataset.description ?? link.closest('figure')?.querySelector('figcaption')?.textContent ?? '';
       screenshotDialog.querySelector('[data-screenshot-metadata]')!.textContent =
         link.dataset.metadata ?? '';
       original.href = targetSrc;
@@ -352,9 +353,9 @@ if (screenshotDialog) {
       status.hidden = false;
 
       const image = new Image();
-      image.alt = link.dataset.alt ?? '';
-      image.width = Number(link.dataset.width);
-      image.height = Number(link.dataset.height);
+      image.alt = link.dataset.alt ?? preview?.alt ?? '';
+      image.width = Number(link.dataset.width ?? preview?.getAttribute('width'));
+      image.height = Number(link.dataset.height ?? preview?.getAttribute('height'));
       image.addEventListener('load', () => {
         if (image.isConnected) status.hidden = true;
       });

@@ -48,8 +48,19 @@ test('Quick Start leads from the cover to a copyable task with working section l
     assert.ok(guide.includes('https://github.com/hagency-org/hagency-desktop/releases'));
     assert.ok(guide.includes('hagency-desktop-macos-arm64.dmg'));
     assert.ok(guide.includes('hagency-desktop-windows-amd64.exe'));
-    assert.ok(guide.includes('data-language="text"'));
-    assert.ok(guide.includes('data-screenshot'));
+    const samples = [...guide.matchAll(/<pre [^>]*data-language="text"[^>]*>([\s\S]*?)<\/pre>/g)];
+    assert.equal(samples.length, 2);
+    assert.equal(samples[0][1].replace(/<[^>]+>/g, '').trim(), 'https://river.ominix.io:19443/');
+    assert.ok(samples.some(([, code]) => code.includes(lang === 'zh-cn' ? '小林周三前' : 'Sam will deliver')));
+    const figures = [...guide.matchAll(/<figure class="guide-shot[^"]*">([\s\S]*?)<\/figure>/g)];
+    const shots = ['entry', 'methods', 'registration', 'welcome', 'agent-manager', 'open-pools', 'local-agent', 'chat'];
+    assert.equal(figures.length, shots.length);
+    for (const [index, [, figure]] of figures.entries()) {
+      const src = `../../images/screenshots/preview-${shots[index]}.png`;
+      assert.ok(figure.includes(`href="${src}"`) && figure.includes('data-screenshot'));
+      assert.ok(figure.includes(`src="${src}"`) && /alt="[^"]+"/.test(figure));
+      assert.match(figure, /<figcaption>[^<]+<\/figcaption>/);
+    }
     const steps = lang === 'zh-cn'
       ? ['注册账号', '提交给资源 owner', '启用消息响应', '小林周三前']
       : ['Create an account', 'Submit to resource owner', 'Enable message responses', 'Sam will deliver'];
@@ -87,7 +98,9 @@ test('all built HTML pages exclude private test hostnames, local user paths and 
   assert.ok(htmlFiles.length >= 29, `Expected at least 29 HTML pages, got ${htmlFiles.length}`);
 
   for (const file of htmlFiles) {
-    const content = fs.readFileSync(file, 'utf8');
+    const html = fs.readFileSync(file, 'utf8');
+    const isGuide = locales.some(lang => file === path.join(distDir, lang, 'quick-start', 'index.html'));
+    const content = isGuide ? html.replace('https://river.ominix.io:19443/', '') : html;
     for (const pattern of forbidden) {
       assert.equal(
         pattern.test(content),

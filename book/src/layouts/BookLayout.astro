@@ -48,7 +48,7 @@ const searchItems = [
     description: ch.data.description,
     href: url(lang, ch.data.chapterSlug),
     type: formatChapter(ch.data.chapter, lang),
-    keywords: `${ch.data.subtitle} ${ch.data.tags.join(' ')} ${(ch.body ?? '').slice(0, 900)}`,
+    keywords: `${ch.data.subtitle} ${ch.data.tags.join(' ')} ${(ch.body ?? '').replace(/^```[\s\S]*?^```/gm, '').replace(/<[^>]*>/g, '').slice(0, 900)}`,
   })),
 ];
 

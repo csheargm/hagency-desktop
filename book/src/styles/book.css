@@ -1527,6 +1527,12 @@ html[data-theme='light'] .book-banner::after {
 .shot-grid { display: grid; gap: 22px; margin: 16px 0; }
 .shot-grid.cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .project-screenshot { margin: 0; min-width: 0; }
+.guide-shot { margin: 20px auto 24px; max-width: 640px; }
+.guide-shot .screenshot-open { cursor: zoom-in; }
+.guide-shot img { display: block; width: 100%; height: auto; }
+.guide-shot figcaption { margin-top: 8px; font-size: 14px; line-height: 1.6; color: var(--muted); }
+.guide-shot.registration { max-width: 360px; }
+.shot-grid .guide-shot { min-width: 0; width: 100%; margin: 0 auto; }
 .screenshot-open {
   display: block; overflow: hidden; border: 1px solid var(--line);
   border-radius: 7px; background: var(--bg-2); transition: border-color 0.18s;
