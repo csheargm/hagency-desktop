@@ -42,6 +42,13 @@ struct Page {
     rows: Vec<Value>,
     next: Option<String>,
 }
+// The index has request IDs and display names, but no stable Agent ID.
+// Reserve index zero for the prompt when the list is ambiguous.
+fn selected_request(groups: &[Value], selected: usize) -> Option<&str> {
+    let index = selected.checked_sub(usize::from(groups.len() > 1))?;
+    groups.get(index)?["requestId"].as_str().filter(|id| !id.is_empty())
+}
+
 fn page(query: &Query, value: &Value) -> Result<Page, String> {
     let group = matches!(query, Query::Groups(_));
     if let Query::Records { id, .. } = query {
@@ -300,7 +307,7 @@ impl WorkReview {
             self.view.widget(cx, id).set_visible(cx, groups);
         }
         self.view.widget(cx, ids!(back)).set_visible(cx, !groups);
-        let labels = self
+        let mut labels = self
             .groups
             .iter()
             .map(|r| {
@@ -314,10 +321,14 @@ impl WorkReview {
                 )
             })
             .collect::<Vec<_>>();
+        if labels.len() > 1 {
+            labels.insert(0, crate::i18n::tr("Choose an Agent").to_owned());
+        }
+        let last = labels.len().saturating_sub(1);
         self.view.drop_down(cx, ids!(groups)).set_labels(cx, labels);
         self.view
             .drop_down(cx, ids!(groups))
-            .set_selected_item(cx, self.selected.min(self.groups.len().saturating_sub(1)));
+            .set_selected_item(cx, self.selected.min(last));
         let status = if self.loading {
             crate::i18n::tr("Checking…")
         } else if !self.error.is_empty() {
@@ -345,7 +356,7 @@ impl WorkReview {
         }
         self.view
             .button(cx, ids!(show_group))
-            .set_enabled(cx, !self.loading && !self.groups.is_empty());
+            .set_enabled(cx, !self.loading && selected_request(&self.groups, self.selected).is_some());
         self.view
             .button(cx, ids!(next))
             .set_enabled(cx, !self.loading && self.next.is_some());
@@ -443,13 +454,11 @@ impl Widget for WorkReview {
             }
             if let Some(index) = self.view.drop_down(cx, ids!(groups)).selected(actions) {
                 self.selected = index;
+                self.view.button(cx, ids!(show_group))
+                    .set_enabled(cx, selected_request(&self.groups, index).is_some());
             }
             if self.view.button(cx, ids!(show_group)).clicked(actions)
-                && let Some(id) = self
-                    .groups
-                    .get(self.selected)
-                    .and_then(|r| r["requestId"].as_str())
-                    .map(str::to_owned)
+                && let Some(id) = selected_request(&self.groups, self.selected).map(str::to_owned)
             {
                 self.load(cx, Query::Records { id, after: None });
             }
@@ -524,6 +533,17 @@ impl WorkReviewRef {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn ambiguous_history_requires_selection_and_retains_the_last_request() {
+        let rows = [json!({"requestId":"first"}), json!({"requestId":"last"})];
+        assert_eq!(selected_request(&[], 0), None);
+        assert_eq!(selected_request(&rows[..1], 0), Some("first"));
+        assert_eq!(selected_request(&rows, 0), None);
+        assert_eq!(selected_request(&rows, 1), Some("first"));
+        assert_eq!(selected_request(&rows, 2), Some("last"));
+        assert_eq!(selected_request(&rows, 3), None);
+    }
+
     #[test]
     fn every_review_query_is_read_only_and_keeps_its_original_request_and_cursor() {
         let groups = Query::Groups(Some("original-cursor".into())).command();
