@@ -463,6 +463,7 @@ script_mod! {
             session := Button {width: Fill text: #(crate::i18n::tr("Always approve for this session")) i18n_text: "Always approve for this session"}
             deny := Button {width: Fill text: #(crate::i18n::tr("Deny")) i18n_text: "Deny"}
         }
+        dismiss_unknown := Button {visible:false text:#(crate::i18n::tr("Dismiss")) i18n_text:"Dismiss"}
         execution_review := Button {visible:false width:Fill text:#(crate::i18n::tr("Review original task records")) i18n_text:"Review original task records"}
         execution_resend := Button {visible:false width:Fill text:#(crate::i18n::tr("Send again")) i18n_text:"Send again"}
         recovery := View {width: Fill height: Fit flow: Down spacing: 6 visible: false
@@ -528,6 +529,7 @@ pub struct SharedPermissionNotice {
     /// The rows of the newest message this client says something of, as
     /// this notice's last read lists them (`newest_message`).
     #[rust] message:Vec<Value>,
+    #[rust] dismissed_unknown:std::collections::BTreeSet<(String,String)>,
     #[rust] execution_lines:Vec<ExecutionLine>,
     /// The newest message ended without a turn for some Agents and its sender
     /// is looking: what "Send again" would send.
@@ -561,6 +563,10 @@ impl SharedPermissionNotice {
         self.resend.as_ref().filter(|r|r.thread.is_none() || !self.thread.is_empty())
     }
     /// What the notice offers for the run whose outcome is unknown, if any.
+    fn unknown_key(row:&Value)->Option<(String,String)> {
+        review_of(row)?;
+        Some((row["eventId"].as_str()?.to_owned(),row["agentId"].as_str()?.to_owned()))
+    }
     fn review(&self)->Option<Review> {
         self.execution_source.as_ref().and_then(review_of)
     }
@@ -714,6 +720,8 @@ impl SharedPermissionNotice {
         self.waiting=shown.waiting;
         self.sync_animation(cx);
         self.render_recovery(cx);
+        let dismiss=self.rows.is_empty() && !self.shows_error() && self.execution_source.as_ref().and_then(Self::unknown_key).is_some();
+        self.view.widget(cx,ids!(dismiss_unknown)).set_visible(cx,dismiss);
         let review=self.review()==Some(Review::Offered);
         self.view.widget(cx,ids!(execution_review)).set_visible(cx,review);
         self.view.button(cx,ids!(execution_review)).set_enabled(cx,self.active && !self.loading);
@@ -781,13 +789,14 @@ impl SharedPermissionNotice {
         // The review is of the run whose outcome is unknown, and the request
         // for allowance of the Agent that lacks it, whichever Agent's it is.
         self.original_request=rows.iter().find_map(|r|pool_request(r));
-        self.execution_source=rows.iter().find(|r|matches!(r["state"].as_str(),Some("unknown"|"reply_unknown")))
-            .or(rows.first()).map(|r|(*r).clone());
+        let visible_rows:Vec<_>=rows.iter().copied().filter(|r| !Self::unknown_key(r).is_some_and(|key|self.dismissed_unknown.contains(&key))).collect();
+        self.execution_source=visible_rows.iter().find(|r|matches!(r["state"].as_str(),Some("unknown"|"reply_unknown")))
+            .or(visible_rows.first()).map(|r|(*r).clone());
         self.execution_busy=busy(&rows);
         // The run the last decision belonged to has ended: a later run must
         // not show it as its own last or previous request.
         if !self.execution_busy {self.last_decision=None;}
-        let mut lines=lines_of(&rows,&stopped);
+        let mut lines=lines_of(&visible_rows,&stopped);
         // A name found earlier stays until the next look-up replaces it.
         for line in &mut lines {
             line.name=self.execution_lines.iter().find(|old|old.agent.is_some() && old.agent==line.agent).and_then(|old|old.name.clone());
@@ -967,6 +976,12 @@ impl Widget for SharedPermissionNotice {
                 if self.view.button(cx,id).clicked(actions){self.decide(cx,decision);}
             }
             if self.view.button(cx,ids!(refresh)).clicked(actions){self.poll(cx,true);}
+            if self.view.button(cx,ids!(dismiss_unknown)).clicked(actions) && self.rows.is_empty() && !self.shows_error() {
+                if let Some(key)=self.execution_source.as_ref().and_then(Self::unknown_key) {
+                    self.dismissed_unknown.insert(key);
+                    self.offers_changed(cx);
+                }
+            }
             if self.view.button(cx,ids!(execution_review)).clicked(actions) && !self.loading
                 && self.review()==Some(Review::Offered)
                 && let Some(row)=self.execution_source.as_ref() {
@@ -1006,7 +1021,7 @@ impl SharedPermissionNoticeRef {
         let Some(mut this)=self.borrow_mut()else{return};
         let account=PermissionScope::capture();
         if this.account_scope!=account || this.room!=room || this.thread!=thread {
-            this.interrupt(cx);this.execution_busy=false;this.waiting=false;this.sync_animation(cx);this.room_allowances=RoomAllowances::default();this.original_request=None;this.execution_source=None;this.execution_thread_filter=false;this.tracked=false;this.identity.clear();this.account_scope=account;this.room=room.into();this.thread=thread.into();this.error.clear();this.failure=None;this.retry=PermissionRetry::default();this.execution_lines.clear();this.listed.clear();this.message.clear();this.resend=None;this.rows.clear();this.selected=0;this.seen.clear();this.last_decision=None;this.active=true;this.view.set_visible(cx,false);this.poll(cx,false);
+            this.interrupt(cx);this.execution_busy=false;this.waiting=false;this.sync_animation(cx);this.room_allowances=RoomAllowances::default();this.original_request=None;this.execution_source=None;this.execution_thread_filter=false;this.tracked=false;this.identity.clear();this.account_scope=account;this.room=room.into();this.thread=thread.into();this.error.clear();this.failure=None;this.retry=PermissionRetry::default();this.dismissed_unknown.clear();this.execution_lines.clear();this.listed.clear();this.message.clear();this.resend=None;this.rows.clear();this.selected=0;this.seen.clear();this.last_decision=None;this.active=true;this.view.set_visible(cx,false);this.poll(cx,false);
         }else if this.active && !this.loading {this.poll(cx,false);}
     }
 }
@@ -1223,6 +1238,10 @@ mod tests {
             assert!(n.view.widget(&mut cx,ids!(execution_review)).visible(),"{state}");
             assert!(n.display().hint.is_empty(),"{state}");
         }
+        n.dismissed_unknown.insert(("$review".into(),"agent-a".into()));
+        read(&mut *n,&mut cx,"unknown",Some(true));
+        assert!(!n.display().visible);
+        assert!(!n.view.widget(&mut cx,ids!(execution_review)).visible());
         // A run whose outcome is known has neither.
         read(&mut *n,&mut cx,"failed",Some(false));
         assert!(!n.view.widget(&mut cx,ids!(execution_review)).visible());
