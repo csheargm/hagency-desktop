@@ -306,12 +306,64 @@ impl Live {
             .await
     }
     pub async fn proof(&self) -> Result<(Bound, VerifiedSharedActivity, Lease), NativeError> {
-        let state = self.state();
-        let (b, p) = self
-            .authority
-            .proof(&self.io, &self.registry, &state)
-            .await?;
-        Ok((b, p, state))
+        current_lease_proof(self.lease.clone(), |state| async move {
+            let (bound, proof) = self.authority.proof(&self.io, &self.registry, &state).await?;
+            Ok((bound, proof, state))
+        }).await
+    }
+}
+
+// The read-only proof may retry against its epoch until its deadline. Once our
+// renewal replaces that epoch the process source will reject every such retry.
+async fn current_lease_proof<L: Clone, T, F>(
+    mut lease: watch::Receiver<L>,
+    mut check: impl FnMut(L) -> F,
+) -> Result<T, NativeError>
+where
+    F: std::future::Future<Output = Result<T, NativeError>>,
+{
+    loop {
+        let current = lease.borrow_and_update().clone();
+        tokio::select! { biased;
+            changed = lease.changed() => {
+                changed.map_err(|_| failure(409, "shared_execution_closed"))?;
+            }
+            result = check(current) => return result,
+        }
+    }
+}
+
+#[cfg(test)]
+mod current_proof_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn room_tool_proof_rechecks_the_replacement_lease_and_preserves_its_refusal() {
+        for allowed in [true, false] {
+            let (renew, lease) = watch::channel(1u64);
+            let mut checked = Vec::new();
+            let result = current_lease_proof(lease, |epoch| {
+                checked.push(epoch);
+                let renew = &renew;
+                async move {
+                    if epoch == 1 {
+                        renew.send_replace(2);
+                        return std::future::pending().await;
+                    }
+                    if allowed {
+                        Ok(epoch)
+                    } else {
+                        Err(failure(401, "management_access_required"))
+                    }
+                }
+            }).await;
+            assert_eq!(checked, [1, 2]);
+            if allowed {
+                assert_eq!(result.unwrap(), 2);
+            } else {
+                assert_eq!(result.unwrap_err().code, "management_access_required");
+            }
+        }
     }
 }
 impl Active {
