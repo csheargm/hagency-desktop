@@ -573,7 +573,10 @@ impl RoomMcpBridge {
                             });
                             let _ = tokio::time::timeout(
                                 Duration::from_secs(90),
+                                // The deadline belongs to the socket. A later tool call
+                                // must not inherit the time spent on discovery or approval.
                                 hyper::server::conn::http1::Builder::new()
+                                    .keep_alive(false)
                                     .serve_connection(TokioIo::new(socket), service),
                             )
                             .await;
@@ -630,6 +633,26 @@ fn mcp_response(status: StatusCode, value: Option<Value>) -> Response<Full<Bytes
         .header("cache-control", "no-store")
         .body(Full::new(Bytes::from(bytes)))
         .expect("static headers")
+}
+
+#[tokio::test]
+async fn room_mcp_discovery_does_not_lend_its_deadline_to_a_tool_call() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let bridge = RoomMcpBridge::new(RoomTools::history_and_files()).await.unwrap();
+    let authority = bridge.url.trim_start_matches("http://").trim_end_matches("/matrix");
+    let mut socket = tokio::net::TcpStream::connect(authority).await.unwrap();
+    let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+    let request = format!(
+        "POST /matrix HTTP/1.1\r\nHost: {authority}\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\n\r\n{body}",
+        bridge.token, body.len()
+    );
+    socket.write_all(request.as_bytes()).await.unwrap();
+    let mut response = String::new();
+    tokio::time::timeout(Duration::from_secs(3), socket.read_to_string(&mut response))
+        .await.expect("the server should close the discovery socket").unwrap();
+    assert!(response.starts_with("HTTP/1.1 200"));
+    assert!(response.contains("receive_file"));
 }
 
 async fn serve_mcp(
