@@ -19230,15 +19230,26 @@ mod.widgets.HagencyPickOff = RoundedView{width:24 height:24 show_bg:true draw_bg
 mod.widgets.HagencyPickOn = RoundedView{width:24 height:24 align:Align{x:0.5 y:0.5} show_bg:true draw_bg +: {color:mod.widgets.RINX_ACCENT border_radius:12.0}
     Icon{width:14 height:14 icon_walk:Walk{width:14 height:14} draw_icon.svg:mod.rinx_icons.check draw_icon.color:mod.widgets.RINX_ON_ACCENT}
 }
-mod.widgets.HagencyAlert = RoundedView{width:270 height:Fit flow:Down show_bg:true draw_bg +: {color:if mod.widgets.RINX_DARK {mod.widgets.RINX_FIELD} else {mod.widgets.RINX_SURFACE} border_radius:14.0}}
+// Sdf2d doubles radii: 7 gives a 14pt card corner, which the bottom action buttons share
+// (border_radius_bl / border_radius_br 7 on the buttons that sit in those corners).
+mod.widgets.HagencyAlert = RoundedView{width:270 height:Fit flow:Down spacing:0 padding:0 show_bg:true draw_bg +: {color:if mod.widgets.RINX_DARK {mod.widgets.RINX_FIELD} else {mod.widgets.RINX_SURFACE} border_radius:7.0}}
 mod.widgets.HagencyScrim = RoundedView{width:Fill height:Fill flow:Down align:Align{x:0.5 y:0.5} cursor:MouseCursor.Default show_bg:true draw_bg +: {color:if mod.widgets.RINX_DARK {#00000073} else {#00000040} border_radius:0.0 border_size:0.0}}
 mod.widgets.HagencyAlertTitle = mod.widgets.RinxLabel{width:Fill padding:Inset{left:16 right:16 top:10} align:Align{x:0.5} draw_text +: {text_style:theme.font_bold{font_size:(12.75*mod.widgets.RINX_TEXT_SCALE)}}}
 mod.widgets.HagencyAlertMessage = mod.widgets.HagencySecondary{width:Fill padding:Inset{left:16 right:16 top:2 bottom:10} align:Align{x:0.5}}
 mod.widgets.HagencyAlertButton = mod.widgets.RinxKeyButton{width:Fill height:44 margin:0 align:Align{x:0.5 y:0.5}
-    draw_text +: {color:mod.widgets.RINX_ACCENT color_hover:mod.widgets.RINX_ACCENT color_down:mod.widgets.RINX_ACCENT}
-    draw_bg +: {border_size:0.0 border_radius:0.0 color:#0000 color_focus:#0000 color_hover:mod.widgets.RINX_HOVER color_down:mod.widgets.RINX_PRESSED color_disabled:#0000 color_2_disabled:#0000}}
+    draw_text +: {color:mod.widgets.RINX_ACCENT color_focus:mod.widgets.RINX_ACCENT color_hover:mod.widgets.RINX_ACCENT color_down:mod.widgets.RINX_ACCENT}
+    // A flat row of the card: inherited gradient, bevel and material layers must not paint it
+    // (they drew grey, square blocks). Only a bottom button rounds its card corner.
+    draw_bg +: {border_size:0.0 border_radius:0.0 border_radius_bl:0.0 border_radius_br:0.0 color:#0000 color_focus:mod.widgets.RINX_SELECTED color_hover:mod.widgets.RINX_HOVER color_down:mod.widgets.RINX_PRESSED color_disabled:#0000
+        pixel:fn(){
+            let sdf=Sdf2d.viewport(self.pos*self.rect_size)
+            sdf.box_all(0.0,0.0,self.rect_size.x,self.rect_size.y,0.0,0.0,max(self.border_radius_br,0.0),max(self.border_radius_bl,0.0))
+            sdf.fill(self.color.mix(self.color_focus,self.focus).mix(self.color_hover,self.hover).mix(self.color_down,self.down).mix(self.color_disabled,self.disabled))
+            return sdf.result
+        }
+    }}
 mod.widgets.HagencyAlertBold = mod.widgets.HagencyAlertButton{draw_text +: {text_style:theme.font_bold{font_size:mod.widgets.RINX_BODY_SIZE}}}
-mod.widgets.HagencyAlertDanger = mod.widgets.HagencyAlertButton{draw_text +: {color:mod.widgets.RINX_DANGER_FG color_hover:mod.widgets.RINX_DANGER_FG color_down:mod.widgets.RINX_DANGER_FG}}
+mod.widgets.HagencyAlertDanger = mod.widgets.HagencyAlertButton{draw_text +: {color:mod.widgets.RINX_DANGER_FG color_focus:mod.widgets.RINX_DANGER_FG color_hover:mod.widgets.RINX_DANGER_FG color_down:mod.widgets.RINX_DANGER_FG}}
 mod.widgets.HagencySkeleton = RoundedView{show_bg:true draw_bg +: {color:mod.widgets.RINX_FIELD border_radius:6.0}}
 mod.widgets.HagencyVDivider = SolidView{width:1 height:44 draw_bg.color:mod.widgets.RINX_BORDER}
 mod.widgets.HagencyWideButton = mod.widgets.RinxKeyPrimaryButton{width:Fill height:50 align:Align{x:0.5 y:0.5} draw_bg +: {border_size:0.0 border_radius:25.0}}
@@ -19572,12 +19583,12 @@ alert_layer := View{width:Fill height:Fill flow:Down align:Align{y:1.0} new_batc
             if kind!="pool" {View{width:Fill height:Fit flow:Down
                 local_discard_confirm := mod.widgets.HagencyAlertDanger{text:A.t("Discard Changes","放弃修改") on_click: || A.local_discard_changes()}
                 mod.widgets.HagencyDivider{}
-                local_discard_keep := mod.widgets.HagencyAlertBold{text:A.t("Keep Editing","继续编辑") on_click: || {H.local_discard="" H.local_after="" A.redraw()}}
+                local_discard_keep := mod.widgets.HagencyAlertBold{draw_bg +: {border_radius_bl:7.0 border_radius_br:7.0} text:A.t("Keep Editing","继续编辑") on_click: || {H.local_discard="" H.local_after="" A.redraw()}}
             }}
             if kind=="pool" {View{width:Fill height:44 flow:Right
-                local_discard_keep := mod.widgets.HagencyAlertBold{text:A.t("Keep Editing","继续编辑") on_click: || {H.local_discard="" H.local_after="" A.redraw()}}
+                local_discard_keep := mod.widgets.HagencyAlertBold{draw_bg +: {border_radius_bl:7.0} text:A.t("Keep Editing","继续编辑") on_click: || {H.local_discard="" H.local_after="" A.redraw()}}
                 mod.widgets.HagencyVDivider{}
-                local_discard_confirm := mod.widgets.HagencyAlertDanger{text:A.t("Discard","放弃修改") on_click: || A.local_discard_changes()}
+                local_discard_confirm := mod.widgets.HagencyAlertDanger{draw_bg +: {border_radius_br:7.0} text:A.t("Discard","放弃修改") on_click: || A.local_discard_changes()}
             }}
         }}
         if kind=="encrypt" {View{width:Fill height:Fit flow:Down
@@ -19586,20 +19597,20 @@ alert_layer := View{width:Fill height:Fill flow:Down align:Align{y:1.0} new_batc
             mod.widgets.HagencyAlertMessage{text:A.t("This can’t be turned off later.","开启后无法关闭。")}
             mod.widgets.HagencyDivider{}
             View{width:Fill height:44 flow:Right
-                local_encrypt_cancel := mod.widgets.HagencyAlertButton{text:A.t("Cancel","取消") on_click: || {H.local_confirm="" A.redraw()}}
+                local_encrypt_cancel := mod.widgets.HagencyAlertButton{draw_bg +: {border_radius_bl:7.0} text:A.t("Cancel","取消") on_click: || {H.local_confirm="" A.redraw()}}
                 mod.widgets.HagencyVDivider{}
-                local_encrypt_confirm := mod.widgets.HagencyAlertBold{text:A.t("Turn On","开启") enabled:H.local_pending=="" on_click: || A.local_encrypt()}
+                local_encrypt_confirm := mod.widgets.HagencyAlertBold{draw_bg +: {border_radius_br:7.0} text:A.t("Turn On","开启") enabled:H.local_pending=="" on_click: || A.local_encrypt()}
             }
         }}
         if kind=="failure" {View{width:Fill height:Fit flow:Down
             mod.widgets.HagencyAlertTitle{text:if H.local_failure=="hagency.personal_agents.observe" {A.t("Couldn’t Sync Settings","无法同步设置")} else {A.t("Couldn’t Save Changes","无法保存修改")}}
             mod.widgets.HagencyAlertMessage{text:if H.local_kept!=nil && A.local_conflict(H.local_failure_code) {A.t("Limits and approvals were changed on the execution device. Your changes weren’t saved.","执行设备上的额度与审批已被修改，你的修改没有保存。")} else {H.local_failure_reason}}
             mod.widgets.HagencyDivider{}
-            if H.local_kept==nil {local_failure_ok := mod.widgets.HagencyAlertBold{text:A.t("OK","好") on_click: || {H.local_failure="" A.redraw()}}}
+            if H.local_kept==nil {local_failure_ok := mod.widgets.HagencyAlertBold{draw_bg +: {border_radius_bl:7.0 border_radius_br:7.0} text:A.t("OK","好") on_click: || {H.local_failure="" A.redraw()}}}
             if H.local_kept!=nil {View{width:Fill height:44 flow:Right
-                local_failure_discard := mod.widgets.HagencyAlertDanger{text:A.t("Discard","放弃修改") on_click: || {H.local_failure="" H.local_kept=nil A.redraw()}}
+                local_failure_discard := mod.widgets.HagencyAlertDanger{draw_bg +: {border_radius_bl:7.0} text:A.t("Discard","放弃修改") on_click: || {H.local_failure="" H.local_kept=nil A.redraw()}}
                 mod.widgets.HagencyVDivider{}
-                local_failure_recheck := mod.widgets.HagencyAlertBold{text:A.t("Review Again","重新核对") enabled:H.personal_detail!=nil && !H.busy on_click: || A.local_recheck()}
+                local_failure_recheck := mod.widgets.HagencyAlertBold{draw_bg +: {border_radius_br:7.0} text:A.t("Review Again","重新核对") enabled:H.personal_detail!=nil && !H.busy on_click: || A.local_recheck()}
             }}
         }}
         if kind=="retire" {View{width:Fill height:Fit flow:Down
@@ -19609,7 +19620,7 @@ alert_layer := View{width:Fill height:Fill flow:Down align:Align{y:1.0} new_batc
             mod.widgets.HagencyDivider{}
             local_retire_confirm := mod.widgets.HagencyAlertDanger{text:A.t("Continue to Retire","前往停用") on_click: || {H.local_confirm="" A.redraw() A.native_open_agent(H.personal_id)}}
             mod.widgets.HagencyDivider{}
-            local_retire_cancel := mod.widgets.HagencyAlertBold{text:A.t("Cancel","取消") on_click: || {H.local_confirm="" A.redraw()}}
+            local_retire_cancel := mod.widgets.HagencyAlertBold{draw_bg +: {border_radius_bl:7.0 border_radius_br:7.0} text:A.t("Cancel","取消") on_click: || {H.local_confirm="" A.redraw()}}
         }}
         if kind=="resource_publish" {View{width:Fill height:Fit flow:Down
             let listed=H.resource_detail.resource.published
@@ -19617,11 +19628,11 @@ alert_layer := View{width:Fill height:Fill flow:Down align:Align{y:1.0} new_batc
             mod.widgets.HagencyAlertMessage{text:if listed {A.t("The catalogue won’t show this pool any more. Agents already running keep it.","申请者不再看到这个资源池的介绍，正在运行的 Agent 不受影响。")} else {A.t("While it’s shown, this pool’s model and monthly maximum are locked. Hide it again to change them.","公开期间，这个资源池的模型和每月上限会锁定；不再公开后就能修改。")}}
             mod.widgets.HagencyDivider{}
             View{width:Fill height:44 flow:Right
-                if !listed {resource_publish_cancel := mod.widgets.HagencyAlertButton{text:A.t("Cancel","取消") enabled:!H.busy on_click:||{H.web.publicationReview=false A.redraw()}}}
-                if listed {resource_publish_cancel := mod.widgets.HagencyAlertBold{text:A.t("Cancel","取消") enabled:!H.busy on_click:||{H.web.publicationReview=false A.redraw()}}}
+                if !listed {resource_publish_cancel := mod.widgets.HagencyAlertButton{draw_bg +: {border_radius_bl:7.0} text:A.t("Cancel","取消") enabled:!H.busy on_click:||{H.web.publicationReview=false A.redraw()}}}
+                if listed {resource_publish_cancel := mod.widgets.HagencyAlertBold{draw_bg +: {border_radius_bl:7.0} text:A.t("Cancel","取消") enabled:!H.busy on_click:||{H.web.publicationReview=false A.redraw()}}}
                 mod.widgets.HagencyVDivider{}
-                if listed {resource_publish_confirm := mod.widgets.HagencyAlertDanger{text:A.t("Stop Showing","不再显示") enabled:!H.busy && H.command==nil on_click:||{H.web.publicationReview=false A.web_publication()}}}
-                if !listed {resource_publish_confirm := mod.widgets.HagencyAlertBold{text:A.t("Show","显示") enabled:!H.busy && H.command==nil on_click:||{H.web.publicationReview=false A.web_publication()}}}
+                if listed {resource_publish_confirm := mod.widgets.HagencyAlertDanger{draw_bg +: {border_radius_br:7.0} text:A.t("Stop Showing","不再显示") enabled:!H.busy && H.command==nil on_click:||{H.web.publicationReview=false A.web_publication()}}}
+                if !listed {resource_publish_confirm := mod.widgets.HagencyAlertBold{draw_bg +: {border_radius_br:7.0} text:A.t("Show","显示") enabled:!H.busy && H.command==nil on_click:||{H.web.publicationReview=false A.web_publication()}}}
             }
         }}
         if kind=="pool_reallocate" {View{width:Fill height:Fit flow:Down
@@ -19632,9 +19643,9 @@ alert_layer := View{width:Fill height:Fill flow:Down align:Align{y:1.0} new_batc
             mod.widgets.HagencyAlertMessage{text:A.pool_renewal(r)}
             mod.widgets.HagencyDivider{}
             View{width:Fill height:44 flow:Right
-                reallocate_cancel := mod.widgets.HagencyAlertButton{text:A.t("Cancel","取消") on_click:||{H.pool_confirm="" A.redraw()}}
+                reallocate_cancel := mod.widgets.HagencyAlertButton{draw_bg +: {border_radius_bl:7.0} text:A.t("Cancel","取消") on_click:||{H.pool_confirm="" A.redraw()}}
                 mod.widgets.HagencyVDivider{}
-                reallocate_confirm := mod.widgets.HagencyAlertBold{text:A.t("Authorize","确认授权") enabled:!H.busy && H.command==nil && (mode=="automatic" || mode=="owner") on_click:||A.pool_reallocate()}
+                reallocate_confirm := mod.widgets.HagencyAlertBold{draw_bg +: {border_radius_br:7.0} text:A.t("Authorize","确认授权") enabled:!H.busy && H.command==nil && (mode=="automatic" || mode=="owner") on_click:||A.pool_reallocate()}
             }
         }}
         if kind=="pool_reconcile" && H.pool_call!=nil {View{width:Fill height:Fit flow:Down
@@ -19650,9 +19661,9 @@ alert_layer := View{width:Fill height:Fill flow:Down align:Align{y:1.0} new_batc
             if A.pool_call_error()!="" {mod.widgets.HagencyAlertMessage{text:A.pool_call_error() draw_text.color:mod.widgets.RINX_DANGER_FG}}
             mod.widgets.HagencyDivider{}
             View{width:Fill height:44 flow:Right
-                pool_call_cancel := mod.widgets.HagencyAlertButton{text:A.t("Cancel","取消") on_click:||{H.pool_confirm="" H.pool_call=nil A.redraw()}}
+                pool_call_cancel := mod.widgets.HagencyAlertButton{draw_bg +: {border_radius_bl:7.0} text:A.t("Cancel","取消") on_click:||{H.pool_confirm="" H.pool_call=nil A.redraw()}}
                 mod.widgets.HagencyVDivider{}
-                pool_call_confirm := mod.widgets.HagencyAlertBold{text:A.t("Settle","确认结算") enabled:!H.busy && H.command==nil && A.pool_call_error()=="" on_click:||A.pool_call_submit()}
+                pool_call_confirm := mod.widgets.HagencyAlertBold{draw_bg +: {border_radius_br:7.0} text:A.t("Settle","确认结算") enabled:!H.busy && H.command==nil && A.pool_call_error()=="" on_click:||A.pool_call_submit()}
             }
         }}
         if kind=="pool_renew" {View{width:Fill height:Fit flow:Down
@@ -19662,9 +19673,9 @@ alert_layer := View{width:Fill height:Fill flow:Down align:Align{y:1.0} new_batc
             mod.widgets.HagencyAlertMessage{text:A.tokens(r.requestedTokens)+A.t(" tokens for this period. Unused prior tokens expire; no extra credit is added to an already funded period."," tokens 授权给本期。上期余额不累积，已授权的周期不能重复补充额度。")}
             mod.widgets.HagencyDivider{}
             View{width:Fill height:44 flow:Right
-                pool_renew_cancel := mod.widgets.HagencyAlertButton{text:A.t("Cancel","取消") on_click:||{H.pool_confirm="" A.redraw()}}
+                pool_renew_cancel := mod.widgets.HagencyAlertButton{draw_bg +: {border_radius_bl:7.0} text:A.t("Cancel","取消") on_click:||{H.pool_confirm="" A.redraw()}}
                 mod.widgets.HagencyVDivider{}
-                pool_renew_confirm := mod.widgets.HagencyAlertBold{text:A.t("Renew","确认续期") enabled:!H.busy && H.command==nil on_click:||A.pool_agent_renew()}
+                pool_renew_confirm := mod.widgets.HagencyAlertBold{draw_bg +: {border_radius_br:7.0} text:A.t("Renew","确认续期") enabled:!H.busy && H.command==nil on_click:||A.pool_agent_renew()}
             }
         }}
         if kind=="pool_approve" || kind=="pool_reject" || kind=="pool_stop" {View{width:Fill height:Fit flow:Down
@@ -19676,11 +19687,11 @@ alert_layer := View{width:Fill height:Fill flow:Down align:Align{y:1.0} new_batc
             if kind=="pool_approve" && A.pool_calendar(r)!=nil {mod.widgets.HagencyAlertMessage{text:A.pool_cadence(r.calendar)+" · "+r.calendar.timeZone+". "+A.pool_renewal(r)+A.t(". Approval authorizes these recurring terms; unused tokens do not carry over.","。批准即授权以上周期条款；未使用额度不累积。")}}
             mod.widgets.HagencyDivider{}
             View{width:Fill height:44 flow:Right
-                if kind=="pool_approve" {owner_decision_cancel := mod.widgets.HagencyAlertButton{text:A.t("Cancel","取消") enabled:!H.busy on_click: || {H.pool_confirm="" H.reqs.confirm=nil A.redraw()}}}
-                if kind!="pool_approve" {owner_decision_cancel := mod.widgets.HagencyAlertBold{text:A.t("Cancel","取消") enabled:!H.busy on_click: || {H.pool_confirm="" H.reqs.confirm=nil A.redraw()}}}
+                if kind=="pool_approve" {owner_decision_cancel := mod.widgets.HagencyAlertButton{draw_bg +: {border_radius_bl:7.0} text:A.t("Cancel","取消") enabled:!H.busy on_click: || {H.pool_confirm="" H.reqs.confirm=nil A.redraw()}}}
+                if kind!="pool_approve" {owner_decision_cancel := mod.widgets.HagencyAlertBold{draw_bg +: {border_radius_bl:7.0} text:A.t("Cancel","取消") enabled:!H.busy on_click: || {H.pool_confirm="" H.reqs.confirm=nil A.redraw()}}}
                 mod.widgets.HagencyVDivider{}
-                if kind=="pool_approve" {owner_decision_confirm := mod.widgets.HagencyAlertBold{text:A.t("Approve","批准") enabled:!H.busy && H.command==nil on_click: || {if H.page=="pool_agent" {A.pool_decide()} else {A.reqs_decide()}}}}
-                if kind!="pool_approve" {owner_decision_confirm := mod.widgets.HagencyAlertDanger{text:if kind=="pool_reject" {A.t("Decline","拒绝")} else if owner {A.t("Stop Using","停止使用")} else {A.t("Remove","移除")} enabled:!H.busy && H.command==nil on_click: || {if H.page=="pool_agent" {A.pool_decide()} else {A.reqs_decide()}}}}
+                if kind=="pool_approve" {owner_decision_confirm := mod.widgets.HagencyAlertBold{draw_bg +: {border_radius_br:7.0} text:A.t("Approve","批准") enabled:!H.busy && H.command==nil on_click: || {if H.page=="pool_agent" {A.pool_decide()} else {A.reqs_decide()}}}}
+                if kind!="pool_approve" {owner_decision_confirm := mod.widgets.HagencyAlertDanger{draw_bg +: {border_radius_br:7.0} text:if kind=="pool_reject" {A.t("Decline","拒绝")} else if owner {A.t("Stop Using","停止使用")} else {A.t("Remove","移除")} enabled:!H.busy && H.command==nil on_click: || {if H.page=="pool_agent" {A.pool_decide()} else {A.reqs_decide()}}}}
             }
         }}
         if kind=="policy_change" {View{width:Fill height:Fit flow:Down
@@ -19691,11 +19702,11 @@ alert_layer := View{width:Fill height:Fill flow:Down align:Align{y:1.0} new_batc
             mod.widgets.HagencyAlertMessage{text:if full {A.t("Only do this for an Agent you trust. It applies to its next task.","请只对你信任的 Agent 开启。下一个任务开始时生效。")} else {A.t("It applies to its next task.","下一个任务开始时生效。")}}
             mod.widgets.HagencyDivider{}
             View{width:Fill height:44 flow:Right
-                if full {policy_cancel := mod.widgets.HagencyAlertBold{text:A.t("Cancel","取消") enabled:!H.busy on_click: || {H.policy_draft=nil H.policy_mode="detail" A.redraw()}}}
-                if !full {policy_cancel := mod.widgets.HagencyAlertButton{text:A.t("Cancel","取消") enabled:!H.busy on_click: || {H.policy_draft=nil H.policy_mode="detail" A.redraw()}}}
+                if full {policy_cancel := mod.widgets.HagencyAlertBold{draw_bg +: {border_radius_bl:7.0} text:A.t("Cancel","取消") enabled:!H.busy on_click: || {H.policy_draft=nil H.policy_mode="detail" A.redraw()}}}
+                if !full {policy_cancel := mod.widgets.HagencyAlertButton{draw_bg +: {border_radius_bl:7.0} text:A.t("Cancel","取消") enabled:!H.busy on_click: || {H.policy_draft=nil H.policy_mode="detail" A.redraw()}}}
                 mod.widgets.HagencyVDivider{}
-                if full {policy_save := mod.widgets.HagencyAlertDanger{text:if H.policy_detail.framework=="octos" && A.shared_mode(H.policy_detail)!=nil {A.t("Enable","启用")} else {A.t("Trust Fully","完全信任")} enabled:!H.busy && H.command==nil on_click: || {A.review_policy() A.submit_policy()}}}
-                if !full {policy_save := mod.widgets.HagencyAlertBold{text:A.t("Use Standard","改为标准") enabled:!H.busy && H.command==nil on_click: || {A.review_policy() A.submit_policy()}}}
+                if full {policy_save := mod.widgets.HagencyAlertDanger{draw_bg +: {border_radius_br:7.0} text:if H.policy_detail.framework=="octos" && A.shared_mode(H.policy_detail)!=nil {A.t("Enable","启用")} else {A.t("Trust Fully","完全信任")} enabled:!H.busy && H.command==nil on_click: || {A.review_policy() A.submit_policy()}}}
+                if !full {policy_save := mod.widgets.HagencyAlertBold{draw_bg +: {border_radius_br:7.0} text:A.t("Use Standard","改为标准") enabled:!H.busy && H.command==nil on_click: || {A.review_policy() A.submit_policy()}}}
             }
         }}
         if kind=="tool_revoke" {View{width:Fill height:Fit flow:Down
@@ -19705,9 +19716,9 @@ alert_layer := View{width:Fill height:Fill flow:Down align:Align{y:1.0} new_batc
             mod.widgets.HagencyAlertMessage{text:A.t(d.agent+" will need approval again next time. Actions already started keep going.",A.sub_join(d.agent,"下次需要重新请求批准，已经开始的操作不会被取消。"))}
             mod.widgets.HagencyDivider{}
             View{width:Fill height:44 flow:Right
-                tool_grant_cancel := mod.widgets.HagencyAlertBold{text:A.t("Cancel","取消") enabled:!H.busy && H.command==nil on_click: || {if !H.busy && H.command==nil {H.tool_draft=nil H.page="tool_grants" A.redraw()}}}
+                tool_grant_cancel := mod.widgets.HagencyAlertBold{draw_bg +: {border_radius_bl:7.0} text:A.t("Cancel","取消") enabled:!H.busy && H.command==nil on_click: || {if !H.busy && H.command==nil {H.tool_draft=nil H.page="tool_grants" A.redraw()}}}
                 mod.widgets.HagencyVDivider{}
-                tool_grant_revoke := mod.widgets.HagencyAlertDanger{text:A.t("Take Back","撤销") enabled:!H.busy && H.command==nil on_click: || A.submit_tool_grant()}
+                tool_grant_revoke := mod.widgets.HagencyAlertDanger{draw_bg +: {border_radius_br:7.0} text:A.t("Take Back","撤销") enabled:!H.busy && H.command==nil on_click: || A.submit_tool_grant()}
             }
         }}
         if kind=="binding_remove" {View{width:Fill height:Fit flow:Down
@@ -19717,9 +19728,9 @@ alert_layer := View{width:Fill height:Fill flow:Down align:Align{y:1.0} new_batc
             mod.widgets.HagencyAlertMessage{text:A.t("The Agent can get a new approval room later.","以后可以为 Agent 再建立审批对话。")}
             mod.widgets.HagencyDivider{}
             View{width:Fill height:44 flow:Right
-                binding_cancel := mod.widgets.HagencyAlertBold{text:A.t("Cancel","取消") enabled:!H.busy && H.command==nil on_click: || {if !H.busy && H.command==nil {H.binding_confirm=false A.redraw()}}}
+                binding_cancel := mod.widgets.HagencyAlertBold{draw_bg +: {border_radius_bl:7.0} text:A.t("Cancel","取消") enabled:!H.busy && H.command==nil on_click: || {if !H.busy && H.command==nil {H.binding_confirm=false A.redraw()}}}
                 mod.widgets.HagencyVDivider{}
-                binding_remove := mod.widgets.HagencyAlertDanger{text:A.t("Remove","移除") enabled:!H.busy && H.command==nil on_click: || A.submit_binding()}
+                binding_remove := mod.widgets.HagencyAlertDanger{draw_bg +: {border_radius_br:7.0} text:A.t("Remove","移除") enabled:!H.busy && H.command==nil on_click: || A.submit_binding()}
             }
         }}
         if kind=="server_revoke" || kind=="server_reject" {View{width:Fill height:Fit flow:Down
@@ -19728,10 +19739,10 @@ alert_layer := View{width:Fill height:Fill flow:Down align:Align{y:1.0} new_batc
             mod.widgets.HagencyAlertMessage{text:if kind=="server_revoke" {A.t("You can ask to join again later.","以后可以重新申请加入。")} else {A.t("Its owner can ask again later.","它的所有者以后可以重新申请。")}}
             mod.widgets.HagencyDivider{}
             View{width:Fill height:44 flow:Right
-                server_cancel := mod.widgets.HagencyAlertBold{text:A.t("Cancel","取消") enabled:!H.busy on_click: || {H.confirm="" A.redraw()}}
+                server_cancel := mod.widgets.HagencyAlertBold{draw_bg +: {border_radius_bl:7.0} text:A.t("Cancel","取消") enabled:!H.busy on_click: || {H.confirm="" A.redraw()}}
                 mod.widgets.HagencyVDivider{}
-                if kind=="server_revoke" {server_confirm := mod.widgets.HagencyAlertDanger{text:A.t("Close","关闭连接") enabled:!H.busy && H.command==nil on_click: || A.revoke()}}
-                if kind=="server_reject" {server_confirm := mod.widgets.HagencyAlertDanger{text:A.t("Decline","拒绝") enabled:!H.busy && H.command==nil on_click: || A.decide(false)}}
+                if kind=="server_revoke" {server_confirm := mod.widgets.HagencyAlertDanger{draw_bg +: {border_radius_br:7.0} text:A.t("Close","关闭连接") enabled:!H.busy && H.command==nil on_click: || A.revoke()}}
+                if kind=="server_reject" {server_confirm := mod.widgets.HagencyAlertDanger{draw_bg +: {border_radius_br:7.0} text:A.t("Decline","拒绝") enabled:!H.busy && H.command==nil on_click: || A.decide(false)}}
             }
         }}
         if kind=="create_trust" {View{width:Fill height:Fit flow:Down
@@ -19740,9 +19751,9 @@ alert_layer := View{width:Fill height:Fill flow:Down align:Align{y:1.0} new_batc
             mod.widgets.HagencyAlertMessage{text:A.t("Only do this if you trust everyone who can request this pool. You can change it later.","请只在你信任所有申请者时开启。以后可以再改。")}
             mod.widgets.HagencyDivider{}
             View{width:Fill height:44 flow:Right
-                resource_create_trust_cancel := mod.widgets.HagencyAlertBold{text:A.t("Cancel","取消") enabled:!H.busy on_click: || {H.create_trust_ask="" A.redraw()}}
+                resource_create_trust_cancel := mod.widgets.HagencyAlertBold{draw_bg +: {border_radius_bl:7.0} text:A.t("Cancel","取消") enabled:!H.busy on_click: || {H.create_trust_ask="" A.redraw()}}
                 mod.widgets.HagencyVDivider{}
-                resource_create_trust_confirm := mod.widgets.HagencyAlertDanger{text:A.t("Trust Fully","完全信任") enabled:!H.busy && H.command==nil on_click: || A.confirm_resource_trust()}
+                resource_create_trust_confirm := mod.widgets.HagencyAlertDanger{draw_bg +: {border_radius_br:7.0} text:A.t("Trust Fully","完全信任") enabled:!H.busy && H.command==nil on_click: || A.confirm_resource_trust()}
             }
         }}
         if kind=="default_policy" {View{width:Fill height:Fit flow:Down
@@ -19752,11 +19763,11 @@ alert_layer := View{width:Fill height:Fill flow:Down align:Align{y:1.0} new_batc
             mod.widgets.HagencyAlertMessage{text:if full {A.t("Only do this if you trust everyone who can request this pool. Existing Agents keep their own permissions.","请只在你信任所有申请者时开启。现有 Agent 保持各自的权限。")} else {A.t("Existing Agents keep their own permissions.","现有 Agent 保持各自的权限。")}}
             mod.widgets.HagencyDivider{}
             View{width:Fill height:44 flow:Right
-                if full {default_policy_cancel := mod.widgets.HagencyAlertBold{text:A.t("Cancel","取消") enabled:!H.busy on_click: || {H.dpol.ask=nil A.redraw()}}}
-                if !full {default_policy_cancel := mod.widgets.HagencyAlertButton{text:A.t("Cancel","取消") enabled:!H.busy on_click: || {H.dpol.ask=nil A.redraw()}}}
+                if full {default_policy_cancel := mod.widgets.HagencyAlertBold{draw_bg +: {border_radius_bl:7.0} text:A.t("Cancel","取消") enabled:!H.busy on_click: || {H.dpol.ask=nil A.redraw()}}}
+                if !full {default_policy_cancel := mod.widgets.HagencyAlertButton{draw_bg +: {border_radius_bl:7.0} text:A.t("Cancel","取消") enabled:!H.busy on_click: || {H.dpol.ask=nil A.redraw()}}}
                 mod.widgets.HagencyVDivider{}
-                if full {default_policy_save := mod.widgets.HagencyAlertDanger{text:A.t("Trust Fully","完全信任") enabled:!H.busy && H.command==nil on_click: || A.dpol_commit()}}
-                if !full {default_policy_save := mod.widgets.HagencyAlertBold{text:A.t("Use Standard","改为标准") enabled:!H.busy && H.command==nil on_click: || A.dpol_commit()}}
+                if full {default_policy_save := mod.widgets.HagencyAlertDanger{draw_bg +: {border_radius_br:7.0} text:A.t("Trust Fully","完全信任") enabled:!H.busy && H.command==nil on_click: || A.dpol_commit()}}
+                if !full {default_policy_save := mod.widgets.HagencyAlertBold{draw_bg +: {border_radius_br:7.0} text:A.t("Use Standard","改为标准") enabled:!H.busy && H.command==nil on_click: || A.dpol_commit()}}
             }
         }}
     }}}

@@ -597,3 +597,103 @@ let pool_containers_fixture_toggle=fn(){{A.pool_containers_toggle()}}
         }
     }
 }
+
+/// Every Hagency alert card button compiles its own flat `box_all` shader
+/// (distinct from `RinxKeyButton`'s base shader) with zero shader-lowering
+/// errors, binds `border_radius_bl`/`border_radius_br` and `color_focus`
+/// uniforms, and sets the exact bottom-corner radii per alert layout.
+/// Includes a negative control proving a broken alert shader is caught via
+/// `shader_error::take()` rather than masked by fallback to the base shader.
+#[test]
+fn alert_card_buttons_compile_flat_shader_and_bind_corner_radii() {
+    use makepad_widgets::makepad_draw::makepad_platform::shader_error;
+
+    const CASES: &[(&str, &str, &str, &[(&str, f32, f32)])] = &[
+        ("policy", "nil", "false", &[("local_discard_confirm", 0.0, 0.0), ("local_discard_keep", 7.0, 7.0)]),
+        ("model", "nil", "false", &[("local_discard_confirm", 0.0, 0.0), ("local_discard_keep", 7.0, 7.0)]),
+        ("pool", "nil", "false", &[("local_discard_keep", 7.0, 0.0), ("local_discard_confirm", 0.0, 7.0)]),
+        ("encrypt", "nil", "false", &[("local_encrypt_cancel", 7.0, 0.0), ("local_encrypt_confirm", 0.0, 7.0)]),
+        ("failure", "nil", "false", &[("local_failure_ok", 7.0, 7.0)]),
+        ("failure", "{}", "false", &[("local_failure_discard", 7.0, 0.0), ("local_failure_recheck", 0.0, 7.0)]),
+        ("retire", "nil", "false", &[("local_retire_confirm", 0.0, 0.0), ("local_retire_cancel", 7.0, 7.0)]),
+        ("resource_publish", "nil", "false", &[("resource_publish_cancel", 7.0, 0.0), ("resource_publish_confirm", 0.0, 7.0)]),
+        ("resource_publish", "nil", "true", &[("resource_publish_cancel", 7.0, 0.0), ("resource_publish_confirm", 0.0, 7.0)]),
+    ];
+    let mut open = String::from(OPEN);
+    for (i, (kind, kept, listed, _)) in CASES.iter().enumerate() {
+        open.push_str(&format!(
+            "\nlet alert_probe_{i}=fn(){{\n H.busy=false H.command=nil H.local_pending=\"\" H.local_discard=\"\" H.local_after=\"\" H.local_confirm=\"\"\n H.local_failure=\"hagency.personal_agents.policy\" H.local_kept={kept} H.local_failure_reason=\"x\" H.local_failure_code=\"\"\n H.personal_detail=nil H.personal_id=\"l1\" H.resource_detail={{resource:{{published:{listed}}}}} H.web.publicationReview=true\n A.alert_kind=fn(){{return \"{kind}\"}}\n A.redraw()\n}}\n"
+        ));
+    }
+
+    let source = include_str!("../../apps/hagency/bundle/main.splash");
+    let _ = shader_error::take();
+    let (mut cx, card) = fixture_with_open(source, &open);
+    let base_id = cx.with_vm(|vm| {
+        let value = vm.eval(script! {use mod.prelude.widgets.* use mod.widgets.* RinxKeyButton{text: "Base"}});
+        let widget = WidgetRef::script_from_value(vm, value);
+        widget
+            .borrow::<crate::miniapps::design::MiniAppButton>()
+            .and_then(|b| b.draw_bg.draw_vars.draw_shader_id)
+            .expect("base RinxKeyButton shader compiled")
+    });
+    assert_eq!(shader_error::take(), None, "unexpected shader error during fixture setup");
+    assert!(card.last_errors().is_empty(), "{:?}", card.last_errors());
+
+    let bl_key = LiveId::from_str("border_radius_bl");
+    let br_key = LiveId::from_str("border_radius_br");
+    let focus_color_key = LiveId::from_str("color_focus");
+    let focus_inst_key = LiveId::from_str("focus");
+    for (i, (kind, kept, listed, buttons)) in CASES.iter().enumerate() {
+        let _ = shader_error::take();
+        assert!(card.call_script_fn(&mut cx, LiveId::from_str(&format!("alert_probe_{i}")), &[]));
+        cx.handle_script_tasks();
+        draw_card(&mut cx, &card);
+        assert!(card.last_errors().is_empty(), "case {kind}/{kept}/{listed}: {:?}", card.last_errors());
+        assert_eq!(shader_error::take(), None, "case {kind}/{kept}/{listed}: alert shader compile error");
+        for &(btn_id, want_bl, want_br) in *buttons {
+            let found = targets(&card, LiveId::from_str(btn_id));
+            assert!(!found.is_empty(), "case {kind}/{kept}/{listed}: {btn_id} missing");
+            for widget in found {
+                let button = widget.borrow::<crate::miniapps::design::MiniAppButton>().expect("MiniAppButton");
+                let alert_id = button.draw_bg.draw_vars.draw_shader_id.expect("alert button shader compiled");
+                assert_ne!(alert_id, base_id, "case {kind}/{kept}/{listed} {btn_id} must not fall back to base RinxKeyButton shader");
+                let mapping = &cx.draw_shaders.shaders[alert_id.index].mapping;
+                let bl_input = mapping.dyn_uniforms.inputs.iter().find(|u| u.id == bl_key)
+                    .expect("alert shader must bind border_radius_bl uniform");
+                let br_input = mapping.dyn_uniforms.inputs.iter().find(|u| u.id == br_key)
+                    .expect("alert shader must bind border_radius_br uniform");
+                assert!(
+                    mapping.dyn_uniforms.inputs.iter().any(|u| u.id == focus_color_key),
+                    "alert shader must bind color_focus uniform"
+                );
+                assert!(
+                    mapping.instances.inputs.iter().any(|u| u.id == focus_inst_key)
+                        || mapping.dyn_instances.inputs.iter().any(|u| u.id == focus_inst_key),
+                    "alert shader must bind focus instance"
+                );
+                let got_bl = button.draw_bg.draw_vars.dyn_uniforms[bl_input.offset];
+                let got_br = button.draw_bg.draw_vars.dyn_uniforms[br_input.offset];
+                assert_eq!(
+                    (got_bl, got_br),
+                    (want_bl, want_br),
+                    "case {kind}/{kept}/{listed} {btn_id}: corner radii mismatch"
+                );
+            }
+        }
+    }
+    card.set_text(&mut cx, "");
+
+    // Negative control: a broken alert pixel function must surface via shader_error::take().
+    let marker = "sdf.box_all(0.0,0.0,self.rect_size.x,self.rect_size.y,0.0,0.0,";
+    assert!(source.contains(marker), "patched alert shader marker expected");
+    let broken = source.replace(marker, "sdf.box_all_missing(0.0,0.0,self.rect_size.x,self.rect_size.y,0.0,0.0,");
+    let _ = shader_error::take();
+    let (mut bad_cx, bad_card) = fixture_with_open(&broken, &open);
+    assert!(bad_card.call_script_fn(&mut bad_cx, id!(alert_probe_0), &[]));
+    bad_cx.handle_script_tasks();
+    draw_card(&mut bad_cx, &bad_card);
+    let err = shader_error::take().expect("negative control: broken alert shader must emit a shader error");
+    assert!(err.contains("box_all_missing"), "unexpected shader error: {err}");
+    bad_card.set_text(&mut bad_cx, "");
+}
