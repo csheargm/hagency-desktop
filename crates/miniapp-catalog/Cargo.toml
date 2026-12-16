@@ -15,6 +15,11 @@ base64 = "0.22"
 ed25519-dalek = { version = "3", features = ["rand_core"] }
 hex = "0.4"
 rand_core = { version = "0.9", features = ["os_rng"] }
+semver = "1"
+sha2 = "0.10"
+sigstore-trust-root = { version = "=0.14.0", default-features = false }
+sigstore-types = "=0.14.0"
+sigstore-verify = { version = "=0.14.0", default-features = false }
 ureq = "3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

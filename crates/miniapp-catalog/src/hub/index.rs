@@ -59,7 +59,7 @@ fn contract_manifest<'de, D: Deserializer<'de>>(deserializer: D) -> Result<AppMa
     AppManifest::parse(&value.to_string()).map_err(serde::de::Error::custom)
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Source {
     pub repository: String,
@@ -132,6 +132,11 @@ pub struct Catalog {
     /// When this catalog was signed, ISO 8601.
     pub published: String,
     pub entries: Vec<Entry>,
+    /// Shared WebAssembly components published alongside apps (App Hub ADR 0003).
+    /// Kept as JSON values so future component fields never break catalog reading;
+    /// v2 history checks still enforce append-only monotonicity on `(id, version)`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub components: Vec<Value>,
     /// Hex ed25519 signature by the hub's working key.
     #[serde(default)]
     pub signature: Option<String>,
@@ -159,6 +164,7 @@ impl Catalog {
             sequence,
             published: published.to_string(),
             entries,
+            components: Vec::new(),
             signature: None,
             key: None,
         }

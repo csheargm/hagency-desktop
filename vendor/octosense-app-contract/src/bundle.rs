@@ -15,6 +15,17 @@ use std::path::{Path, PathBuf};
 /// The file inside a bundle that carries its manifest.
 pub const MANIFEST_FILE: &str = "manifest.json";
 
+/// Join a bundle-relative path's components with `/`, matching the original
+/// Unix producer encoding on Windows without rewriting literal backslashes in
+/// Unix filenames.
+pub fn portable_path(relative: &Path) -> String {
+    relative
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 /// Hex blake3 over the bundle's files, in the canonical order.
 pub fn digest_dir(root: &Path) -> Result<String, String> {
     let mut files = Vec::new();
@@ -26,13 +37,7 @@ pub fn digest_dir(root: &Path) -> Result<String, String> {
         // Path, then length, then content: without the length a file ending
         // where the next path begins could be shuffled without changing the
         // digest.
-        // A producer's Unix digest must also verify on Windows. Join path
-        // components rather than replacing backslashes in Unix filenames.
-        let canonical = relative
-            .components()
-            .map(|component| component.as_os_str().to_string_lossy())
-            .collect::<Vec<_>>()
-            .join("/");
+        let canonical = portable_path(relative);
         hasher.update(canonical.as_bytes());
         hasher.update(&[0]);
         hasher.update(&(bytes.len() as u64).to_le_bytes());

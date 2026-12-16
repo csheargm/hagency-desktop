@@ -96,3 +96,13 @@ A manifest naming one of them now names an unknown capability. Saved requests
 for them still decode on the native host, which answers a retry with
 `management_operation_retired`. This is an embedded Desktop extension, not a
 published App Hub contract.
+
+Upstream 1.12.0 incremental sync (2026-12-16): synced additive manifest and
+verification semantics from `OctoSense-org/OctoSense-App-Hub` (`SCHEMA_MINOR = 1`
+with `WindowHint`, `Integrity.github` / `GithubPublisher` and `publisher-github-v1`,
+`host_api` / `backend` / `components` with `check_requires()` and `check_host_apis()`,
+`RESERVED_HOST_FILE_IDS`, upstream `KNOWN_FEATURES` and `KNOWN_CAPABILITIES`,
+`bundle::portable_path`, and fail-closed `SignatureVerifier::verify_github` /
+`verify_manifest` invoked by `admit_digest`). Preserved all local Hagency and
+Palpo extensions (`src/hagency.rs`, `src/palpo.rs`, `hagency-management-v1`,
+`palpo-*-v1`, Windows `/` bundle digest repair, and `tests/hagency.rs`).

@@ -28,9 +28,15 @@ impl Remote {
             .map_err(|e| format!("{url}: {e}"))
     }
 
-    /// The catalog's text, unverified.
+    /// The legacy catalog's text, unverified.
     pub fn catalog(&self) -> Result<String, String> {
         self.get("catalog.json")
+    }
+
+    /// The GitHub-attested v2 catalog's text, unverified. A missing or invalid
+    /// response must never cause a caller to fall back to the legacy catalog.
+    pub fn github_catalog(&self) -> Result<String, String> {
+        self.get("catalog-v2.json")
     }
 
     /// An artifact's pack, unverified.

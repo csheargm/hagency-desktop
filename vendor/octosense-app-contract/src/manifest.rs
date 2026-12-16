@@ -18,17 +18,42 @@ use std::collections::BTreeMap;
 pub const SCHEMA: u32 = 1;
 
 /// The newest `schema_minor` this build knows: which additions to schema 1
-/// it understands. `0` is the grammar of `1.0.0`. A manifest may carry a
+/// it understands. `0` is the grammar of `1.0.0`; `1` adds
+/// [`AppManifest::window`] (contract `1.12.0`). A manifest may carry a
 /// higher `schema_minor` (it records what the manifest uses, and asks for
 /// nothing by itself); what a host must understand is listed in
 /// [`AppManifest::requires`].
-pub const SCHEMA_MINOR: u32 = 0;
+pub const SCHEMA_MINOR: u32 = 1;
+
+/// The first `schema_minor` that knows [`AppManifest::window`].
+const WINDOW_SCHEMA_MINOR: u32 = 1;
+
+/// The widths and heights, in points, a [`WindowHint`] may ask for.
+const WINDOW_WIDTHS: std::ops::RangeInclusive<u32> = 320..=4096;
+const WINDOW_HEIGHTS: std::ops::RangeInclusive<u32> = 240..=4096;
 
 /// The features a manifest may list in [`AppManifest::requires`] and this
 /// build honours. Empty in `1.0.0`: every feature added in `1.x` that
 /// restricts or changes what an app gets is added here, with the field
 /// that carries it, in the same release.
-pub const KNOWN_FEATURES: &[&str] = &["hagency-management-v1", "palpo-admin-v1", "palpo-account-navigation-v1", "palpo-agent-navigation-v1", "palpo-actions-room-v1", "palpo-project-room-picker-v1"];
+pub const KNOWN_FEATURES: &[&str] = &[
+    "hagency-management-v1",
+    "palpo-admin-v1",
+    "palpo-account-navigation-v1",
+    "palpo-agent-navigation-v1",
+    "palpo-actions-room-v1",
+    "palpo-project-room-picker-v1",
+    "host-api-v1",
+    "backend-api-v1",
+    "script-tools-v1",
+    "publisher-github-v1",
+    "wasm-components-v1",
+    "wasm-shared-components-v1",
+];
+
+/// The most shared components one manifest may name
+/// ([`AppManifest::components`]).
+pub const MAX_COMPONENTS: usize = 8;
 
 /// Parse a manifest: [`AppManifest::parse`].
 pub fn parse(json: &str) -> Result<AppManifest, String> {
@@ -39,8 +64,13 @@ pub fn parse(json: &str) -> Result<AppManifest, String> {
 /// capability that is not here cannot be granted, so adding one is a change
 /// to this file and to the service that enforces it, together.
 pub const KNOWN_CAPABILITIES: &[&str] = &[
+    // Read implemented API descriptions; this does not grant their capabilities.
+    "runtime",
     // Read and write inside the app's own storage jail.
     "storage",
+    // Import or export a file the person chooses in the host's native dialog.
+    // This grants no arbitrary path access and does not imply storage.
+    "files",
     // Make requests, but only to the hosts in `network.hosts`.
     "net",
     // Raise a prompt the person answers (a permission ask, a confirmation).
@@ -58,8 +88,10 @@ pub const KNOWN_CAPABILITIES: &[&str] = &[
     // Open any public https page in the system WebView, which gets no way
     // back into the app: a reader for the stories it lists.
     "web",
-    // Record sound with a camera video.
+    // Record bounded sound in the foreground, including camera videos.
     "microphone",
+    // Play local app audio in the foreground; no recording or storage grant.
+    "audio",
     // Offer what it captures to the system photo library, where other apps
     // can see it; without this, captures stay in the app's own storage.
     "library",
@@ -67,6 +99,21 @@ pub const KNOWN_CAPABILITIES: &[&str] = &[
     // person signs in to on the host's own sheet. The app never holds the
     // password or the connection.
     "mail",
+    // Host-owned OAuth connection lifecycle. Returns app-bound handles, never tokens.
+    "auth",
+    // GitHub repository reads and host-reviewed Markdown commits.
+    "github",
+    // Google Calendar connector; distinct from the local system calendar.
+    "gcalendar",
+    // Google Gmail API connector; distinct from the IMAP/SMTP mail service.
+    "gmail",
+    // Calendar's local event store and UI. The service additionally checks
+    // owning app identity; this is not Google/Android calendar access.
+    "calendar",
+    // Public native calendar access, scoped to calendars the person selects.
+    // Distinct from os.calendar's store and the Google Calendar connector.
+    // The host must implement the declared methods and enforce native consent.
+    "device_calendar",
     // See and arrange the assistant's LLM providers through the host's llm
     // service. Keys are typed, shown as a QR and scanned only on the host's
     // own sheets; the app sees masked status, never a key.
@@ -75,6 +122,9 @@ pub const KNOWN_CAPABILITIES: &[&str] = &[
     // schedule into the app's store, and the items' text. The app never
     // fetches arbitrary sites itself through it.
     "news",
+    // App-owned media libraries and recommendations; no OS gallery/account grant.
+    "photos",
+    "youtube",
     // Publish cards to the glance screen through the host's glance service:
     // L0 cards the shell checks, caps, rate-limits and expires, keyed to the
     // app itself. The app sees only its own cards and a card opens only it.
@@ -98,6 +148,23 @@ pub const KNOWN_CAPABILITIES: &[&str] = &[
     // inside its domain lists. More reach than `research`, which only reads
     // search results; neither implies the other.
     "crawl",
+    // Run the app's own WebAssembly functions (its bundle's `fns/*.wasm`)
+    // through the host's `wasm` service, in a sandbox with a deadline and a
+    // memory cap.
+    "wasm",
+    // The craft engines (OctoSense ADR 0013), each behind its host service.
+    "sheet",
+    "photo",
+    "word",
+    "deck",
+    "cad",
+    "light",
+    "sound",
+    "design",
+    "film",
+    "effect",
+    "vector",
+    "pdf",
     // Host services reached by exact name (App Hub's `services`). Each is
     // a separate consent: a host adapter checks the exact name, the person's
     // per-instance grant and its own ceilings on every request. A prefix is
@@ -434,6 +501,24 @@ pub struct AppManifest {
     /// manifest written before it existed signs exactly as it did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub research: Option<ResearchScope>,
+    /// Required and optional API ABI versions, checked again by the running host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_api: Option<crate::host_api::HostApiRequirements>,
+    /// Public developer backend registration. Tokens remain host-owned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<crate::backend::BackendRegistration>,
+    /// Shared WebAssembly components from App Hub's catalog that the app's
+    /// functions use (App Hub ADR 0003), each pinned to one exact version
+    /// and digest, so the app's code never changes without an app update.
+    /// Requires the `wasm-shared-components-v1` host ABI.
+    /// Skipped when empty, so a manifest written before it existed signs
+    /// exactly as it did.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub components: Vec<ComponentDependency>,
+    /// The size the app prefers its desktop window to open at, in points
+    /// ([`WindowHint`]). A hint, not a grant; requires `schema_minor` 1 or later.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<WindowHint>,
     /// Features added in `1.x` that this manifest needs a host to honour,
     /// because they restrict or change what the app gets. A host that does
     /// not know one ([`KNOWN_FEATURES`]) refuses the app rather than run it
@@ -468,6 +553,113 @@ pub struct Integrity {
     /// requires signing. Verified by a [`crate::verify::SignatureVerifier`].
     #[serde(default)]
     pub signature: Option<Signature>,
+    /// GitHub Actions provenance over the canonical manifest. Requires a
+    /// host that understands `publisher-github-v1`; never an unsigned fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github: Option<GithubPublisher>,
+}
+
+/// Immutable GitHub workflow identity for one release. The attestation is
+/// excluded from signing bytes; these identity fields are included.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct GithubPublisher {
+    /// Exact owner/repository spelling in the authenticated GitHub claims.
+    pub repository: String,
+    pub repository_id: String,
+    pub owner_id: String,
+    /// Repository-local workflow, such as `.github/workflows/publish-app.yml`.
+    pub workflow: String,
+    /// Exactly `v` followed by the manifest version.
+    pub tag: String,
+    /// Lowercase immutable Git commit SHA (40 hex characters).
+    pub commit: String,
+    /// Sigstore v0.3 bundle from actions/attest, attached after preparation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attestation: Option<serde_json::Value>,
+}
+
+impl GithubPublisher {
+    pub fn validate(&self, version: &str) -> Result<(), String> {
+        let parts: Vec<_> = self.repository.split('/').collect();
+        if parts.len() != 2
+            || parts.iter().any(|s| {
+                s.is_empty()
+                    || s.len() > 100
+                    || *s == "."
+                    || *s == ".."
+                    || s.ends_with(".git")
+                    || !s
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+            })
+        {
+            return Err("GitHub publisher repository must be owner/repo".into());
+        }
+        for id in [&self.repository_id, &self.owner_id] {
+            if id.is_empty()
+                || id.len() > 20
+                || id.starts_with('0')
+                || !id.bytes().all(|b| b.is_ascii_digit())
+            {
+                return Err(
+                    "GitHub publisher requires nonzero numeric repository and owner IDs".into(),
+                );
+            }
+        }
+        let name = self
+            .workflow
+            .strip_prefix(".github/workflows/")
+            .ok_or("publisher workflow must be repository-local")?;
+        if name.is_empty()
+            || name.len() > 100
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+            || !(name.ends_with(".yml") || name.ends_with(".yaml"))
+        {
+            return Err("publisher workflow must name one YAML file in .github/workflows".into());
+        }
+        if self.tag != format!("v{version}")
+            || self.tag.len() > 128
+            || !self
+                .tag
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.+".contains(&b))
+        {
+            return Err("publisher tag must be v followed by the exact manifest version".into());
+        }
+        if self.commit.len() != 40
+            || !self
+                .commit
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err("publisher commit must be a lowercase 40-character Git SHA".into());
+        }
+        if let Some(proof) = &self.attestation {
+            if !proof.is_object()
+                || serde_json::to_vec(proof).map_err(|e| e.to_string())?.len() > 48 * 1024
+            {
+                return Err("publisher attestation must be an object of at most 48 KiB".into());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn repository_url(&self) -> String {
+        format!("https://github.com/{}", self.repository)
+    }
+
+    pub fn workflow_uri(&self) -> String {
+        format!(
+            "{}/{}@refs/tags/{}",
+            self.repository_url(),
+            self.workflow,
+            self.tag
+        )
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -485,6 +677,193 @@ impl Signature {
     /// it to `integrity.signature`.
     pub fn new(key_id: impl Into<String>, value: impl Into<String>) -> Self {
         Signature { key_id: key_id.into(), value: value.into() }
+    }
+}
+
+/// One shared component an app uses (App Hub ADR 0003): the catalog's
+/// component `id` at exactly `version`, whose WebAssembly file hashes to
+/// `blake3`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct ComponentDependency {
+    /// The app's own name for it: `[a-z][a-z0-9_]{0,31}`, unique in the
+    /// manifest.
+    #[serde(rename = "as")]
+    pub alias: String,
+    /// The component's catalog id. Component ids follow the app id rules
+    /// and never start with `os.` ([`check_component_id`]).
+    pub id: String,
+    /// One exact semantic version, `major.minor.patch` (with an optional
+    /// pre-release and build), never a range.
+    pub version: String,
+    /// Lowercase hex BLAKE3 of the component's `.wasm` file, 64 characters.
+    pub blake3: String,
+}
+
+impl ComponentDependency {
+    /// A dependency on `id` at `version` with digest `blake3`, called `alias`.
+    pub fn new(
+        alias: impl Into<String>,
+        id: impl Into<String>,
+        version: impl Into<String>,
+        blake3: impl Into<String>,
+    ) -> Self {
+        ComponentDependency {
+            alias: alias.into(),
+            id: id.into(),
+            version: version.into(),
+            blake3: blake3.into(),
+        }
+    }
+
+    /// How a person or a log names it: `markdown (org.example.markdown 1.2.0)`.
+    pub fn describe(&self) -> String {
+        format!("{} ({} {})", self.alias, self.id, self.version)
+    }
+
+    fn check(&self) -> Result<(), String> {
+        let alias = self.alias.as_bytes();
+        if alias.is_empty()
+            || alias.len() > 32
+            || !alias[0].is_ascii_lowercase()
+            || !alias
+                .iter()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_')
+        {
+            return Err(format!(
+                "component name {:?} must match [a-z][a-z0-9_]{{0,31}}",
+                self.alias
+            ));
+        }
+        check_component_id(&self.id).map_err(|e| format!("component {}: {e}", self.alias))?;
+        if !is_exact_version(&self.version) {
+            return Err(format!(
+                "component {} names version {:?}; a component is pinned to one exact semantic version (major.minor.patch), never a range",
+                self.alias, self.version
+            ));
+        }
+        if self.blake3.len() != 64
+            || !self
+                .blake3
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(format!(
+                "component {}'s blake3 must be 64 lowercase hex characters",
+                self.alias
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The rules a shared component's id follows (App Hub ADR 0003).
+pub fn check_component_id(id: &str) -> Result<(), String> {
+    crate::policy::check_id_shape(id, "component id")?;
+    if id.starts_with("os.") {
+        return Err(format!(
+            "component id {id:?} is under os., which only system apps use"
+        ));
+    }
+    if check_reserved_id(id).is_err() {
+        return Err(format!(
+            "component id {id:?} is reserved: it, or its last segment {:?}, names a native app, the host or a host file",
+            short_id(id)
+        ));
+    }
+    Ok(())
+}
+
+/// Whether `version` is one exact semantic version (SemVer 2.0):
+/// `major.minor.patch`, numbers without leading zeros, then an optional
+/// `-pre.release` and `+build`.
+pub fn is_exact_version(version: &str) -> bool {
+    fn numeric(s: &str) -> bool {
+        !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && (s == "0" || !s.starts_with('0'))
+    }
+    fn identifiers(s: &str, pre: bool) -> bool {
+        s.split('.').all(|id| {
+            !id.is_empty()
+                && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                && (!pre || !id.bytes().all(|b| b.is_ascii_digit()) || numeric(id))
+        })
+    }
+    if version.is_empty() || version.len() > 64 {
+        return false;
+    }
+    let (rest, build) = match version.split_once('+') {
+        Some((rest, build)) => (rest, Some(build)),
+        None => (version, None),
+    };
+    let (core, pre) = match rest.split_once('-') {
+        Some((core, pre)) => (core, Some(pre)),
+        None => (rest, None),
+    };
+    let parts: Vec<&str> = core.split('.').collect();
+    let pre_ok = match pre {
+        Some(pre) => identifiers(pre, true),
+        None => true,
+    };
+    let build_ok = match build {
+        Some(build) => identifiers(build, false),
+        None => true,
+    };
+    parts.len() == 3 && parts.iter().all(|p| numeric(p)) && pre_ok && build_ok
+}
+
+/// The size an app prefers its desktop window to open at, in points
+/// ([`AppManifest::window`], `schema_minor` 1): `{"width": 1536, "height": 1024}`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct WindowHint {
+    /// Points, 320 to 4096.
+    pub width: u32,
+    /// Points, 240 to 4096.
+    pub height: u32,
+}
+
+impl WindowHint {
+    /// A hint of `width` by `height` points. [`parse`] checks the range; this
+    /// does not.
+    pub fn new(width: u32, height: u32) -> Self {
+        WindowHint { width, height }
+    }
+}
+
+/// What a derived, `deny_unknown_fields` `Deserialize` does, except that only
+/// an object is a window: serde would also read `[1536, 1024]` as one, which
+/// then serialises, and signs, as an object rather than as written.
+impl<'de> Deserialize<'de> for WindowHint {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::{Error, MapAccess, Visitor};
+        const FIELDS: &[&str] = &["width", "height"];
+        struct Object;
+        impl<'de> Visitor<'de> for Object {
+            type Value = WindowHint;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str(r#"an object {"width": <points>, "height": <points>}"#)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<WindowHint, A::Error> {
+                let (mut width, mut height) = (None, None);
+                while let Some(key) = map.next_key::<String>()? {
+                    let (slot, name) = match key.as_str() {
+                        "width" => (&mut width, "width"),
+                        "height" => (&mut height, "height"),
+                        other => return Err(A::Error::unknown_field(other, FIELDS)),
+                    };
+                    if slot.is_some() {
+                        return Err(A::Error::duplicate_field(name));
+                    }
+                    *slot = Some(map.next_value::<u32>()?);
+                }
+                Ok(WindowHint {
+                    width: width.ok_or_else(|| A::Error::missing_field("width"))?,
+                    height: height.ok_or_else(|| A::Error::missing_field("height"))?,
+                })
+            }
+        }
+        deserializer.deserialize_struct("WindowHint", FIELDS, Object)
     }
 }
 
@@ -721,14 +1100,34 @@ pub fn short_id(app_id: &str) -> &str {
 /// app may share one, and a host resolves another app's tool by its owner,
 /// not by its name.
 pub const RESERVED_NAMES: &[&str] = &[
-    "agents", "apphub", "appcard", "browser", "calculator", "card", "clock", "dev", "notes", "octos", "os", "reference",
-    "reminders", "rinx", "sheets", "shell", "system", "task", "terminal", "toolbox", "weather", "workflow",
+    "agents", "apphub", "appcard", "browser", "calculator", "card", "clock", "dev", "notes", "octos", "octoscode", "os",
+    "reference", "reminders", "rinx", "sheets", "shell", "system", "task", "terminal", "toolbox", "updater", "weather",
+    "workflow",
+];
+
+/// Exact app ids which would collide with host-owned files beneath an install
+/// root. These are not namespace suffixes: `org.example.json` remains valid.
+/// Compare without ASCII case so the rule also holds on case-insensitive hosts.
+pub const RESERVED_HOST_FILE_IDS: &[&str] = &[
+    "catalog.json",
+    "catalog.lock",
+    "catalog-v2.json",
+    "catalog-v2.lock",
 ];
 
 /// Refuse an app id that is, or whose namespace is, a [`RESERVED_NAMES`]
-/// entry. Every script app passes through it: [`crate::policy::resolve`],
+/// entry, or exactly matches a [`RESERVED_HOST_FILE_IDS`] entry ignoring case.
+/// Every script app passes through it: [`crate::policy::resolve`],
 /// App Hub's agent review (`AgentBundle::load`) and the store's gate.
 pub fn check_reserved_id(app_id: &str) -> Result<(), String> {
+    if RESERVED_HOST_FILE_IDS
+        .iter()
+        .any(|name| app_id.eq_ignore_ascii_case(name))
+    {
+        return Err(format!(
+            "app id {app_id:?} is reserved: it names a host catalog or cache lock file"
+        ));
+    }
     let namespace = short_id(app_id);
     if RESERVED_NAMES.contains(&app_id) {
         return Err(format!("app id {app_id:?} is reserved: it names a native app or the host itself"));
@@ -819,14 +1218,125 @@ impl AppManifest {
 
     /// Refuse a manifest that requires a feature this build does not know:
     /// running it would give the app less containment, or something other,
-    /// than its author declared.
+    /// than its author declared. Also refuse a known field its rules refuse:
+    /// `integrity.github`, `host_api`, `backend` and `components` without
+    /// their feature, or `window` below `schema_minor` 1 or out of range.
     pub fn check_requires(&self) -> Result<(), String> {
-        let unknown: Vec<&str> =
-            self.requires.iter().map(String::as_str).filter(|feature| !KNOWN_FEATURES.contains(feature)).collect();
+        let github_required = self.requires.iter().any(|f| f == "publisher-github-v1");
+        if github_required != self.integrity.github.is_some() {
+            return Err(
+                "GitHub publisher identity and publisher-github-v1 must be declared together"
+                    .into(),
+            );
+        }
+        if let Some(github) = &self.integrity.github {
+            if self.integrity.signature.is_some() {
+                return Err(
+                    "GitHub publisher identity cannot be combined with a legacy signature".into(),
+                );
+            }
+            github.validate(&self.version)?;
+        }
+        if let Some(api) = &self.host_api {
+            if !self.requires.iter().any(|f| f == "host-api-v1") {
+                return Err("host_api requires host-api-v1".into());
+            }
+            api.validate()?;
+        }
+        if let Some(backend) = &self.backend {
+            if !self.requires.iter().any(|f| f == "backend-api-v1") {
+                return Err("backend requires backend-api-v1".into());
+            }
+            if !self.storage.accounts {
+                return Err("backend requires storage.accounts".into());
+            }
+            backend.validate()?;
+        }
+        self.check_components()?;
+        self.check_window()?;
+        let unknown: Vec<&str> = self
+            .requires
+            .iter()
+            .map(String::as_str)
+            .filter(|feature| !KNOWN_FEATURES.contains(feature))
+            .collect();
         if unknown.is_empty() {
             return Ok(());
         }
         Err(format!("app {} needs a newer host: {}", self.id, unknown.join(", ")))
+    }
+
+    fn check_components(&self) -> Result<(), String> {
+        let required = self
+            .requires
+            .iter()
+            .any(|f| f == "wasm-shared-components-v1");
+        if !self.components.is_empty() && !required {
+            return Err("components requires wasm-shared-components-v1".into());
+        }
+        if self.components.len() > MAX_COMPONENTS {
+            return Err(format!(
+                "an app may name at most {MAX_COMPONENTS} components, not {}",
+                self.components.len()
+            ));
+        }
+        let mut aliases = std::collections::BTreeSet::new();
+        for component in &self.components {
+            component.check()?;
+            if !aliases.insert(component.alias.as_str()) {
+                return Err(format!("component name {:?} is used twice", component.alias));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_window(&self) -> Result<(), String> {
+        let Some(window) = &self.window else {
+            return Ok(());
+        };
+        if self.schema_minor < WINDOW_SCHEMA_MINOR {
+            return Err(format!(
+                "window requires \"schema_minor\": {WINDOW_SCHEMA_MINOR} or later, so that hosts which predate window ignore it instead of refusing the app"
+            ));
+        }
+        if !WINDOW_WIDTHS.contains(&window.width) {
+            return Err(format!(
+                "window width must be {} to {} points, not {}",
+                WINDOW_WIDTHS.start(),
+                WINDOW_WIDTHS.end(),
+                window.width
+            ));
+        }
+        if !WINDOW_HEIGHTS.contains(&window.height) {
+            return Err(format!(
+                "window height must be {} to {} points, not {}",
+                WINDOW_HEIGHTS.start(),
+                WINDOW_HEIGHTS.end(),
+                window.height
+            ));
+        }
+        Ok(())
+    }
+
+    /// Device-side compatibility. Admission validates declarations separately;
+    /// installers and runners must supply their actual implemented API versions.
+    pub fn check_host_apis(&self, available: &BTreeMap<String, u32>) -> Result<(), String> {
+        if let Some(api) = &self.host_api {
+            api.check_available(available)?;
+        }
+        for (feature, method) in [
+            ("host-api-v1", "app_policy.device_consent"),
+            ("backend-api-v1", "auth.backend.request"),
+            ("script-tools-v1", "app_tools.dispatch"),
+        ] {
+            if self.requires.iter().any(|f| f == feature) && available.get(method) != Some(&1) {
+                return Err(format!(
+                    "app {} needs a host implementing {method}@1",
+                    self.id
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// The research scope as the host grants it (normalised), for the words
@@ -842,6 +1352,9 @@ impl AppManifest {
     pub fn signing_bytes(&self) -> Result<Vec<u8>, String> {
         let mut bare = self.clone();
         bare.integrity.signature = None;
+        if let Some(github) = &mut bare.integrity.github {
+            github.attestation = None;
+        }
         let mut value = serde_json::to_value(&bare).map_err(|e| e.to_string())?;
         // A newer manifest was signed with the fields this build ignored.
         crate::lenient::restore(&mut value, &self.ignored);

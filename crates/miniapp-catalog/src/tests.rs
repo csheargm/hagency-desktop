@@ -315,17 +315,168 @@ fn app_removed_from_catalog_remains_removable_in_the_library() {
 }
 
 #[test]
-#[ignore = "contacts the production GitHub catalog; run explicitly"]
-fn production_catalog_verifies_with_the_shared_anchor() {
+#[ignore = "contacts the production GitHub catalog-v2; run explicitly"]
+fn production_catalog_verifies_with_github_provenance_and_installs_app() {
     let root = tempfile::tempdir().unwrap();
     let mut client = Client::production(root.path().into(), "macos").unwrap();
     let snapshot = client.refresh();
     assert!(snapshot.verified, "{:?}", snapshot.warning);
     assert!(snapshot.warning.is_none(), "{:?}", snapshot.warning);
-    println!(
-        "Verified production App Hub: {} entries",
-        snapshot.apps.len()
+    let seq = client.store.catalog().unwrap().sequence;
+    assert!(seq >= 17, "expected catalog-v2 sequence >= 17, got {seq}");
+    assert!(
+        root.path().join("catalog-v2.json").is_file(),
+        "v2 catalog cache must be persisted to catalog-v2.json"
     );
+    assert!(
+        !root.path().join("catalog.json").exists(),
+        "v2 client must never write legacy catalog.json"
+    );
+
+    let mut available_count = 0usize;
+    let mut unavailable_count = 0usize;
+    for app in &snapshot.apps {
+        match &app.status {
+            Status::Available => {
+                available_count += 1;
+                println!("AVAILABLE: {} ({}) v{}", app.id, app.name, app.version);
+            }
+            Status::Unavailable(reason) => {
+                unavailable_count += 1;
+                println!("UNAVAILABLE: {} ({}) v{} -> {reason}", app.id, app.name, app.version);
+            }
+            other => {
+                println!("OTHER({other:?}): {} ({}) v{}", app.id, app.name, app.version);
+            }
+        }
+    }
+    println!(
+        "Verified production App Hub v2 (seq={seq}): total={} available={} unavailable={}",
+        snapshot.apps.len(),
+        available_count,
+        unavailable_count
+    );
+    assert!(available_count >= 1, "expected at least one compatible v2 app");
+
+    // Pick a real compatible v2 app (prefer cameracard), install, verify-open,
+    // and verify offline restart from the cached catalog-v2.json.
+    let target = snapshot
+        .apps
+        .iter()
+        .find(|a| a.id == "io.github.ymote.cameracard" && matches!(a.status, Status::Available))
+        .or_else(|| snapshot.apps.iter().find(|a| matches!(a.status, Status::Available)))
+        .expect("compatible v2 app");
+    let approval = Consent {
+        id: target.id.clone(),
+        entry: target.consent.clone(),
+    };
+    let installed_snap = client.install(&approval).unwrap();
+    let installed_app = installed_snap
+        .apps
+        .iter()
+        .find(|a| a.id == target.id)
+        .unwrap();
+    assert_eq!(installed_app.status, Status::Installed);
+    let bundle = client.open(&approval).unwrap();
+    bundle.verify(&bundle.root).unwrap();
+    println!("Installed and verified live v2 app: {} v{}", target.id, target.version);
+
+    drop(client);
+    // Restart offline (no refresh) using only the persisted catalog-v2.json cache.
+    let offline = Client::production(root.path().into(), "macos").unwrap();
+    assert!(offline.snapshot().verified);
+    let reopened = offline.open(&approval).unwrap();
+    reopened.verify(&reopened.root).unwrap();
+}
+
+#[test]
+fn v2_client_isolates_cache_from_legacy_catalog_and_never_falls_back() {
+    let f = Fixture::new();
+    let entry = f.entry("1.0.0", &["storage"]);
+    f.publish(1, vec![entry]);
+    let legacy_bytes = fs::read(f.dir.path().join("catalog.json")).unwrap();
+    // Seed stale legacy catalog.json into the device root as if upgrading from v1.
+    fs::create_dir_all(f.root()).unwrap();
+    fs::write(f.root().join("catalog.json"), &legacy_bytes).unwrap();
+
+    let mut c = Client::new_github(f.root(), Source::Directory(f.dir.path().into()), "macos").unwrap();
+    let initial = c.snapshot();
+    assert!(!initial.verified, "v2 client must ignore legacy catalog.json cache");
+    assert!(initial.apps.is_empty());
+
+    // Source only has catalog.json, not catalog-v2.json -> refresh must fail closed, never fall back.
+    let refreshed = c.refresh();
+    assert!(!refreshed.verified);
+    assert!(refreshed.warning.is_some());
+    assert!(!f.root().join("catalog-v2.json").exists());
+
+    // Placing a valid legacy Ed25519 catalog at catalog-v2.json must still be refused.
+    fs::write(f.dir.path().join("catalog-v2.json"), &legacy_bytes).unwrap();
+    let rejected = c.refresh();
+    assert!(!rejected.verified);
+    assert!(rejected.warning.is_some());
+    assert!(!f.root().join("catalog-v2.json").exists());
+}
+
+#[test]
+fn compatible_allows_github_publisher_and_gates_unimplemented_features_and_capabilities() {
+    let commit = "a".repeat(40);
+    let github_manifest = |extra_requires: &str, caps: &[&str], attested: bool| {
+        let mut github = json!({
+            "repository": "example/card",
+            "repository_id": "12345",
+            "owner_id": "67890",
+            "workflow": ".github/workflows/publish-app.yml",
+            "tag": "v1.0.0",
+            "commit": commit,
+        });
+        if attested {
+            github["attestation"] = json!({"mediaType": "application/vnd.dev.sigstore.bundle.v0.3+json"});
+        }
+        let mut reqs = vec!["publisher-github-v1"];
+        if !extra_requires.is_empty() {
+            reqs.push(extra_requires);
+        }
+        AppManifest::parse(
+            &json!({
+                "schema": 1,
+                "id": "io.github.example.demo",
+                "name": "Demo",
+                "version": "1.0.0",
+                "requires": reqs,
+                "integrity": {
+                    "bundle_blake3": "b".repeat(64),
+                    "github": github
+                },
+                "capabilities": caps,
+                "network": {"hosts": if caps.contains(&"net") { vec!["api.example.com"] } else { vec![] }}
+            })
+            .to_string(),
+        )
+        .unwrap()
+    };
+
+    assert!(compatible(&github_manifest("", &["storage", "net"], true), "macos", None).is_ok());
+    assert!(compatible(&github_manifest("", &[], true), "macos", None).is_ok());
+    // Missing attestation fails closed even if capabilities are compatible.
+    assert!(compatible(&github_manifest("", &["storage"], false), "macos", None).is_err());
+
+    for feature in [
+        "wasm-components-v1",
+        "wasm-shared-components-v1",
+        "host-api-v1",
+        "backend-api-v1",
+        "script-tools-v1",
+    ] {
+        let err = compatible(&github_manifest(feature, &["storage"], true), "macos", None)
+            .unwrap_err();
+        assert!(err.contains(feature), "{feature}: {err}");
+    }
+
+    for cap in ["web", "auth", "github", "wasm", "files", "audio", "sheet"] {
+        let err = compatible(&github_manifest("", &[cap], true), "macos", None).unwrap_err();
+        assert!(err.contains(cap), "{cap}: {err}");
+    }
 }
 
 #[test]
