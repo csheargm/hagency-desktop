@@ -501,16 +501,16 @@ impl Widget for RobrixPopupNotification {
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
         let draw_list = self.draw_list.as_mut().unwrap();
         draw_list.begin_overlay_reuse(cx);
-        self.draw_bg.begin(cx, walk, self.layout);
         if !self.popups.is_empty() {
+            self.draw_bg.begin(cx, walk, self.layout);
             cx.begin_turtle(walk, self.layout);
             for popup in self.popups.iter_mut() {
                 let walk = walk.with_margin_bottom(5.0);
                 let _ = popup.view.draw_walk(cx, scope, walk);
             }
             cx.end_turtle();
+            self.draw_bg.end(cx);
         }
-        self.draw_bg.end(cx);
         draw_list.end(cx);
         DrawStep::done()
     }
