@@ -369,3 +369,31 @@ fn management_requires_verified_builtin_digest_and_never_upgrades_legacy_or_hub_
     manifest.requires.clear();
     assert!(admit_builtin_management(&manifest, &"a".repeat(64)).is_err());
 }
+
+#[test]
+fn library_lock_excludes_concurrent_clients_and_recovers_after_release() {
+    let f = Fixture::new();
+    let first = f.client();
+    let second = Client::new(
+        f.root(),
+        Source::Directory(f.dir.path().into()),
+        f.anchor.public_hex(),
+        "macos",
+    );
+    let err = second.err().expect("second client must fail on held .lock");
+    assert_eq!(err, "Another Rinx window is using this app library");
+    drop(first);
+    let recovered = f.client();
+    drop(recovered);
+}
+
+#[test]
+fn builtin_article_editor_survives_recent_history_snapshot_and_restart() {
+    let f = Fixture::new();
+    let mut c = f.client();
+    let snap = c.record_open(ARTICLE_ID).unwrap();
+    assert_eq!(snap.recent, [ARTICLE_ID]);
+    drop(c);
+    let c = f.client();
+    assert_eq!(c.snapshot().recent, [ARTICLE_ID]);
+}
