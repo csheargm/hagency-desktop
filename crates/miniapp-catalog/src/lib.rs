@@ -386,7 +386,7 @@ impl Client {
             .history
             .recent
             .iter()
-            .filter(|id| apps.iter().any(|app| &app.id == *id))
+            .filter(|id| *id == ARTICLE_ID || apps.iter().any(|app| &app.id == *id))
             .cloned()
             .collect();
         Snapshot {

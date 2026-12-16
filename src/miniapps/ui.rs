@@ -823,7 +823,7 @@ impl MiniAppsPanel {
         self.showing_hub = false;
         self.return_to_hub = false;
         self.sync_imported_apps(true);
-        self.view.mini_app_library(cx, ids!(library)).cancel_open();
+        self.view.mini_app_library(cx, ids!(library)).deactivate(cx);
         self.view.widget(cx, ids!(library)).set_visible(cx, false);
         self.view.view(cx, ids!(header)).set_visible(cx, true);
         self.view.view(cx, ids!(catalog)).set_visible(cx, true);
@@ -883,6 +883,7 @@ impl MiniAppsPanel {
     }
     fn show_import(&mut self, cx: &mut Cx) {
         self.showing_hub = false;
+        self.view.mini_app_library(cx, ids!(library)).deactivate(cx);
         self.view.widget(cx, ids!(library)).set_visible(cx, false);
         self.view.view(cx, ids!(header)).set_visible(cx, true);
         self.showing_catalog = false;
@@ -1624,6 +1625,7 @@ impl MiniAppsPanel {
         }
         self.showing_hub = false;
         self.showing_catalog = false;
+        self.view.mini_app_library(cx, ids!(library)).deactivate(cx);
         self.view.widget(cx, ids!(library)).set_visible(cx, false);
         self.view.view(cx, ids!(header)).set_visible(cx, true);
         self.view.view(cx, ids!(app_content)).set_visible(cx, true);
@@ -2315,7 +2317,7 @@ impl Widget for MiniAppsPanel {
                                 self.show_hub(cx);
                                 self.notice(cx, &error);
                             } else {
-                                self.view.mini_app_library(cx, ids!(library)).record(cx, &bundle.manifest.id);
+                                self.view.mini_app_library(cx, ids!(library)).record(account, &bundle.manifest.id);
                             }
                         }
                     }
@@ -2609,7 +2611,7 @@ impl MiniAppsPanelRef {
                 }
                 MiniAppsAction::OpenReviewed => {
                     inner.return_to_hub = false;
-                    inner.view.mini_app_library(cx, ids!(library)).cancel_open();
+                    inner.view.mini_app_library(cx, ids!(library)).deactivate(cx);
                     inner.open = true;
                     if inner.is_builtin_panel() && inner.lease.is_none() {
                         inner.restart_builtin_panel(cx);
@@ -2623,7 +2625,7 @@ impl MiniAppsPanelRef {
                     modal.open(cx);
                 }
                 MiniAppsAction::Close => {
-                    inner.view.mini_app_library(cx, ids!(library)).cancel_open();
+                    inner.view.mini_app_library(cx, ids!(library)).deactivate(cx);
                     inner.stop(cx);
                     inner.open = false;
                     modal.close(cx);
