@@ -148,21 +148,21 @@ pub struct Hello {
 }
 
 impl Reply {
-    fn typed<T: serde::de::DeserializeOwned>(&self) -> Result<T, ErrorBody> {
-        if let Some(error) = &self.error {
-            return Err(error.clone());
+    fn typed<T: serde::de::DeserializeOwned>(self) -> Result<T, ErrorBody> {
+        if let Some(error) = self.error {
+            return Err(error);
         }
         let invalid = || ErrorBody { code: "invalid_reply".into(), message: String::new(), retryable: false };
-        let value = self.result.clone().ok_or_else(invalid)?;
+        let value = self.result.ok_or_else(invalid)?;
         serde_json::from_value(value).map_err(|_| invalid())
     }
-    pub fn snapshot(&self) -> Result<DashboardSnapshot, ErrorBody> {
+    pub fn snapshot(self) -> Result<DashboardSnapshot, ErrorBody> {
         self.typed()
     }
-    pub fn outcome(&self) -> Result<CommandOutcome, ErrorBody> {
+    pub fn outcome(self) -> Result<CommandOutcome, ErrorBody> {
         self.typed()
     }
-    pub fn hello(&self) -> Result<Hello, ErrorBody> {
+    pub fn hello(self) -> Result<Hello, ErrorBody> {
         self.typed()
     }
 }

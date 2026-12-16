@@ -346,7 +346,19 @@ impl OwnerDashboardHost {
 
 impl Widget for OwnerDashboardHost {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
-        if self.active || self.connector.is_some() { self.synchronize(cx); self.drain(cx); }
+        let may_change_host = matches!(
+            event,
+            Event::Signal
+                | Event::Timer(_)
+                | Event::Actions(_)
+                | Event::Startup
+                | Event::WindowGotFocus(_)
+                | Event::Foreground
+        );
+        if may_change_host && (self.active || self.connector.is_some()) {
+            self.synchronize(cx);
+            self.drain(cx);
+        }
         if self.active && self.refresh.is_event(event).is_some() {
             let view = self.dashboard(cx).view_state(cx);
             self.submit(cx, Job::Snapshot { period: view.period, usage_filter: Some(view.usage_filter()) });
