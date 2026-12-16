@@ -439,6 +439,7 @@ impl MatrixTokenSource for SdkTokens {
 static CURRENT: LazyLock<Mutex<Option<Service>>> = LazyLock::new(|| Mutex::new(None));
 static PROCESS_CLOSING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 mod lifecycle;
+mod polling;
 mod daemon_bridge;
 pub use daemon_bridge::LocalAgentHost;
 mod signin;
@@ -454,6 +455,8 @@ mod shared_intake;
 mod shared_budget;
 
 struct Inner {
+    admission_poll: polling::PollSlot<Option<(std::time::Instant, bool)>>,
+    approvals_poll: polling::PollSlot<()>,
     encrypted_approvals: Option<::hagency::encrypted_approvals::Inbox>,
     shared_approvals_unconfigured: std::sync::atomic::AtomicBool,
     origin: String,
@@ -550,6 +553,8 @@ impl Service {
             makepad_widgets::warning!("Owner root unavailable: {code}");
         }
         let service = Self(Arc::new(Inner {
+            admission_poll: Default::default(),
+            approvals_poll: Default::default(),
             encrypted_approvals: Some(::hagency::encrypted_approvals::Inbox::attach(&client)),
             shared_approvals_unconfigured: Default::default(),
             origin,
@@ -894,28 +899,37 @@ impl Service {
     /// the server's page of them, or null when this account is not its server's administrator.
     pub async fn admission_requests(&self) -> Result<Value, String> {
         use ::hagency::native_owner::{ManagementCommand, ManagementPackage, ManagementPermission};
-        let manager = self.management(ManagementPackage {
+        let mut poll = self.0.admission_poll.request().await;
+        let manager = poll.manager(self, || ManagementPackage {
             digest: blake3::hash(b"hagency-native-admission-reminder-v1").to_hex().to_string(),
             instance: 1,
             account_epoch: 1,
             permissions: vec![ManagementPermission::ReadConnections, ManagementPermission::ReadInbox],
         }).await?;
-        let result = async {
-            let session = manager.central(ManagementCommand::Session {}).await.map_err(|e| e.code)?;
-            if session["canAdmitResources"] != true {
-                return Ok(Value::Null);
+        let can_admit = match *poll.state {
+            Some((checked, allowed)) if checked.elapsed() < super::pending_admissions::CAPABILITY_TTL => allowed,
+            _ => {
+                let session = manager.central(ManagementCommand::Session {}).await;
+                self.check()?;
+                let allowed = session.map_err(|e| e.code)?["canAdmitResources"] == true;
+                *poll.state = Some((std::time::Instant::now(), allowed));
+                allowed
             }
+        };
+        let result = if can_admit {
             manager.central(ManagementCommand::Inbox {
                 after: None,
                 needs_my_action: true,
                 include_projects: false,
                 include_allocations: false,
             }).await.map_err(|e| e.code)
-        }.await;
-        // This handle belongs to this one read.
-        manager.retire();
+        } else {
+            Ok(Value::Null)
+        };
         self.check()?;
-        result
+        let result = result?;
+        poll.complete(&manager)?;
+        Ok(result)
     }
     /// The tool requests of this owner's local Agents that wait for an answer,
     /// for the app-wide reminder. Only an owner that already runs is asked
@@ -1002,24 +1016,29 @@ impl Service {
     pub(crate) async fn shared_permissions_detailed(&self, command: ::hagency::native_owner::ManagementCommand) -> Result<Value,super::permission_failure::PermissionFailure> {
         use ::hagency::native_owner::{ManagementCommand,ManagementPackage,ManagementPermission};
         if !matches!(&command,ManagementCommand::SharedApprovals{..}|ManagementCommand::SharedApprovalDecide{..}|ManagementCommand::SharedSentAgain{..}) {return Err("invalid_permission_command".into());}
-        let manager = self.management(ManagementPackage {
+        let package = || ManagementPackage {
             digest: blake3::hash(b"hagency-native-chat-permissions-v1").to_hex().to_string(),
             instance: 1,
             account_epoch: 1,
             permissions: vec![ManagementPermission::ReadAgentWork, ManagementPermission::DecideAgentRequests],
-        }).await;
-        // This polling handle belongs to this request, unlike the retained
-        // mini-app manager passed directly to shared_permissions_with.
-        // Retirement also runs when a status timeout or hidden widget cancels its observer.
-        struct Retire(Arc<::hagency::daemon::bridge::ManagementClient>);
-        impl Drop for Retire { fn drop(&mut self) { self.0.retire(); } }
-        let result = match manager {
-            Ok(manager) => {
-                let retained = Retire(manager);
-                self.shared_permissions_with_detailed(retained.0.clone(), command).await
-            }
-            Err(code) => Err(code.into()),
         };
+        let result = async {
+            if matches!(command, ManagementCommand::SharedApprovals { .. }) {
+                let mut poll = self.0.approvals_poll.request().await;
+                let manager = poll.manager(self, package).await?;
+                let value = self.shared_permissions_with_detailed(manager.clone(), command).await;
+                self.check()?;
+                let value = value?;
+                poll.complete(&manager)?;
+                Ok(value)
+            } else {
+                // A decision has independent cancellation and never waits for a background read.
+                struct Retire(Arc<::hagency::daemon::bridge::ManagementClient>);
+                impl Drop for Retire { fn drop(&mut self) { self.0.retire(); } }
+                let manager = Retire(self.management(package()).await?);
+                self.shared_permissions_with_detailed(manager.0.clone(), command).await
+            }
+        }.await;
         if result.as_ref().is_err_and(|error| error.code == super::permission_failure::MANAGEMENT_NOT_CONFIGURED) {
             self.0
                 .shared_approvals_unconfigured
@@ -1109,11 +1128,16 @@ impl Service {
         *handle = Some(owner.clone());
         Ok(())
     }
+    fn retire_poll_clients(&self) {
+        self.0.admission_poll.retire();
+        self.0.approvals_poll.retire();
+    }
     fn retire(&self) {
         if let Some(remote) = self.0.remote.lock().unwrap_or_else(|p| p.into_inner()).as_ref() { remote.retire(); }
         self.0
             .retired
             .store(true, std::sync::atomic::Ordering::Release);
+        self.retire_poll_clients();
         self.0.allocations.retire();
         #[cfg(feature = "shared-execution")]
         self.0.shared.retire();
