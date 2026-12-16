@@ -282,7 +282,7 @@ async fn claude_identity_profile_never_follows_redirects_and_bounds_errors_and_b
     ] {
         let (url, server) = endpoint(code, header, body).await;
         let result = profile(
-            &client().unwrap(),
+            client().unwrap(),
             &url,
             &Token("offline-fixture-only".into()),
         )

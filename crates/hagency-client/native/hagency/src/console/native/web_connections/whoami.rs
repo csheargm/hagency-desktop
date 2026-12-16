@@ -11,12 +11,14 @@ pub(super) async fn whoami(
     side: &hagency_store::SideRecord,
     credential: &hagency_store::Credential,
 ) -> WhoamiOutcome {
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(std::time::Duration::from_secs(5))
-        .timeout(std::time::Duration::from_secs(20))
-        .build();
-    let Ok(client) = client else {
+    static WHOAMI_HTTP: std::sync::LazyLock<reqwest::Result<reqwest::Client>> = std::sync::LazyLock::new(|| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .timeout(std::time::Duration::from_secs(20))
+            .build()
+    });
+    let Ok(client) = WHOAMI_HTTP.as_ref() else {
         return WhoamiOutcome {
             state: "unreachable".into(),
             mxid: None,

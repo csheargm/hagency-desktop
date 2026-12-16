@@ -283,11 +283,13 @@ async fn fresh_identity(
         .map_err(|_| AuthError::UnsupportedServer)?;
     // No redirects, retries, token refresh or credential replacement in this
     // transport. Only this read-only identity probe can repeat a fresh grant.
-    let http = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
-        .build()
-        .map_err(|_| AuthError::Unavailable)?;
+    static WHOAMI_HTTP: std::sync::LazyLock<reqwest::Result<reqwest::Client>> = std::sync::LazyLock::new(|| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .build()
+    });
+    let http = WHOAMI_HTTP.as_ref().map_err(|_| AuthError::Unavailable)?;
     tokio::time::timeout(budget, async {
         let mut delay = first_delay;
         for attempt in 0..9 {
@@ -1163,6 +1165,38 @@ mod tests {
 mod reauthentication_tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn whoami_reuses_one_connection_with_each_requests_own_bearer() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}/", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            for token in ["first", "second"] {
+                let mut headers = Vec::new();
+                loop {
+                    let mut line = String::new();
+                    assert!(socket.read_line(&mut line).await.unwrap() > 0, "connection closed between probes");
+                    if line == "\r\n" { break; }
+                    if line.to_ascii_lowercase().starts_with("authorization:") {
+                        headers.push(line.trim().to_ascii_lowercase());
+                    }
+                }
+                assert_eq!(headers, [format!("authorization: bearer {token}")]);
+                let body = r#"{"user_id":"@owner:test","device_id":"DEVICE"}"#;
+                let response = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                socket.get_mut().write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        for token in ["first", "second"] {
+            let identity = fresh_identity(&origin, token, Duration::from_secs(5), Duration::ZERO).await.unwrap();
+            assert_eq!(identity.user_id.as_str(), "@owner:test");
+        }
+        server.await.unwrap();
+    }
 
     async fn server(authorized: bool) -> (String, tokio::task::JoinHandle<()>) {
         server_identity(authorized,"@owner:test","ORIGINAL_DEVICE").await

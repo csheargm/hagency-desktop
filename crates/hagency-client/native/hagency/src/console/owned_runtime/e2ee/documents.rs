@@ -155,12 +155,14 @@ async fn download(
         ]);
     // An attachment chooses a repository ID, never the HTTP destination.
     // Refuse redirects so a repository cannot forward the Agent's bearer.
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|_| "attachment_download_failed")?;
+    static DOWNLOAD_HTTP: std::sync::LazyLock<reqwest::Result<reqwest::Client>> = std::sync::LazyLock::new(|| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(30))
+            .build()
+    });
+    let client = DOWNLOAD_HTTP.as_ref().map_err(|_| "attachment_download_failed")?;
     let mut response = client
         .get(homeserver)
         .bearer_auth(token)
