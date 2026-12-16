@@ -363,7 +363,7 @@ impl RobrixHtmlLink {
     ) -> DrawStep {
         if let Some(matrix_id) = self.matrix_id.as_ref() {
             if let Some(mut pill) = self.matrix_link_pill(cx, ids!(matrix_link)).borrow_mut() {
-                pill.populate_pill(cx, self.url.clone(), matrix_id, &self.via, self.text.as_ref());
+                pill.populate_pill(cx, &self.url, matrix_id, &self.via, self.text.as_ref());
             }
         }
         let matrix_link_view_ref = self.view(cx, ids!(matrix_link_view));
@@ -416,8 +416,10 @@ struct MatrixLinkPill {
     #[rust] matrix_id: Option<MatrixId>,
     #[rust] via: Vec<OwnedServerName>,
     #[rust] url: String,
-    /// Whether this pill is still waiting for its name or avatar to arrive.
-    #[rust] is_waiting_for_data: bool,
+    #[rust] link_text: String,
+    #[rust] refresh_pending: bool,
+    #[rust] cache_revision: u64,
+    #[rust] preview_expires_at: Option<std::time::Instant>,
     /// The mention style the pill wears now: `Some(true)` filled (you or @room),
     /// `Some(false)` soft, `None` not styled since it was last applied from script.
     #[rust] filled_style: Option<bool>,
@@ -428,18 +430,12 @@ impl ScriptHook for MatrixLinkPill {
         // Applying the pill itself (creation, a style reload) puts the template's
         // colours back, so the mention style has to be put on again.
         self.filled_style = None;
+        self.refresh_pending = true;
     }
 }
 
 impl Widget for MatrixLinkPill {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, _scope: &mut Scope) {
-        if matches!(event, Event::Signal) {
-            room_preview_cache::process_room_preview_updates(cx);
-            if self.matrix_id.is_some() && self.is_waiting_for_data {
-                self.redraw(cx);
-            }
-        }
-
         // Handle hover (to set the cursor) and click in a single hit-test,
         // avoiding the overhead of event-propagation to all child widgets.
         match event.hits(cx, self.area()) {
@@ -476,10 +472,24 @@ impl Widget for MatrixLinkPill {
 
 impl MatrixLinkPill {
     /// Populates this pill's info based on the given Matrix ID and via servers.
-    fn populate_pill(&mut self, cx: &mut Cx, url: String, matrix_id: &MatrixId, via: &[OwnedServerName], link_text: &str) {
-        self.url = url;
-        self.matrix_id = Some(matrix_id.clone());
-        self.via = via.to_vec();
+    fn populate_pill(&mut self, cx: &mut Cx, url: &str, matrix_id: &MatrixId, via: &[OwnedServerName], link_text: &str) {
+        let same_link = self.url == url && self.matrix_id.as_ref() == Some(matrix_id)
+            && self.via == via && self.link_text == link_text;
+        let revision = crate::profile::display_cache_revision();
+        if same_link && !self.refresh_pending && self.cache_revision == revision
+            && self.preview_expires_at.is_none_or(|t| std::time::Instant::now() < t)
+        {
+            return;
+        }
+        if !same_link {
+            url.clone_into(&mut self.url);
+            self.matrix_id = Some(matrix_id.clone());
+            via.clone_into(&mut self.via);
+            link_text.clone_into(&mut self.link_text);
+        }
+        self.cache_revision = revision;
+        self.refresh_pending = false;
+        self.preview_expires_at = None;
 
         let is_room_mention = link_text == "@room";
         let is_self_mention = matches!(matrix_id, MatrixId::User(uid) if current_user_id().is_some_and(|u| &u == uid));
@@ -487,9 +497,7 @@ impl MatrixLinkPill {
         // Two tiers drawn from the accent pair: a mention of someone else is a
         // quiet soft chip, while a mention of *you* (or @room) is filled.
         // A recycled pill is restyled when its tier differs, so it never keeps a
-        // stale style after a message edit. This runs on every draw, and applying
-        // a style asks for a redraw: applying it each time kept every room that
-        // shows a mention drawing 60 frames a second for ever.
+        // stale style after a message edit. Applying a style requests a redraw.
         let filled = is_room_mention || is_self_mention;
         if self.filled_style != Some(filled) {
             self.filled_style = Some(filled);
@@ -513,7 +521,6 @@ impl MatrixLinkPill {
                 true,
                 |profile, _| { (profile.username.clone(), profile.avatar_state.clone()) }
             );
-            let profile_found = profile_pair.is_some();
             let (profile_name, avatar_state) = profile_pair.unwrap_or((None, AvatarState::Unknown));
             // Keep the room-specific name carried by the mention while profile
             // data loads; never flash the full ID in its place.
@@ -522,8 +529,7 @@ impl MatrixLinkPill {
             } else { Some(link_text) };
             let name = super::mention_text::user_label(user_id, label).to_owned();
             self.set_text(cx, &name);
-            let avatar_final = self.populate_avatar(cx, &avatar_state, &name);
-            self.is_waiting_for_data = !(profile_found && avatar_final);
+            self.populate_avatar(cx, &avatar_state, &name);
             return;
         }
 
@@ -535,7 +541,7 @@ impl MatrixLinkPill {
             _ => None,
         };
         if let Some(room_or_alias_id) = room_or_alias_id {
-            if let CachedRoomPreview::Loaded { room_name_id, room_avatar } =
+            if let CachedRoomPreview::Loaded { room_name_id, room_avatar, expires_at } =
                 room_preview_cache::get_or_fetch_room_preview(cx, room_or_alias_id, via)
             {
                 // `RoomNameId::Display` would print "Room ID !xyz:server" for
@@ -549,8 +555,8 @@ impl MatrixLinkPill {
                 // For @room mentions, show "@room" as the title, not the room name.
                 let display_name = if is_room_mention { "@room" } else { resolved_name.as_str() };
                 self.label(cx, ids!(title)).set_text(cx, display_name);
-                let avatar_final = self.populate_avatar(cx, &room_avatar, display_name);
-                self.is_waiting_for_data = !avatar_final;
+                self.populate_avatar(cx, &room_avatar, display_name);
+                self.preview_expires_at = Some(expires_at);
                 return;
             }
         }
@@ -567,7 +573,6 @@ impl MatrixLinkPill {
         };
         self.set_text(cx, &fallback_name);
         self.populate_avatar(cx, &AvatarState::Unknown, &fallback_name);
-        self.is_waiting_for_data = true;
     }
 
     /// Renders the pill avatar from the given [`AvatarState`], falling back to
@@ -577,23 +582,15 @@ impl MatrixLinkPill {
     /// * `Loaded(bytes)` — paint bytes directly (room link cache).
     /// * `Known(Some(uri))` — fetch bytes via [`avatar_cache`] (user link).
     /// * `Known(None)` / `Unknown` / `Failed` — text fallback.
-    ///
-    /// Returns whether the avatar is "finished":
-    /// * `true` if the image was fully drawn or there is no image to draw.
-    /// * `false` if there is an image to draw but it hasn't arrived yet.
-    fn populate_avatar(&self, cx: &mut Cx, avatar: &AvatarState, display_name: &str) -> bool {
+    fn populate_avatar(&self, cx: &mut Cx, avatar: &AvatarState, display_name: &str) {
         let avatar_ref = self.avatar(cx, ids!(avatar));
-        let (image, can_improve): (Option<AvatarImage>, bool) = match avatar {
-            AvatarState::Loaded(image) => (Some(image.clone()), false),
+        let image: Option<AvatarImage> = match avatar {
+            AvatarState::Loaded(image) => Some(image.clone()),
             AvatarState::Known(Some(uri)) => match avatar_cache::get_or_fetch_avatar(cx, uri) {
-                AvatarCacheEntry::Loaded(data) => {
-                    (Some((uri.clone(), data).into()), false)
-                }
-                AvatarCacheEntry::Failed => (None, false),
-                _ => (None, true),
+                AvatarCacheEntry::Loaded(data) => Some((uri.clone(), data).into()),
+                _ => None,
             },
-            AvatarState::Known(None) | AvatarState::Failed => (None, false),
-            AvatarState::Unknown => (None, true),
+            _ => None,
         };
         if let Some(image) = image {
             let res = avatar_ref.show_image(
@@ -602,7 +599,7 @@ impl MatrixLinkPill {
                 |cx, img_ref| utils::load_avatar_image(&img_ref, cx, &image),
             );
             if res.is_ok() {
-                return true;
+                return;
             }
         }
         if let Some(MatrixId::User(user_id)) = &self.matrix_id {
@@ -610,7 +607,6 @@ impl MatrixLinkPill {
         } else {
             avatar_ref.show_text(cx, None, None, display_name);
         }
-        !can_improve
     }
 }
 
@@ -1105,6 +1101,51 @@ impl HtmlOrPlaintextRef {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matrix_link_pill_refreshes_only_after_input_cache_or_style_changes() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut pill = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+            let value = script_eval!(vm, { mod.widgets.MatrixLinkPill {} });
+            MatrixLinkPill::script_from_value(vm, value)
+        });
+        let uid = ruma::user_id!("@pill:example.org").to_owned();
+        let id = MatrixId::User(uid.clone());
+        let url = "https://matrix.to/#/@pill:example.org";
+        let deliver = |cx: &mut Cx, name: &str| {
+            user_profile_cache::enqueue_user_profile_update(user_profile_cache::UserProfileUpdate::UserProfileOnly(
+                crate::profile::user_profile::UserProfile {
+                    user_id: uid.clone(), username: Some(name.into()), avatar_state: AvatarState::Known(None),
+                }
+            ));
+            user_profile_cache::process_user_profile_updates(cx);
+        };
+        deliver(&mut cx, "Alice");
+        pill.populate_pill(&mut cx, url, &id, &[], "");
+        let title = pill.label(&mut cx, ids!(title));
+        assert_eq!(title.text(), "Alice");
+
+        // A sentinel detects a redundant label write even when set_text would
+        // otherwise get the same string as the previous draw.
+        title.set_text(&mut cx, "sentinel");
+        pill.handle_event(&mut cx, &Event::Signal, &mut Scope::empty());
+        pill.populate_pill(&mut cx, url, &id, &[], "");
+        assert_eq!(title.text(), "sentinel");
+        deliver(&mut cx, "Alicia");
+        pill.populate_pill(&mut cx, url, &id, &[], "");
+        assert_eq!(title.text(), "Alicia");
+        pill.populate_pill(&mut cx, url, &id, &[], "Room nickname");
+        assert_eq!(title.text(), "Room nickname");
+
+        cx.with_vm(|vm| vm.bx.captured_errors = Some(Vec::new()));
+        script_apply_eval!(cx, pill, { width: 64.0 });
+        assert!(cx.with_vm(|vm| vm.take_errors()).is_empty());
+        assert_eq!(pill.filled_style, None);
+        pill.populate_pill(&mut cx, url, &id, &[], "Room nickname");
+        assert_eq!(pill.filled_style, Some(false));
+    }
 
     #[test]
     fn plaintext_widget_exposes_document_semantics() {

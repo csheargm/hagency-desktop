@@ -57,6 +57,7 @@ pub enum CachedRoomPreview {
     Loaded {
         room_name_id: RoomNameId,
         room_avatar: AvatarState,
+        expires_at: Instant,
     },
     /// A fetch is in flight; show a fallback while waiting.
     Requested,
@@ -103,6 +104,7 @@ pub fn process_room_preview_updates(cx: &mut Cx) {
         }
     });
     if changed {
+        crate::profile::invalidate_display_cache();
         cx.redraw_all();
     }
 }
@@ -147,6 +149,7 @@ pub fn get_or_fetch_room_preview(
                         return CachedRoomPreview::Loaded {
                             room_name_id: room_name_id.clone(),
                             room_avatar: room_avatar.clone(),
+                            expires_at: occupied.get().loaded_at + CACHE_ENTRY_LIFETIME,
                         };
                     }
                 }
@@ -191,6 +194,7 @@ pub fn get_or_fetch_room_preview(
 /// because any in-flight requests that were submitted while offline have likely
 /// failed, leaving stale entries that permanently block re-fetching.
 pub fn clear_all_pending_requests() {
+    crate::profile::invalidate_display_cache();
     ROOM_PREVIEW_CACHE.with_borrow_mut(|cache| {
         cache.retain(|_, entry| !matches!(entry.state, CacheEntryState::Requested));
     });
@@ -200,6 +204,7 @@ pub fn clear_all_pending_requests() {
 /// This function requires passing in a reference to `Cx`,
 /// which acts as a guarantee that this thread-local cache is cleared on the main UI thread.
 pub fn clear_room_preview_cache(_cx: &mut Cx) {
+    crate::profile::invalidate_display_cache();
     while PENDING_ROOM_PREVIEW_UPDATES.pop().is_some() {}
     ROOM_PREVIEW_CACHE.with_borrow_mut(|cache| cache.clear());
 }

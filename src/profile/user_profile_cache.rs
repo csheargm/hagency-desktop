@@ -58,6 +58,7 @@ impl RoomMemberEntry {
 /// failed without updating the cache, leaving stale `Requested` entries that
 /// permanently block re-fetching.
 pub fn clear_all_pending_requests() {
+    crate::profile::invalidate_display_cache();
     USER_PROFILE_CACHE.with_borrow_mut(|cache| {
         cache.retain(|_, entry| matches!(entry, UserProfileCacheEntry::Loaded { .. }));
         for entry in cache.values_mut() {
@@ -256,6 +257,7 @@ pub fn process_user_profile_updates(cx: &mut Cx) {
         }
     });
     if changed {
+        crate::profile::invalidate_display_cache();
         cx.redraw_all();
     }
 }
@@ -385,6 +387,7 @@ impl From<CachedName> for Option<String> {
 /// This function requires passing in a reference to `Cx`,
 /// which acts as a guarantee that these thread-local caches are cleared on the main UI thread, 
 pub fn clear_user_profile_cache(_cx: &mut Cx) {
+    crate::profile::invalidate_display_cache();
     while PENDING_USER_PROFILE_UPDATES.pop().is_some() {}
     // Clear user profile cache
     USER_PROFILE_CACHE.with_borrow_mut(|cache| {
