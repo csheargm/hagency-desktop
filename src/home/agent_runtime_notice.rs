@@ -63,6 +63,7 @@ pub struct AgentRuntimeNotice {
     #[rust] timer:Timer,
     #[rust] target:Option<(String,String)>,
     #[rust] active:bool,
+    #[rust] checked_absent:bool,
 }
 impl AgentRuntimeNotice {
     fn set_loading(&mut self,cx:&mut Cx,loading:bool) {
@@ -113,6 +114,27 @@ impl AgentRuntimeNotice {
             Cx::post_action(NoticeResult {identity,room,request,target,text,attention,failed,no_host});
         });
     }
+    fn apply_notice_result(&mut self,cx:&mut Cx,done:&NoticeResult) {
+        self.set_loading(cx,false);
+        if !done.failed {
+            self.target=done.target.clone();
+            self.checked_absent=self.target.is_none();
+        } else {
+            self.checked_absent=false;
+        }
+        self.view.label(cx,ids!(status)).set_text(cx,crate::i18n::tr(&done.text));
+        self.view.set_visible(cx,self.target.is_some() && done.attention);
+        self.view.button(cx,ids!(open)).set_enabled(cx,self.target.is_some() && !done.failed);
+        // Open Service leads to a start button; it is offered only where the Agent can start.
+        self.view.button(cx,ids!(open)).set_visible(cx,!done.no_host);
+        if self.target.is_some() || done.failed {
+            self.timer=cx.start_timeout(10.0);
+        }
+        self.view.redraw(cx);
+    }
+    fn needs_same_room_refresh(&self)->bool {
+        !self.checked_absent && self.timer.is_empty() && !self.loading && !self.identity.is_empty()
+    }
 }
 impl Widget for AgentRuntimeNotice {
     fn handle_event(&mut self,cx:&mut Cx,event:&Event,scope:&mut Scope) {
@@ -125,21 +147,13 @@ impl Widget for AgentRuntimeNotice {
                 | Event::WindowGotFocus(_)
                 | Event::Foreground
         );
-        if may_change_service && !Service::for_current().is_ok_and(|s|s.identity()==self.identity) {self.view.set_visible(cx,false);self.view.widget(cx,ids!(loading_status)).set_visible(cx,false);self.target=None;return;}
+        if may_change_service && !Service::for_current().is_ok_and(|s|s.identity()==self.identity) {self.view.set_visible(cx,false);self.view.widget(cx,ids!(loading_status)).set_visible(cx,false);self.target=None;self.checked_absent=false;return;}
         if self.timer.is_event(event).is_some() {self.timer=Timer::default();if self.active {self.refresh(cx);}}
         if let Event::Actions(actions)=event {
             for action in actions {
                 if let Some(done)=action.downcast_ref::<NoticeResult>()
                     && done.identity==self.identity && done.room==self.room && done.request==self.request {
-                    self.set_loading(cx,false);if !done.failed {self.target=done.target.clone();}
-                    self.view.label(cx,ids!(status)).set_text(cx,crate::i18n::tr(&done.text));
-                    self.view.set_visible(cx,self.target.is_some() && done.attention);self.view.button(cx,ids!(open)).set_enabled(cx,self.target.is_some() && !done.failed);
-                    // Open Service leads to a start button; it is offered only where the Agent can start.
-                    self.view.button(cx,ids!(open)).set_visible(cx,!done.no_host);
-                    if self.target.is_some() || done.failed {
-                        self.timer=cx.start_timeout(10.0);
-                    }
-                    self.view.redraw(cx);
+                    self.apply_notice_result(cx,done);
                 }
             }
             if self.view.button(cx,ids!(open)).clicked(actions) && let Some((agent,binding))=&self.target {
@@ -163,10 +177,10 @@ impl AgentRuntimeNoticeRef {
         let identity=Service::for_current().map(|s|s.identity()).unwrap_or_default();
         if identity!=this.identity || room!=this.room {
             cx.stop_timer(this.timer);this.timer=Timer::default();
-            this.identity=identity;this.room=room.into();this.request=this.request.wrapping_add(1);this.set_loading(cx,false);this.target=None;
+            this.identity=identity;this.room=room.into();this.request=this.request.wrapping_add(1);this.set_loading(cx,false);this.target=None;this.checked_absent=false;
             this.view.set_visible(cx,false);
             if !this.identity.is_empty() {this.refresh(cx);}
-        } else if this.timer.is_empty() && !this.loading && !this.identity.is_empty() {this.refresh(cx);}
+        } else if this.needs_same_room_refresh() {this.refresh(cx);}
     }
 }
 #[cfg(test)]
@@ -239,5 +253,67 @@ mod tests {
         assert_eq!(room_runtime(&waiting,"a","b").unwrap()["runtime"]["phase"],"waiting_for_lease");
         let v=json!({"runtime":{"agentId":"a","phase":"online","bindings":[{"bindingId":"b","phase":"stopped"}]}});
         assert_eq!(room_runtime(&v,"a","b").unwrap()["runtime"]["phase"],"stopped");
+    }
+
+    #[test]
+    fn confirmed_non_agent_room_stops_polling_and_does_not_retrigger_on_draw() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut notice = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+            vm.bx.captured_errors = Some(Vec::new());
+            let value = script_eval!(vm, { mod.widgets.AgentRuntimeNotice {} });
+            let notice = AgentRuntimeNotice::script_from_value(vm, value);
+            assert!(vm.take_errors().is_empty());
+            notice
+        });
+        notice.identity = "owner-1".into();
+        notice.room = "!human:example.org".into();
+        notice.active = true;
+        notice.loading = true;
+        notice.apply_notice_result(&mut cx, &NoticeResult {
+            identity: "owner-1".into(),
+            room: "!human:example.org".into(),
+            request: 0,
+            target: None,
+            text: String::new(),
+            attention: false,
+            failed: false,
+            no_host: false,
+        });
+        assert!(notice.checked_absent);
+        assert!(notice.timer.is_empty());
+        assert!(!notice.needs_same_room_refresh());
+
+        // Transient failure must still schedule retry and allow refresh.
+        notice.apply_notice_result(&mut cx, &NoticeResult {
+            identity: "owner-1".into(),
+            room: "!human:example.org".into(),
+            request: 0,
+            target: None,
+            text: "Local processing could not be verified. Refresh to retry.".into(),
+            attention: true,
+            failed: true,
+            no_host: false,
+        });
+        assert!(!notice.checked_absent);
+        assert!(!notice.timer.is_empty());
+
+        // Confirmed agent room keeps polling and re-refreshes after tab switch clears timer.
+        notice.timer = Timer::default();
+        notice.apply_notice_result(&mut cx, &NoticeResult {
+            identity: "owner-1".into(),
+            room: "!agent:example.org".into(),
+            request: 0,
+            target: Some(("agent-1".into(), "binding-1".into())),
+            text: "Not running on this device.".into(),
+            attention: true,
+            failed: false,
+            no_host: false,
+        });
+        assert!(!notice.checked_absent);
+        assert!(!notice.timer.is_empty());
+        notice.timer = Timer::default();
+        assert!(notice.needs_same_room_refresh());
     }
 }
