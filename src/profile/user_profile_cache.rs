@@ -127,7 +127,7 @@ impl UserProfileUpdate {
     }
 
     /// Applies this update to the given user profile info cache.
-    fn apply_to_cache(self, cache: &mut BTreeMap<OwnedUserId, UserProfileCacheEntry>) {
+    fn apply_to_cache(self, cache: &mut BTreeMap<OwnedUserId, UserProfileCacheEntry>) -> bool {
         match self {
             UserProfileUpdate::Full { new_profile, room_id, room_member } => {
                 match cache.entry(new_profile.user_id.clone()) {
@@ -222,35 +222,42 @@ impl UserProfileUpdate {
             }
             UserProfileUpdate::UserProfileFailed { user_id } => {
                 // An older failed request must not erase a successfully loaded profile.
-                if let Some(entry @ UserProfileCacheEntry::Requested) = cache.get_mut(&user_id) {
-                    *entry = UserProfileCacheEntry::Failed;
-                }
+                let Some(entry @ UserProfileCacheEntry::Requested) = cache.get_mut(&user_id) else {
+                    return false;
+                };
+                *entry = UserProfileCacheEntry::Failed;
             }
             UserProfileUpdate::RoomMemberFailed { user_id, room_id } => {
-                if let Some(UserProfileCacheEntry::Loaded { rooms, .. }) = cache.get_mut(&user_id) {
-                    // Don't overwrite actual member profile data that does exist.
-                    let member = rooms.entry(room_id).or_insert(RoomMemberEntry::Failed);
-                    if matches!(member, RoomMemberEntry::Requested) {
-                        *member = RoomMemberEntry::Failed;
+                let Some(UserProfileCacheEntry::Loaded { rooms, .. }) = cache.get_mut(&user_id) else {
+                    return false;
+                };
+                match rooms.entry(room_id) {
+                    Entry::Vacant(entry) => { entry.insert(RoomMemberEntry::Failed); }
+                    Entry::Occupied(mut entry) if matches!(entry.get(), RoomMemberEntry::Requested) => {
+                        entry.insert(RoomMemberEntry::Failed);
                     }
+                    Entry::Occupied(_) => return false,
                 }
             }
         }
+        true
     }
 }
 
 /// Processes all pending user profile updates in the queue.
 ///
-/// This function requires passing in a reference to `Cx`,
-/// which isn't used, but acts as a guarantee that this function
-/// must only be called by the main UI thread.
-pub fn process_user_profile_updates(_cx: &mut Cx) {
+/// Invalidates consumers only when data arrived. A generic UI signal also
+/// accompanies GPU work and must not itself cause another frame.
+pub fn process_user_profile_updates(cx: &mut Cx) {
+    let mut changed = false;
     USER_PROFILE_CACHE.with_borrow_mut(|cache| {
         while let Some(update) = PENDING_USER_PROFILE_UPDATES.pop() {
-            // Insert the updated info into the cache
-            update.apply_to_cache(cache);
+            changed |= update.apply_to_cache(cache);
         }
     });
+    if changed {
+        cx.redraw_all();
+    }
 }
 
 /// Invokes the given closure with cached user profile info for the given user ID
@@ -390,6 +397,30 @@ pub fn clear_user_profile_cache(_cx: &mut Cx) {
 mod tests_room_member_entry {
     use super::*;
     use matrix_sdk::ruma::{room_id, user_id};
+
+    #[test]
+    fn profile_delivery_redraws_consumers_but_empty_signals_do_not() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.new_draw_event = Default::default();
+        process_user_profile_updates(&mut cx);
+        assert!(!cx.new_draw_event.redraw_all);
+
+        let user_id = user_id!("@perf:example.org").to_owned();
+        enqueue_user_profile_update(UserProfileUpdate::UserProfileOnly(UserProfile {
+            user_id: user_id.clone(),
+            username: Some("Updated profile".into()),
+            avatar_state: AvatarState::Unknown,
+        }));
+        process_user_profile_updates(&mut cx);
+        assert!(cx.new_draw_event.redraw_all);
+        assert_eq!(with_user_profile(&mut cx, user_id.clone(), None, false, |p, _| p.username.clone()).flatten().as_deref(), Some("Updated profile"));
+        cx.new_draw_event = Default::default();
+        process_user_profile_updates(&mut cx);
+        assert!(!cx.new_draw_event.redraw_all);
+        enqueue_user_profile_update(UserProfileUpdate::UserProfileFailed { user_id });
+        process_user_profile_updates(&mut cx);
+        assert!(!cx.new_draw_event.redraw_all, "a late failure cannot replace a loaded profile");
+    }
 
     #[test]
     fn global_failure_completes_pending_lookup_without_erasing_loaded_data() {

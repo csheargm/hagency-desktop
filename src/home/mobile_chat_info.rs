@@ -1206,7 +1206,6 @@ impl Widget for MobileChatInfo {
         }
         if matches!(event, Event::Signal) {
             crate::avatar_cache::process_avatar_updates(cx);
-            self.view.redraw(cx);
         }
         if !self.agent_picker_open {
             self.close_agent_picker(cx);
