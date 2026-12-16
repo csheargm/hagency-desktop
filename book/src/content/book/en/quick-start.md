@@ -4,14 +4,14 @@ chapterSlug: quick-start
 chapter: 0
 part: start
 title: "From download to your first Agent task"
-subtitle: "Sign up on the preview server or your team’s server, request a shared Agent or set up a local one, and try a first chat using sample meeting notes."
+subtitle: "Sign up on a test server or your team’s server, request a shared Agent or set up a local one, and try a first chat using sample meeting notes."
 description: "Download and install Hagency Desktop, create an account, request an Agent from a resource pool, enable message responses, and use your Agent in a private chat or team room."
 readingMinutes: 5
 tags: [Download and sign up, Resource pools, First chat]
 screenshots: [desktop-agent-manager, workspace-chooser-zh]
 ---
 
-An **Agent** is an AI assistant you can give tasks to in chat. To try Hagency, use the preview server below. To join a team, ask a teammate for the server address first. Each server has its own accounts and resource pools.
+An **Agent** is an AI assistant you can give tasks to in chat. If you have a team account, ask a teammate for the server address first.
 
 Already signed in? [Request an Agent](#3-request-an-agent-from-a-pool) or [create a local Agent](#create-a-local-agent-with-your-own-model-account). Already have one? [Send your first task](#5-send-your-first-task).
 
@@ -26,10 +26,18 @@ If neither file matches your computer, check with your team about supported plat
 
 ## 2. Create an account and sign in
 
-**Trying the preview server?** Copy the entire line below, including the port number. Use sample content and keep personal files and team data off the preview server.
+Use the server specified by the resource owner or administrator. **If you received a test account, sign in directly.** Each test server has its own accounts and resource pools. Use sample data only.
+
+**Test server 1** (shown in the screenshots)
 
 ```text
-https://river.ominix.io:19443/
+https://hagency1.meldry.com/
+```
+
+**Test server 2** (for accounts on this server)
+
+```text
+https://hagency2.meldry.com/
 ```
 
 Paste the address in Desktop under **Choose your Hagency server** and click **Continue**. Check the server name and click **Edit** to correct it. Click any screenshot to enlarge it.
@@ -37,7 +45,7 @@ Paste the address in Desktop under **Choose your Hagency server** and click **Co
 <div class="shot-grid cols-2">
 <figure class="guide-shot">
   <a class="screenshot-open" href="../../images/screenshots/preview-entry.png" data-screenshot><img src="../../images/screenshots/preview-entry.png" width="1280" height="800" alt="Server address field in Desktop" loading="lazy"></a>
-  <figcaption>Paste the full address, including the port.</figcaption>
+  <figcaption>Paste one server address and click Continue.</figcaption>
 </figure>
 <figure class="guide-shot">
   <a class="screenshot-open" href="../../images/screenshots/preview-methods.png" data-screenshot><img src="../../images/screenshots/preview-methods.png" width="1280" height="800" alt="Single sign-on and account creation options" loading="lazy"></a>
@@ -45,19 +53,19 @@ Paste the address in Desktop under **Choose your Hagency server** and click **Co
 </figure>
 </div>
 
-**First visit?** Click **Create an account**. Your browser opens the Pasion **Create account** page.
+**Already have an account?** Click **Continue with single sign-on** and enter your username and password for this server. Check any username your browser fills in, then skip to **Approve access** below.
+
+**Need to register?** Click **Create an account**. Your browser opens the Pasion **Create account** page.
 
 1. Choose a username and enter an email address you can access. The phone number is optional. Enter a new password twice and click **Create account**.
 2. Enter the six-digit code sent by email and click **Verify**. If prompted, enter a display name and click **Continue** or choose **Skip** to set it later.
 
 <figure class="guide-shot registration">
   <a class="screenshot-open" href="../../images/screenshots/preview-registration.png" data-screenshot><img src="../../images/screenshots/preview-registration.png" width="1393" height="1741" alt="Pasion sign-up form with username, email and password fields" loading="lazy"></a>
-  <figcaption>The preview server uses this form. Your team’s server may have different requirements.</figcaption>
+  <figcaption>Sample registration form. Follow the verification steps on your server.</figcaption>
 </figure>
 
-**Already registered?** Click **Continue with single sign-on** and sign in with your account on this server. You can also use this option if registration finished in the browser without returning you to Desktop.
-
-**Approve access.** Keep Desktop open. In the browser check that **Hagency Desktop** is asking for access to the correct account and click **Allow**. When you return to Desktop, look for **Chats** and **Agent** on the left.
+**Approve access.** If registration did not bring you back to Desktop, click **Continue with single sign-on** in Desktop. Keep Desktop open. In the browser check that **Hagency Desktop** is asking for access to the correct account and click **Allow**. When you return to Desktop, look for **Chats** and **Agent** on the left.
 
 Can’t see **Create an account**? Check the server address. If self-registration is closed, ask the administrator for an account. If the email hasn’t arrived, check the address and your spam folder. Once the countdown ends, click **Resend code**.
 
@@ -65,7 +73,9 @@ Once signed in, open **Settings → Account → Encryption and recovery → Set 
 
 ## 3. Request an Agent from a pool
 
-A resource pool lets someone share their model allowance with you. You can request an Agent without installing model tools locally. The owner controls who can see and use each pool. Ask them for the pool name or their account ID.
+A resource pool shares a model allowance. The Agent runs on the resource owner’s computer, so you can use it without installing model tools locally.
+
+**Check access first.** Give the owner your full account ID (for example, `@xiaolin:hagency1.meldry.com`) and confirm the pool name and model. The owner adds you to the list of eligible applicants when publishing the pool. If the server requires admission, an administrator must also approve the pool. Being on the list lets you submit a request. It does not reserve any tokens.
 
 <div class="shot-grid cols-2">
 <figure class="guide-shot">
@@ -95,9 +105,11 @@ If the filter shows **Open 0**, view all pools to check why. If a pool is unpubl
 | Agent name | Meeting Assistant |
 | Instructions | Turn meeting notes into tasks with owners and deadlines. |
 | Capability | Choose an option the pool offers, such as **Documentation**. |
-| Token allowance | Tokens measure model usage. Try `1000` if it fits within the **Request limit**. If you see **Tokens per period**, check the reset date. |
+| Token allowance | Tokens measure model usage. Stay within the **Request limit**. If you see **Tokens per period**, check the reset date. |
 
-Click **Submit to resource owner**, then open **My Agents → Meeting Assistant**. “Waiting for resource owner approval” means the request reached the owner. You can come back later.
+For example, a pool may share `30000` tokens a month with a monthly limit of `10000` per Agent. For a first task, try entering `1000`. If the form shows a lower limit, reduce the amount or ask the owner when the allowance resets.
+
+Click **Submit to resource owner**, then open **My Agents → Meeting Assistant**. “Waiting for resource owner approval” means the request reached the owner. Submit only once. The server administrator handles pool admission and the resource owner reviews your Agent request.
 
 ## 4. Enable message responses
 

@@ -49,8 +49,11 @@ test('Quick Start leads from the cover to a copyable task with working section l
     assert.ok(guide.includes('hagency-desktop-macos-arm64.dmg'));
     assert.ok(guide.includes('hagency-desktop-windows-amd64.exe'));
     const samples = [...guide.matchAll(/<pre [^>]*data-language="text"[^>]*>([\s\S]*?)<\/pre>/g)];
-    assert.equal(samples.length, 2);
-    assert.equal(samples[0][1].replace(/<[^>]+>/g, '').trim(), 'https://river.ominix.io:19443/');
+    assert.equal(samples.length, 3);
+    assert.deepEqual(samples.slice(0, 2).map(([, code]) => code.replace(/<[^>]+>/g, '').trim()), [
+      'https://hagency1.meldry.com/',
+      'https://hagency2.meldry.com/',
+    ]);
     assert.ok(samples.some(([, code]) => code.includes(lang === 'zh-cn' ? '小林周三前' : 'Sam will deliver')));
     const figures = [...guide.matchAll(/<figure class="guide-shot[^"]*">([\s\S]*?)<\/figure>/g)];
     const shots = ['entry', 'methods', 'registration', 'welcome', 'agent-manager', 'open-pools', 'local-agent', 'chat'];
@@ -62,8 +65,8 @@ test('Quick Start leads from the cover to a copyable task with working section l
       assert.match(figure, /<figcaption>[^<]+<\/figcaption>/);
     }
     const steps = lang === 'zh-cn'
-      ? ['注册账号', '提交给资源 owner', '启用消息响应', '小林周三前']
-      : ['Create an account', 'Submit to resource owner', 'Enable message responses', 'Sam will deliver'];
+      ? ['注册账号', '可申请名单', '申请 Agent', '提交给资源 owner', '启用消息响应', '小林周三前']
+      : ['Create an account', 'eligible applicants', 'Request', 'Submit to resource owner', 'Enable message responses', 'Sam will deliver'];
     let pos = guide.indexOf('class="prose chapter-prose"');
     for (const step of steps) {
       pos = guide.indexOf(step, pos + 1);
@@ -99,11 +102,9 @@ test('all built HTML pages exclude private test hostnames, local user paths and 
 
   for (const file of htmlFiles) {
     const html = fs.readFileSync(file, 'utf8');
-    const isGuide = locales.some(lang => file === path.join(distDir, lang, 'quick-start', 'index.html'));
-    const content = isGuide ? html.replace('https://river.ominix.io:19443/', '') : html;
     for (const pattern of forbidden) {
       assert.equal(
-        pattern.test(content),
+        pattern.test(html),
         false,
         `Forbidden internal/private pattern ${pattern} found in ${path.relative(distDir, file)}`,
       );

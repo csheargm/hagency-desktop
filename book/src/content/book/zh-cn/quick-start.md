@@ -4,14 +4,14 @@ chapterSlug: quick-start
 chapter: 0
 part: start
 title: "从下载到第一次使用 Agent"
-subtitle: "在预览服务器或团队服务器上注册，申请共享 Agent 或创建本地 Agent，再用一段会议记录试试第一次对话。"
+subtitle: "在测试服务器或团队服务器上注册，申请共享 Agent 或创建本地 Agent，再用一段会议记录试试第一次对话。"
 description: "入门手册，介绍如何下载和安装 Hagency Desktop、注册账号、向资源池申请 Agent、启用消息响应，在私聊和团队房间里完成任务。"
 readingMinutes: 5
 tags: [下载与注册, 资源池申请, 第一次对话]
 screenshots: [desktop-agent-manager, workspace-chooser-zh]
 ---
 
-Hagency 把能在聊天里帮你完成任务的 AI 助手叫作 **Agent**。第一次体验可以直接用下方的预览服务器。如果要加入团队，请先向同事确认服务器地址。不同服务器的账号和资源池各自独立。
+Hagency 把能在聊天里帮你完成任务的 AI 助手叫作 **Agent**。如果已有团队账号，请先向同事确认服务器地址。
 
 已经登录？可以[向团队申请 Agent](#3-向资源池申请-agent)，或用自己的模型账号[创建本地 Agent](#用自己的模型账号创建本地-agent)。已有可用的 Agent？跳到[第一次对话](#5-发送第一条任务)。
 
@@ -26,10 +26,18 @@ Hagency 把能在聊天里帮你完成任务的 AI 助手叫作 **Agent**。第�
 
 ## 2. 注册账号并登录
 
-想试用 **预览服务器**，请复制下面一整行，保留末尾的端口号。建议只用示例内容体验，避免上传私人文件或团队资料。
+先确认资源所有者或管理员发给你的服务器地址。**已有测试账号可以直接登录**，无需再注册。两台测试服务器的账号和资源池各自独立。请只在测试服使用示例资料。
+
+**测试服 1**（下文截图使用这台服务器）
 
 ```text
-https://river.ominix.io:19443/
+https://hagency1.meldry.com/
+```
+
+**测试服 2**（账号在这台服务器时使用）
+
+```text
+https://hagency2.meldry.com/
 ```
 
 在 Desktop 的「选择你的 Hagency 服务器」页面粘贴地址，点 **继续**。核对「当前服务器」，地址有误可以点 **修改**。点下方截图可放大查看。
@@ -41,23 +49,23 @@ https://river.ominix.io:19443/
 </figure>
 <figure class="guide-shot">
   <a class="screenshot-open" href="../../images/screenshots/preview-methods.png" data-screenshot><img src="../../images/screenshots/preview-methods.png" width="1280" height="800" alt="登录页面的单点登录和注册入口" loading="lazy"></a>
-  <figcaption>第一次使用时，点绿色按钮下方的「注册账号」。</figcaption>
+  <figcaption>已有账号用单点登录，需要注册时点下方的「注册账号」。</figcaption>
 </figure>
 </div>
 
-**第一次使用**，点 **注册账号**，浏览器会打开 Pasion 的 **Create account** 页面。
+**已有账号**，点 **使用单点登录继续**，在浏览器里输入这台服务器的用户名和密码。核对浏览器自动填入的用户名，登录后直接跳到下方的「完成授权」。
+
+**需要自行注册时**，点 **注册账号**，浏览器会打开 Pasion 的 **Create account** 页面。
 
 1. 填写用户名和能收信的邮箱，手机号可选。输入两次新密码，点 **Create account**。
 2. 在下一页输入邮件里的 6 位验证码，点 **Verify**。若提示设置显示名，填好后点 **Continue**，也可以点 **Skip** 稍后再设。
 
 <figure class="guide-shot registration">
   <a class="screenshot-open" href="../../images/screenshots/preview-registration.png" data-screenshot><img src="../../images/screenshots/preview-registration.png" width="1393" height="1741" alt="Pasion 注册页的用户名、邮箱和密码输入框" loading="lazy"></a>
-  <figcaption>这是预览服的注册页。团队服务器的注册要求可能不同。</figcaption>
+  <figcaption>注册表单示例。请按所选服务器的要求完成验证。</figcaption>
 </figure>
 
-**已有账号**，点 **使用单点登录继续**。在浏览器中用该服务器的账号登录。刚完成注册却没有回到客户端时，也可以从这里继续。
-
-**完成授权**。保持 Desktop 打开，在浏览器中核对应用名为 **Hagency Desktop**，确认账号无误后点 **Allow**。回到 Desktop，看到左侧的 **聊天** 和 **Agent** 就已登录。
+**完成授权**。如果注册后没有返回客户端，回到 Desktop 点 **使用单点登录继续**。保持 Desktop 打开，在浏览器中核对应用名为 **Hagency Desktop**，确认账号无误后点 **Allow**。回到 Desktop，看到左侧的 **聊天** 和 **Agent** 就已登录。
 
 没有「注册账号」？先核对服务器地址。团队可能关闭了自行注册，请联系管理员开通账号。没收到验证邮件时，先核对邮箱并查看垃圾邮件，再等倒计时结束点 **Resend code**。
 
@@ -65,7 +73,9 @@ https://river.ominix.io:19443/
 
 ## 3. 向资源池申请 Agent
 
-资源池是其他人共享的模型额度。你可以向资源池申请一个 Agent，无需在本机安装模型工具。注册后能看到哪些池，取决于资源所有者给你的权限。先向对方确认池名或账号。
+资源池是其他人共享的模型额度。向池里申请一个 Agent 后，任务会在资源所有者的电脑上运行，你的电脑无需安装模型工具。
+
+**先确认申请资格**。请把自己的完整账号（例如 `@xiaolin:hagency1.meldry.com`）发给资源所有者，确认池名和模型。所有者发布资源池时把你加入可申请名单。如果服务器要求准入审批，还要等管理员批准这个池接入。加入名单后，你就可以提交申请，这一步不会分配额度。
 
 <div class="shot-grid cols-2">
 <figure class="guide-shot">
@@ -95,9 +105,11 @@ https://river.ominix.io:19443/
 | Agent 名称 | 会议助手 |
 | 说明 | 把会议记录整理成待办，标出负责人和期限。 |
 | 能力 | 从池里提供的选项中选择，例如「文档」。 |
-| Token 额度 | Token 是计算模型用量的单位。例如填 `1000`，以「本次申请上限」为准。显示「每期 Token 额度」时，核对重置日期。 |
+| Token 额度 | Token 是计算模型用量的单位。请按「本次申请上限」填写。显示「每期 Token 额度」时，核对重置日期。 |
 
-点 **提交给资源 owner**，再打开 **我的 Agent → 会议助手**。看到「等待资源 owner 审批」就表示已提交。由共享资源的同事审批，你可以先去做别的事。
+以每月共享 `30000` Token、单个 Agent 每月上限 `10000` Token 的池为例，首次试用可以在额度栏填 `1000`。如果页面显示的本次上限更低，请按页面上限调整，或向所有者确认下次重置时间。
+
+点 **提交给资源 owner**，再打开 **我的 Agent → 会议助手**。看到「等待资源 owner 审批」就表示已提交，无需重复申请。服务器管理员负责资源池准入，资源所有者审批你的 Agent 申请。
 
 ## 4. 获批后启用消息响应
 
