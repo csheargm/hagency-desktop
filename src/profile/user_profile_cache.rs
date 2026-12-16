@@ -11,6 +11,35 @@ use crate::{shared::avatar::AvatarState, sliding_sync::{submit_async_request, Ma
 
 use super::user_profile::UserProfile;
 
+const MAX_CACHED_PROFILES: usize = 2048;
+
+fn trim_cache(cache: &mut BTreeMap<OwnedUserId, UserProfileCacheEntry>) {
+    if cache.len() <= MAX_CACHED_PROFILES {
+        return;
+    }
+    let mut excess = cache.len() - MAX_CACHED_PROFILES;
+    let failed_keys: Vec<OwnedUserId> = cache
+        .iter()
+        .filter_map(|(k, v)| matches!(v, UserProfileCacheEntry::Failed).then(|| k.clone()))
+        .take(excess)
+        .collect();
+    for key in failed_keys {
+        cache.remove(&key);
+        excess = excess.saturating_sub(1);
+    }
+    if excess == 0 {
+        return;
+    }
+    let loaded_keys: Vec<OwnedUserId> = cache
+        .iter()
+        .filter_map(|(k, v)| matches!(v, UserProfileCacheEntry::Loaded { .. }).then(|| k.clone()))
+        .take(excess)
+        .collect();
+    for key in loaded_keys {
+        cache.remove(&key);
+    }
+}
+
 thread_local! {
     /// A cache of each user's profile and the rooms they are a member of, indexed by user ID.
     ///
@@ -255,6 +284,7 @@ pub fn process_user_profile_updates(cx: &mut Cx) {
         while let Some(update) = PENDING_USER_PROFILE_UPDATES.pop() {
             changed |= update.apply_to_cache(cache);
         }
+        trim_cache(cache);
     });
     if changed {
         crate::profile::invalidate_display_cache();

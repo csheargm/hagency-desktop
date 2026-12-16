@@ -94,6 +94,9 @@ pub(crate) async fn close() {
         }
     }
     crate::settings::crypto_settings::clear_session();
+    crate::moments::dm_sharing::clear_cache();
+    crate::hagency::sent_again_links::clear();
+    crate::sliding_sync::clear_sent_again();
 }
 pub(crate) fn open() {
     TASKS.lock().unwrap().open = true;
