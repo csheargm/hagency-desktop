@@ -56,24 +56,40 @@ test('Quick Start leads from the cover to a copyable task with working section l
     ]);
     assert.ok(samples.some(([, code]) => code.includes(lang === 'zh-cn' ? '小林周三前' : 'Sam will deliver')));
     const figures = [...guide.matchAll(/<figure class="guide-shot[^"]*">([\s\S]*?)<\/figure>/g)];
-    const shots = ['entry', 'methods', 'registration', 'welcome', 'agent-manager', 'open-pools', 'local-agent', 'chat'];
+    const shots = [
+      'entry', 'methods', 'registration', 'welcome', 'agent-manager',
+      'pool-filter', 'pool-request', 'request-form', 'request-submit', 'request-list', 'request-pending',
+      'owner-approved', 'agent-ready', 'agent-quota', 'responses',
+      'local-agent', 'chat-draft', 'chat', 'open-pools',
+    ];
     assert.equal(figures.length, shots.length);
     for (const [index, [, figure]] of figures.entries()) {
       const src = `../../images/screenshots/preview-${shots[index]}.png`;
       assert.ok(figure.includes(`href="${src}"`) && figure.includes('data-screenshot'));
       assert.ok(figure.includes(`src="${src}"`) && /alt="[^"]+"/.test(figure));
+      const bytes = fs.readFileSync(path.join(distDir, 'images', 'screenshots', path.basename(src)));
+      const [width, height] = [bytes.readUInt32BE(16), bytes.readUInt32BE(20)];
+      assert.ok(figure.includes(`width="${width}" height="${height}"`), src);
       assert.match(figure, /<figcaption>[^<]+<\/figcaption>/);
     }
     const steps = lang === 'zh-cn'
-      ? ['注册账号', '可申请名单', '申请 Agent', '提交给资源 owner', '启用消息响应', '小林周三前']
-      : ['Create an account', 'eligible applicants', 'Request', 'Submit to resource owner', 'Enable message responses', 'Sam will deliver'];
+      ? ['注册账号', '可申请名单', '申请 Agent', '0.001 M', '提交给资源 owner', '等待审批', '启用消息响应', '小林周三前']
+      : ['Create an account', 'eligible applicants', 'Request Agent', '0.001 M', 'Submit to resource owner', 'Awaiting approval', 'Enable message responses', 'Sam will deliver'];
     let pos = guide.indexOf('class="prose chapter-prose"');
     for (const step of steps) {
       pos = guide.indexOf(step, pos + 1);
       assert.ok(pos >= 0, `Missing or out of order in ${lang}: ${step}`);
     }
-    for (const [, hash] of guide.matchAll(/href="#([^"]+)"/g)) {
-      assert.ok(guide.includes(`id="${decodeURIComponent(hash)}"`), `Broken anchor in ${lang}: ${hash}`);
+    const pools = readPage(path.join(lang, '10-resource-pools', 'index.html'));
+    for (const name of ['owner-requests', 'owner-approve']) {
+      assert.ok(pools.includes(`href="../../images/screenshots/preview-${name}.png" data-screenshot`));
+    }
+    const pages = { 'quick-start': guide, '10-resource-pools': pools };
+    for (const page of Object.values(pages)) {
+      for (const [, slug, hash] of page.matchAll(/href="(?:\.\.\/(quick-start|10-resource-pools)\/)?#([^"]+)"/g)) {
+        const target = slug ? pages[slug] : page;
+        assert.ok(target.includes(`id="${decodeURIComponent(hash)}"`), `Broken anchor in ${lang}: ${hash}`);
+      }
     }
   }
 });

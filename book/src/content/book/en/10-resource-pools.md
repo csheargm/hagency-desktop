@@ -3,13 +3,13 @@ lang: en
 chapterSlug: "10-resource-pools"
 chapter: 10
 part: part-3
-title: "Resource Pools: Sharing Capacity & Approvals"
-subtitle: "Share approved local coding capacity with teammates while keeping CLI credentials sealed on your machine and governance explicit."
-description: "Complete walkthrough of Resource Owner pool enrollment and publication, inline collaborator search, Server Admin admission, Applicant requests, top-ups and stopping supply."
+title: "Publishing a resource pool and reviewing requests"
+subtitle: "Share a pool, invite teammates to request Agents and check the approval and allowance."
+description: "Create and publish a pool, add applicants, handle server admission, request an Agent, approve capacity, enable responses and stop sharing."
 readingMinutes: 8
 tags:
   - Resource pools
-  - Inline search
+  - Eligible applicants
   - Admin admission
   - Shared capacity
 screenshots:
@@ -18,7 +18,11 @@ screenshots:
 walkthrough: resource-pool
 ---
 
-Not every teammate needs local Codex, Claude Code or Antigravity installations on their own laptop. With **Resource Pools**, a **Resource Owner** publishes bounded capacity from their computer to an explicit allowlist of teammates (**Agent Managers / Applicants**). Local CLI credentials never leave the owner’s machine, and pooled Claude tasks run inside isolated containers without inheriting owner hooks.
+A teammate can request an Agent from your **resource pool** to help with tasks such as editing documents. You decide who can apply, set limits per period and review each request. Teammates sign in to Desktop with their own accounts.
+
+- **I want an Agent.** Go straight to the [illustrated request form](../quick-start/#3-request-an-agent-from-a-pool).
+- **I already have a pool.** Jump to [adding an applicant](#add-someone-to-an-existing-pool) or [reviewing a request](#review-the-request-as-the-resource-owner).
+- **I administer the server.** See [pool admission](#2-server-admin-admit-pools-when-admission-is-enabled).
 
 ## Local Agent vs Pooled Agent at a glance
 
@@ -37,41 +41,58 @@ Switch to **Agent → role menu → Resource Owner**, which opens directly on th
    - Multiple Octos profiles show an additional **Profile** row.
    - Non-shareable models and models that already have a pool are labeled clearly.
    - When using Claude with container support available, toggle **Run Agent in a container** for isolated execution.
-2. **Local name & monthly ceiling**: The name displays locally on your computer (defaults to the model name). Set a monthly token ceiling with the slider, quick presets (`0.5 M / 1 M / 2 M / 5 M`) or exact input (`1 M = 1,000,000 tokens`).
-3. **Confirm enrollment on the native sheet**: Click **Create pool** to review account, model, declared ceiling and credential custody on a native confirmation sheet (300-second expiry). Confirming saves the pool as an **unpublished draft**.
-4. **Configure period, allowlist & publish**: Open the pool detail and click **Set period & publish…** to launch the native publication sheet (`grants.review`):
-   - Pick a reset period (Daily / Weekly / Monthly) and timezone;
-   - Verify the period total and **max per-Agent ceiling**;
-   - Type a teammate’s name or handle in the allowlist input—**matching verified candidates appear inline right below the cursor** after a brief debounce; click to add (deduplicated) or remove freely;
-   - Submit. On success, the confirmation sheet closes automatically. On servers supporting publication-first (`pool-publication-first-v1`), quota, schedule, allowlist and server admission submit in one step.
+2. **Name the pool and set its limit**. Use a name teammates can find, such as `Codex Test`. Set the monthly allowance you can provide. In a field marked M, `0.03 M` means 30,000 tokens.
+3. Click **Create pool**. Check the model account, model and allowance in the confirmation window on this computer. An unpublished pool is registered but cannot accept requests yet.
+4. Under **Pools**, open the new pool and click **Publish resource pool**. If prompted to connect to a server first, follow the connection and admission steps, then choose **Set Period & Publish…**.
+5. Check the period, time zone, total allowance and per-Agent limit. For example, reset on the first of each month in `Asia/Shanghai`, with 30,000 tokens per month and at most 10,000 per Agent. Review the renewal policy. Select teammates under **Who can request** and confirm publication on this computer.
+6. Check the publication status in the pool details. If the pool needs administrator approval, follow the next section. Give teammates the **pool name, owner ID and server address**.
 
-> **One computer per model account**: A resource pool is tied to this computer and this account. To move a pool to a different computer, close its connection on the old device first or follow the migration guide under **This computer**.
+### Add someone to an existing pool
+
+1. Open **Resource Owner → Pools**, select the pool and open **Who can request**. Check the current list first.
+2. Under **Add people**, type a username such as `xiaolin`. Check the full ID, for example `@xiaolin:hagency1.meldry.com`, and select the matching result.
+3. Click **Add to This Month’s List**. Check the count and confirm on this computer. Reopen the list, verify the ID and ask the teammate to refresh. Adding a person lets them request an Agent without reserving an allowance.
+
+> One computer provides the pool for a model account. To switch computers, close the connection on the old computer first or follow the migration instructions under **This computer**.
 
 ## 2. Server Admin: admit pools when admission is enabled
 
-When your server requires admission for shared resource pools, newly published pools wait in **Pending admin approval**—teammates cannot discover them in search until admitted.
+Administrators handle pool admission. This step only applies if admission is required and a request is pending.
 
-An account with `canAdmitResources` completes admission in seconds:
-
-1. Switch to **Server Admin** (both the sidebar Agent badge and the Admin card show a red pending count).
-2. Open **Approvals**, click **Review** on the pending entry, verify the pool metadata, and click **Approve admission** (one-click submit with busy guard; Reject and Close connection always require confirmation).
-3. Once approved, the pool immediately appears to allowlisted applicants.
-
-> **Privacy boundary**: Server Admins see admission requests and server connections, and **never** see owner credentials, private token usage details or room conversation contents.
+1. In **Agent**, switch to **Server Admin → Review**. Find the matching owner and pool, then click **Review**.
+2. Check the server, owner and resource details before clicking **Approve admission**.
+3. Ask the owner to check the publication status and list of eligible applicants. Teammates can now refresh and look for the pool. The resource owner decides how many tokens to approve for each Agent.
 
 ## 3. Applicant: request and enable a pooled Agent
 
-Once admitted, allowlisted teammates get started in four steps:
+### Submit a request as an applicant
 
-1. Open **Agent → Agent manager → Pools** and search or filter by **Open**. See the [Meeting Assistant example](../quick-start/#3-request-an-agent-from-a-pool) for a sample request. Creating or publishing pools requires a computer.
-2. Click **Request** on the desired pool.
-   - Name the Agent and choose one of the pool’s supported capabilities;
-   - Set a positive token ceiling with the slider, exact input, or `10% / 25% / 50% / 100%` presets (bounded automatically by the minimum of per-request cap, published quota and available device capacity);
-   - Click **Submit to resource owner**. Desktop re-checks pool revision right before submitting so stale quotas or paused pools never slip through silently.
-3. **Owner approval**: The Resource Owner sees the **Requests** badge increment and approves in one click. (If requested tokens exceed available capacity, Approve stays disabled with quick links to raise the monthly cap or stop an older Agent.)
-4. **Enable message responses**. Open the Agent under **My Agents**. Wait for the resource device to confirm capacity and the conversation to be verified. Open **Message responses** and click **Enable message responses**.
-   - For personal use, find the original conversation under **Chats** and send your task directly.
-   - For team use, open a room you have joined in your Agent Space. Choose **Chat information → Members → Add agent**, then type `@` and select the Agent from the suggestions.
+1. Go to **Agent → Agent manager → Pools**, select **Open**, search by pool name or owner and click **Request**. Skip the local Agent section under **This computer**.
+2. Name the Agent, describe its job and choose the capabilities you need. Use the [illustrated request form](../quick-start/#3-request-an-agent-from-a-pool) to check units. With a 10,000-token request limit, **10%** should show `0.001 M`, or 1,000 tokens per period.
+3. Check the period and renewal policy. Click **Submit to resource owner** once. If settings changed, refresh and review the limits. If the outcome is uncertain, check the original request in **My Agents**.
+
+### Review the request as the resource owner
+
+1. In the **Resource Owner** workspace, open **Requests**. Filter for **New**. The badge beside Requests shows the number waiting for a decision.
+2. Search by Agent name, applicant or pool. Match the applicant, then click the arrow on that row. Review **capabilities, instructions, allowance per period, renewal policy and pool**. In this example, Meeting Assistant only needs Documentation and requests `0.001 M`, or 1,000 tokens per month, from Codex Test.
+3. Click **Approve** once when the details match. This authorizes the requested allowance for this Agent. Keep the original request open while waiting for the result.
+
+<div class="shot-grid cols-2">
+<figure class="guide-shot">
+  <a class="screenshot-open" href="../../images/screenshots/preview-owner-requests.png" data-screenshot><img src="../../images/screenshots/preview-owner-requests.png" width="440" height="314" alt="The owner’s Requests tab shows one new request and a search field for Agent, applicant or pool" loading="lazy"></a>
+  <figcaption>In the owner workspace, filter for new requests and check the number awaiting your decision.</figcaption>
+</figure>
+<figure class="guide-shot">
+  <a class="screenshot-open" href="../../images/screenshots/preview-owner-approve.png" data-screenshot><img src="../../images/screenshots/preview-owner-approve.png" width="440" height="545" alt="Owner review with Documentation, instructions, automatic renewal and a 0.001 M request from Codex Test" loading="lazy"></a>
+  <figcaption>Verify the amount and pool in the details. The hosting device must confirm capacity after approval.</figcaption>
+</figure>
+</div>
+
+If the button is disabled, read the notice and check this period’s available allowance and the hosting device. Keep that device online after approval so it can confirm capacity and set up the conversation. The applicant can track progress in My Agents.
+
+### Enable responses as the applicant
+
+Open **My Agents → Meeting Assistant**. Follow the [steps after approval](../quick-start/#4-enable-message-responses) to check capacity, verify the conversation and enable responses. Send personal tasks in the original conversation. For team use, open a room in your Agent Space, choose **Chat information → Members → Add Agent** and select the Agent from the `@` suggestions.
 
 ## 4. Top-ups, pausing & stopping supply
 
