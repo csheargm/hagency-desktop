@@ -53,6 +53,10 @@ impl Service {
     }
 
     pub(super) async fn close_native_owner(&self, owner: &NativeOwner) -> Result<(), String> {
+        // An idle poll manager also owns the local profile. Release it for
+        // daemon handoff and setup within the same signed-in Service.
+        owner.retire();
+        self.retire_poll_clients();
         if self.0.logout_requested.load(Ordering::Acquire) {
             owner.shutdown_checked().await.map_err(|e| e.code)
         } else {

@@ -159,7 +159,7 @@ pub fn validate_metadata(origin: &str, value: &Value) -> Result<ServerMetadata, 
         issuer,
     })
 }
-fn transport_failure(stage: &'static str, error: reqwest::Error) -> AdmissionError {
+fn transport_failure(stage: &'static str, error: &reqwest::Error) -> AdmissionError {
     use std::error::Error;
     let mut cause = error.source();
     let mut io_kind = None;
@@ -186,13 +186,15 @@ pub async fn discover(origin: &str) -> Result<ServerMetadata, AdmissionError> {
     let url = server
         .join("/hagency/api/v1/discovery")
         .map_err(|_| AdmissionError::InvalidServer)?;
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(DISCOVERY_CONNECT_TIMEOUT)
-        .timeout(DISCOVERY_REQUEST_TIMEOUT)
-        .build()
-        .map_err(|e| transport_failure("build", e))?;
+    static DISCOVERY_HTTP: std::sync::LazyLock<reqwest::Result<reqwest::Client>> = std::sync::LazyLock::new(|| {
+        reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(DISCOVERY_CONNECT_TIMEOUT)
+            .timeout(DISCOVERY_REQUEST_TIMEOUT)
+            .build()
+    });
+    let client = DISCOVERY_HTTP.as_ref().map_err(|e| transport_failure("build", e))?;
     let mut response = {
         let mut attempt = 1;
         loop {
@@ -212,7 +214,7 @@ pub async fn discover(origin: &str) -> Result<ServerMetadata, AdmissionError> {
                     attempt += 1;
                     tokio::time::sleep(DISCOVERY_RETRY_BACKOFF).await;
                 }
-                Err(error) => return Err(transport_failure("send", error)),
+                Err(error) => return Err(transport_failure("send", &error)),
             }
         }
     };
@@ -231,7 +233,7 @@ pub async fn discover(origin: &str) -> Result<ServerMetadata, AdmissionError> {
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|e| transport_failure("read_body", e))?
+        .map_err(|e| transport_failure("read_body", &e))?
     {
         if raw.len() + chunk.len() > 16_384 {
             return Err(AdmissionError::InvalidMetadata);

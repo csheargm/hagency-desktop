@@ -326,9 +326,12 @@ script_mod! {
                 sdf.rect(0., 0., self.rect_size.x, self.rect_size.y);
                 sdf.fill(with_highlight);
 
-                // draw the left vertical line
-                sdf.rect(0., 0., self.mentions_bar_width, self.rect_size.y);
-                sdf.fill(self.mentions_bar_color);
+                // Most messages have no marker. Skip its SDF and blend work
+                // across the whole message when the marker has zero width.
+                if self.mentions_bar_width > 0.0 {
+                    sdf.rect(0., 0., self.mentions_bar_width, self.rect_size.y);
+                    sdf.fill(self.mentions_bar_color);
+                }
 
                 return sdf.result;
             }
@@ -8898,11 +8901,42 @@ impl Widget for Message {
             });
         }
 
-        self.view.draw_walk(cx, scope, walk)
+        let show_bg = self.view.show_bg;
+        let previous_area = self.view.area();
+        if show_bg && self.background_matches_page(cx) {
+            self.view.show_bg = false;
+        }
+        let step = self.view.draw_walk(cx, scope, walk);
+        self.view.show_bg = show_bg;
+        // Keep focus and pointer capture when switching between a quad and a layout area.
+        cx.update_area_refs(previous_area, self.view.area());
+        step
     }
 }
 
 impl Message {
+    fn background_matches_page(&self, cx: &mut Cx) -> bool {
+        let page = self.appearance.page;
+        if page.w != 1.0 {
+            return false;
+        }
+        // Read the applied shader, including live theme overrides and animation values.
+        // Missing inputs retain NaN and leave the background enabled.
+        let vars = &self.view.draw_bg.draw_vars;
+        let mut color = [f32::NAN; 4];
+        let mut marker = [f32::NAN; 4];
+        let mut width = [f32::NAN];
+        let mut hover = [f32::NAN];
+        let mut highlight = [f32::NAN];
+        vars.get_instance(cx, id!(color), &mut color);
+        vars.get_instance(cx, id!(mentions_bar_width), &mut width);
+        vars.get_instance(cx, id!(mentions_bar_color), &mut marker);
+        vars.get_instance(cx, id!(hover), &mut hover);
+        vars.get_instance(cx, id!(highlight), &mut highlight);
+        let page = [page.x, page.y, page.z, page.w];
+        color == page && (width[0] == 0.0 || marker == page) && hover[0] == 0.0 && highlight[0] == 0.0
+    }
+
     fn replied_to_message_view(&mut self, cx: &mut Cx) -> CollapsiblePreviewRef {
         if let Some(reply) = &self.replied_to_message_view {
             return reply.clone();
@@ -9186,6 +9220,31 @@ mod agent_chat_selection_tests;
 mod desktop_information_columns_tests {
     use super::*;
     use makepad_widgets::makepad_draw::cx_draw::CxDraw;
+
+    #[test]
+    fn message_background_elision_respects_marker_animation_and_page_opacity() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut message = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+            let value = script_eval!(vm, { mod.widgets.MobileMessage {} });
+            Message::script_from_value(vm, value)
+        });
+        assert!(message.background_matches_page(&mut cx));
+        script_apply_eval!(cx, message, { draw_bg +: { mentions_bar_color: #f00 } });
+        assert!(message.background_matches_page(&mut cx), "zero-width marker");
+        script_apply_eval!(cx, message, { draw_bg +: { mentions_bar_width: 4.0 } });
+        assert!(!message.background_matches_page(&mut cx));
+        script_apply_eval!(cx, message, { draw_bg +: { mentions_bar_color: mod.widgets.RINX_PAGE } });
+        assert!(message.background_matches_page(&mut cx));
+        script_apply_eval!(cx, message, { draw_bg +: { hover: 0.5 } });
+        assert!(!message.background_matches_page(&mut cx));
+        script_apply_eval!(cx, message, { draw_bg +: { hover: 0.0 highlight: 0.5 } });
+        assert!(!message.background_matches_page(&mut cx));
+        script_apply_eval!(cx, message, { draw_bg +: { highlight: 0.0 } });
+        message.appearance.page.w = 0.5;
+        assert!(!message.background_matches_page(&mut cx));
+    }
 
     #[cfg(feature = "onboarding-test-support")]
     #[test]

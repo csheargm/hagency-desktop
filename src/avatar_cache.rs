@@ -76,6 +76,7 @@ pub fn process_avatar_updates(cx: &mut Cx) {
     });
     if !PENDING_AVATAR_UPDATES.is_empty() { SignalToUI::set_ui_signal(); }
     if should_redraw {
+        crate::profile::invalidate_display_cache();
         cx.redraw_all();
     }
 }
@@ -117,6 +118,7 @@ pub fn get_or_fetch_avatar(
 /// because any in-flight requests that were submitted while offline have likely
 /// failed, leaving stale entries that permanently block re-fetching.
 pub fn clear_all_pending_and_failed_requests() {
+    crate::profile::invalidate_display_cache();
     AVATAR_NEW_CACHE.with_borrow_mut(|cache| {
         cache.retain(|_, entry| matches!(entry, AvatarCacheEntry::Loaded(_)));
     });
@@ -126,6 +128,7 @@ pub fn clear_all_pending_and_failed_requests() {
 /// This function requires passing in a reference to `Cx`,
 /// which acts as a guarantee that this function must only be called by the main UI thread.
 pub fn clear_avatar_cache(_cx: &mut Cx) {
+    crate::profile::invalidate_display_cache();
     GENERATION.fetch_add(1, Ordering::AcqRel);
     while PENDING_AVATAR_UPDATES.pop().is_some() {}
     AVATAR_NEW_CACHE.with_borrow_mut(|cache| {

@@ -908,7 +908,7 @@ impl Widget for MomentsPanel {
         }
         self.view.handle_event(cx, event, scope);
         if matches!(event, Event::Signal) {
-            self.redraw(cx);
+            crate::avatar_cache::process_avatar_updates(cx);
         }
         let Event::Actions(actions) = event else {
             return;

@@ -306,13 +306,15 @@ async fn token(_home: &Path, config: &Path) -> Result<Token, ProviderError> {
     file_token(config)
 }
 
-fn client() -> Result<reqwest::Client, ProviderError> {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|_| unavailable())
+fn client() -> Result<&'static reqwest::Client, ProviderError> {
+    static PROFILE_HTTP: std::sync::LazyLock<reqwest::Result<reqwest::Client>> = std::sync::LazyLock::new(|| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .timeout(Duration::from_secs(10))
+            .build()
+    });
+    PROFILE_HTTP.as_ref().map_err(|_| unavailable())
 }
 
 async fn profile(
@@ -511,7 +513,7 @@ async fn observe_signed_in(
     let credential = credential.await?;
     // No endpoint, token or subject is accepted from a resource, Matrix event,
     // environment override, model output or a public command argument.
-    let observed = profile(&client()?, endpoint, &credential).await?;
+    let observed = profile(client()?, endpoint, &credential).await?;
     let subject = subject(&before, &observed)?;
     let after = selected_status(executable, paths).await?;
     if before != after {

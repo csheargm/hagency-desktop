@@ -682,9 +682,6 @@ impl Widget for RoomHistoryPanel {
             return;
         }
         self.view.handle_event(cx, event, scope);
-        if matches!(event, Event::Signal) {
-            self.redraw(cx);
-        }
         self.take_pages(cx);
         if let Event::Actions(actions) = event {
             for action in actions {

@@ -20,12 +20,13 @@ use std::time::{Duration, Instant};
 /// Seconds between reads. A request waits for days, so this only bounds how
 /// long the reminder trails a new request or a decision.
 pub const POLL_SECONDS: u64 = 20;
+pub(super) const CAPABILITY_TTL: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Default)]
 struct State {
     identity: String,
     /// Whether this account decides admission on its server. Unknown until
-    /// the server has answered once; an account that does not is not asked again.
+    /// the server has answered. Members recheck on the slower capability cadence.
     administrator: Option<bool>,
     /// Ids of the requests that wait for this account.
     waiting: Vec<String>,
@@ -44,7 +45,7 @@ pub struct PendingAdmissionsUpdate {
 
 /// Ask the management server which admission requests wait for this account.
 /// Called on the app's poll timer; does nothing without a signed-in Hagency
-/// identity, between reads, or for an account that is not the administrator.
+/// identity or between reads.
 pub fn poll() {
     let Ok(service) = crate::hagency::backend::Service::for_current() else { return };
     let identity = service.identity();
@@ -63,10 +64,8 @@ fn due(identity: &str, now: Instant) -> bool {
     if state.identity != identity {
         *state = State { identity: identity.to_owned(), ..State::default() };
     }
-    if state.administrator == Some(false) {
-        return false;
-    }
-    if state.asked.is_some_and(|at| now.duration_since(at) < Duration::from_secs(POLL_SECONDS)) {
+    let interval = if state.administrator == Some(false) { CAPABILITY_TTL } else { Duration::from_secs(POLL_SECONDS) };
+    if state.asked.is_some_and(|at| now.duration_since(at) < interval) {
         return false;
     }
     state.asked = Some(now);
@@ -107,12 +106,15 @@ pub fn apply(cx: &mut Cx, update: &PendingAdmissionsUpdate) -> bool {
 fn record(update: &PendingAdmissionsUpdate) -> (bool, Vec<(String, String)>) {
     // A failed read keeps what was known: the reminder must not blink off and
     // announce everything again when the server is briefly unreachable.
-    let Ok(value) = &update.result else { return (false, Vec::new()) };
     let Ok(mut state) = STATE.lock() else { return (false, Vec::new()) };
     // An answer for an account that is no longer the current one.
     if state.identity != update.identity {
         return (false, Vec::new());
     }
+    let Ok(value) = &update.result else {
+        state.administrator = None;
+        return (false, Vec::new());
+    };
     let Some(rows) = value.get("items").and_then(Value::as_array) else {
         state.administrator = Some(false);
         let changed = !state.waiting.is_empty();
@@ -205,11 +207,12 @@ mod tests {
         assert_eq!(record(&update("someone-else", Ok(json!({"items":[row("x", true)]})))), (false, Vec::new()));
         assert_eq!(total(), 0);
 
-        // An account that is not the administrator is asked once, then left alone.
+        // A non-administrator can acquire the role later in the same login.
         let later = start + Duration::from_secs(10 * POLL_SECONDS);
         assert!(due("member", later));
         assert_eq!(record(&update("member", Ok(Value::Null))), (false, Vec::new()));
         assert!(!due("member", later + Duration::from_secs(10 * POLL_SECONDS)));
+        assert!(due("member", later + CAPABILITY_TTL));
         assert_eq!(total(), 0);
 
         // Signing in as the administrator again starts over: what waits is announced.

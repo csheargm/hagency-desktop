@@ -78,6 +78,8 @@ impl Fixture {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}/", listener.local_addr().unwrap());
         let service = Service(Arc::new(Inner {
+            admission_poll: Default::default(),
+            approvals_poll: Default::default(),
             encrypted_approvals: None,
             shared_approvals_unconfigured: Default::default(),
             origin: origin.clone(),

@@ -390,7 +390,7 @@ impl Widget for ProfileIcon {
             if self.own_profile.is_none() {
                 user_profile_cache::process_user_profile_updates(cx);
                 self.own_profile = get_own_profile(cx);
-                needs_redraw = true;
+                needs_redraw = self.own_profile.is_some();
             }
             // If we're waiting for an avatar image, process avatar updates.
             if let Some(p) = self.own_profile.as_mut() && p.avatar_state.uri().is_some() {
@@ -990,6 +990,13 @@ pub struct HagencyAccountBar {
     #[deref] view: View,
 }
 
+impl HagencyAccountBar {
+    fn collapsed(cx: &mut Cx) -> bool {
+        effective_is_desktop(cx)
+            && cx.global::<crate::settings::app_preferences::AppPreferencesGlobal>().0.desktop_sidebar_collapsed
+    }
+}
+
 impl Widget for HagencyAccountBar {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
         self.view.handle_event(cx, event, scope);
@@ -1001,14 +1008,23 @@ impl Widget for HagencyAccountBar {
                 pos: dvec2(rect.pos.x, rect.pos.y),
             });
         }
-        if matches!(event, Event::Signal | Event::Actions(_)) {
-            self.view.redraw(cx);
+        if let Event::Actions(actions) = event {
+            let account_changed = actions.iter().any(|a| {
+                matches!(a.downcast_ref(), Some(LoginAction::LoginSuccess))
+                    || matches!(a.downcast_ref(), Some(LogoutAction::ClearAppState { .. }))
+            });
+            let layout_changed = actions.iter().any(|a| matches!(a.downcast_ref(),
+                Some(AppPreferencesAction::DesktopSidebarCollapsedChanged(_) | AppPreferencesAction::ViewModeChanged(_))
+            )) && self.view.view(cx, ids!(account_identity)).visible() == Self::collapsed(cx);
+            // Profile deliveries invalidate the cache's consumers together.
+            if account_changed || layout_changed {
+                self.view.redraw(cx);
+            }
         }
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
-        let collapsed = crate::home::home_screen::effective_is_desktop(cx)
-            && cx.global::<crate::settings::app_preferences::AppPreferencesGlobal>().0.desktop_sidebar_collapsed;
+        let collapsed = Self::collapsed(cx);
         self.view.view(cx, ids!(account_identity)).set_visible(cx, !collapsed);
         self.view.label(cx, ids!(account_chevron)).set_visible(cx, !collapsed);
         self.view.layout.padding = if collapsed {Inset::default()} else {Inset{left:0.0,right:0.0,top:8.0,bottom:0.0}};
