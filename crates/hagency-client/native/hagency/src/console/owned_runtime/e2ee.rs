@@ -431,7 +431,11 @@ impl AgentDevice {
         private_directory(&store)?;
         let client = Client::builder()
             .homeserver_url(&grant.homeserver)
-            .sqlite_store(&store, Some(&passphrase))
+            .sqlite_store_with_config_and_cache_path(
+                matrix_sdk::SqliteStoreConfig::with_low_memory_config(&store)
+                    .passphrase(Some(&passphrase)),
+                None::<std::path::PathBuf>,
+            )
             .build()
             .await
             .map_err(|_| RuntimeError::Profile)?;

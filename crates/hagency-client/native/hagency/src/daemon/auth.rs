@@ -160,7 +160,10 @@ async fn build_client(dir: &Path, origin: &str) -> Result<Client, AuthError> {
     let key = store_key(dir)?;
     Client::builder()
         .homeserver_url(origin)
-        .sqlite_store(&store, Some(&key))
+        .sqlite_store_with_config_and_cache_path(
+            matrix_sdk::SqliteStoreConfig::with_low_memory_config(&store).passphrase(Some(&key)),
+            None::<std::path::PathBuf>,
+        )
         .handle_refresh_tokens()
         .request_config(matrix_sdk::config::RequestConfig::new().timeout(Duration::from_secs(60)))
         .build()
