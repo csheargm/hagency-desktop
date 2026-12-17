@@ -19,10 +19,11 @@ script_mod! {
     mod.widgets.GithubAccessSection = #(GithubAccessSection::register_widget(vm)) {
         width: Fill height: Fit flow: Down spacing: 8
         Text {text: #(crate::i18n::tr("GitHub access")) i18n_text: "GitHub access" draw_text.text_style: theme.font_bold{font_size: (13 * mod.widgets.RINX_TEXT_SCALE)}}
-        Muted {text: #(crate::i18n::tr("Create a fine-grained personal access token: GitHub → Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token. Resource owner: your account. Repository access: Only select repositories → your forks (e.g. csheargm/hagency-desktop, csheargm/hagency-server). Permissions: Contents Read and write, Pull requests Read and write, Issues Read and write, Metadata Read-only. Expiration: 30–90 days.")) i18n_text: "Create a fine-grained personal access token: GitHub → Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token. Resource owner: your account. Repository access: Only select repositories → your forks (e.g. csheargm/hagency-desktop, csheargm/hagency-server). Permissions: Contents Read and write, Pull requests Read and write, Issues Read and write, Metadata Read-only. Expiration: 30–90 days."}
+        Muted {text: #(crate::i18n::tr("Create a fine-grained personal access token: GitHub → Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token. Resource owner: your account. Repository access: Only select repositories → your forks (e.g. acme/web-app, acme/api). Permissions: Contents Read and write, Pull requests Read and write, Issues Read and write, Metadata Read-only. Expiration: 30–90 days.")) i18n_text: "Create a fine-grained personal access token: GitHub → Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token. Resource owner: your account. Repository access: Only select repositories → your forks (e.g. acme/web-app, acme/api). Permissions: Contents Read and write, Pull requests Read and write, Issues Read and write, Metadata Read-only. Expiration: 30–90 days."}
         open_new_token := Button {text: #(crate::i18n::tr("Open GitHub: new fine-grained token")) i18n_text: "Open GitHub: new fine-grained token"}
         Muted {text: #(crate::i18n::tr("To open a pull request against an upstream repository, the token needs push access to your fork; the pull request is then created on the upstream repository from your fork's branch. Classic tokens are not recommended.")) i18n_text: "To open a pull request against an upstream repository, the token needs push access to your fork; the pull request is then created on the upstream repository from your fork's branch. Classic tokens are not recommended."}
         Muted {text: #(crate::i18n::tr("Kept on this device only (Keychain) and never sent to the Hagency server. This Agent's Claude or Codex runtime gets it as GH_TOKEN, and its issue watching uses it.")) i18n_text: "Kept on this device only (Keychain) and never sent to the Hagency server. This Agent's Claude or Codex runtime gets it as GH_TOKEN, and its issue watching uses it."}
+        Muted {text: #(crate::i18n::tr("A saved or removed token reaches this Agent's runtime when its service next starts; restart the service to apply it now. Anyone who can message this Agent in a Room can have it act with this token's access, so give it only the repositories and permissions it needs.")) i18n_text: "A saved or removed token reaches this Agent's runtime when its service next starts; restart the service to apply it now. Anyone who can message this Agent in a Room can have it act with this token's access, so give it only the repositories and permissions it needs."}
         token_state := Text {}
         token_input := RobrixTextInput {width: Fill height: 40 margin: 0 is_password: true padding: Inset{left: 12 right: 12 top: 8 bottom: 8} empty_text: "github_pat_…"}
         View {width: Fill height: Fit flow: Right spacing: 8
@@ -33,6 +34,12 @@ script_mod! {
         token_note := Text {}
     }
 }
+
+/// The longest a whole "Check" may take, after which the section says so
+/// and enables its buttons again.
+const CHECK_DEADLINE: std::time::Duration = std::time::Duration::from_secs(45);
+/// What a "Check" past `CHECK_DEADLINE` reports.
+const CHECK_LATE: &str = "Check failed: no answer from GitHub in time.";
 
 /// What a background step finished with; stale ones are dropped.
 #[derive(Debug)]
@@ -147,7 +154,11 @@ impl GithubAccessSection {
         let agent = self.agent_id.clone();
         let (request, agent_id) = self.begin(cx, "Checking…");
         crate::sliding_sync::spawn_async_task(async move {
-            let done = checked(service, agent).await;
+            // Each GitHub request is bounded (`check::CHECK_TIMEOUT`); this bounds
+            // the reading of the watched repository and the Keychain too.
+            let done = tokio::time::timeout(CHECK_DEADLINE, checked(service, agent))
+                .await
+                .unwrap_or_else(|_| Done::Checked(Err(CheckError::Http(crate::i18n::tr(CHECK_LATE).to_owned()))));
             Cx::post_action(Reply { request, agent_id, done });
         });
     }
@@ -175,9 +186,11 @@ impl GithubAccessSection {
         };
         self.view.label(cx, ids!(token_state)).set_text(cx, crate::i18n::tr(state));
         let ready = !self.agent_id.is_empty() && !self.pending;
-        self.view.button(cx, ids!(save_token)).set_enabled(cx, ready);
-        self.view.button(cx, ids!(remove_token)).set_enabled(cx, ready && self.has_token == Some(true));
-        self.view.button(cx, ids!(check_token)).set_enabled(cx, ready && self.has_token == Some(true));
+        // Idempotent: the settings panel calls this on every draw.
+        let has_token = self.has_token == Some(true);
+        for (id, enabled) in [(ids!(save_token), ready), (ids!(remove_token), ready && has_token), (ids!(check_token), ready && has_token)] {
+            crate::shared::icon_button::set_button_enabled(cx, &self.view.button(cx, id), enabled);
+        }
         self.view.label(cx, ids!(token_note)).set_text(cx, &self.note);
     }
 }
@@ -196,7 +209,7 @@ async fn checked(service: Option<crate::hagency::backend::Service>, agent: Strin
     let repos = watched_repos(service, &agent).await;
     let loaded = tokio::task::spawn_blocking(move || TokenStore::current().load(&agent)).await;
     match loaded.unwrap_or_else(|e| Err(e.to_string())) {
-        Ok(Some(token)) => Done::Checked(check(&::hagency::issue_watch::Client::new(), GITHUB_API, &token, &repos).await),
+        Ok(Some(token)) => Done::Checked(check(&::hagency::github_access::check::client(), GITHUB_API, &token, &repos).await),
         Ok(None) => Done::Stored(Ok(false), "No token saved for this Agent yet."),
         Err(error) => Done::Stored(Err(error), ""),
     }

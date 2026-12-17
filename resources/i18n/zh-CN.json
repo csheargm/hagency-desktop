@@ -3692,7 +3692,7 @@
   "Open on GitHub": "在 GitHub 上打开",
   "This device is not registered yet": "此设备尚未注册",
   "GitHub access": "GitHub 访问",
-  "Create a fine-grained personal access token: GitHub → Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token. Resource owner: your account. Repository access: Only select repositories → your forks (e.g. csheargm/hagency-desktop, csheargm/hagency-server). Permissions: Contents Read and write, Pull requests Read and write, Issues Read and write, Metadata Read-only. Expiration: 30–90 days.": "创建细粒度个人访问令牌：GitHub → Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token。Resource owner：你的账号。Repository access：Only select repositories → 你的 fork（例如 csheargm/hagency-desktop、csheargm/hagency-server）。Permissions：Contents 读写、Pull requests 读写、Issues 读写、Metadata 只读。Expiration：30–90 天。",
+  "Create a fine-grained personal access token: GitHub → Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token. Resource owner: your account. Repository access: Only select repositories → your forks (e.g. acme/web-app, acme/api). Permissions: Contents Read and write, Pull requests Read and write, Issues Read and write, Metadata Read-only. Expiration: 30–90 days.": "创建细粒度个人访问令牌：GitHub → Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token。Resource owner：你的账号。Repository access：Only select repositories → 你的 fork（例如 acme/web-app、acme/api）。Permissions：Contents 读写、Pull requests 读写、Issues 读写、Metadata 只读。Expiration：30–90 天。",
   "To open a pull request against an upstream repository, the token needs push access to your fork; the pull request is then created on the upstream repository from your fork's branch. Classic tokens are not recommended.": "要向上游仓库提交拉取请求，令牌需要对你的 fork 有推送权限；拉取请求随后从你 fork 的分支在上游仓库创建。不建议使用经典令牌（classic token）。",
   "Kept on this device only (Keychain) and never sent to the Hagency server. This Agent's Claude or Codex runtime gets it as GH_TOKEN, and its issue watching uses it.": "只保存在本设备（钥匙串），从不发送到 Hagency 服务器。此 Agent 的 Claude 或 Codex 运行时以 GH_TOKEN 获得它，其问题监视也使用它。",
   "Open GitHub: new fine-grained token": "打开 GitHub：新建细粒度令牌",
@@ -3719,5 +3719,7 @@
   "Check failed: could not reach GitHub: {error}": "检查失败：无法连接 GitHub：{error}",
   "Paste a GitHub token first.": "请先粘贴 GitHub 令牌。",
   "That does not look like a GitHub token.": "这看起来不像 GitHub 令牌。",
-  "No GitHub token — add one in the Agent's GitHub access settings": "没有 GitHub 令牌——请在 Agent 的“GitHub 访问”设置中添加"
+  "No GitHub token — add one in the Agent's GitHub access settings": "没有 GitHub 令牌——请在 Agent 的“GitHub 访问”设置中添加",
+  "A saved or removed token reaches this Agent's runtime when its service next starts; restart the service to apply it now. Anyone who can message this Agent in a Room can have it act with this token's access, so give it only the repositories and permissions it needs.": "保存或移除的令牌会在此 Agent 服务下次启动时生效；如需立即生效，请重启该服务。任何能在房间里给此 Agent 发消息的人，都能让它以这个令牌的权限行事，因此只授予它需要的仓库和权限。",
+  "Check failed: no answer from GitHub in time.": "检查失败：GitHub 未在规定时间内响应。"
 }

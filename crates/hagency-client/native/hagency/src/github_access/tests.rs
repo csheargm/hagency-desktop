@@ -129,6 +129,27 @@ async fn check_lists_login_and_per_repo_permissions() {
     assert_eq!(report.repos[2].1, RepoAccess::NotReachable);
 }
 
+/// A GitHub that accepts the connection and never answers: "Check" ends
+/// with an error instead of waiting forever with its buttons disabled.
+#[tokio::test]
+async fn check_gives_up_on_a_github_that_never_answers() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = format!("http://{}", listener.local_addr().unwrap());
+    let held = tokio::spawn(async move {
+        let mut open = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            open.push(socket);
+        }
+    });
+    let client = super::check::client_with(std::time::Duration::from_millis(300));
+    let started = std::time::Instant::now();
+    let result = check(&client, &api, &Token::parse(TOKEN).unwrap(), &[]).await;
+    assert!(matches!(result, Err(CheckError::Http(_))), "{result:?}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    held.abort();
+    assert!(super::check::CHECK_TIMEOUT <= std::time::Duration::from_secs(15));
+}
+
 #[tokio::test]
 async fn check_reports_a_refused_token() {
     let api = fake_github().await;

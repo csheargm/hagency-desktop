@@ -5,6 +5,20 @@
 use super::{Token, redact};
 use hagency_agent_local::issue_watch::wire::USER_AGENT;
 use serde_json::Value;
+use std::time::Duration;
+
+/// How long one "Check" request may take before it is reported as failed.
+pub const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// The HTTP client for "Check": each request gives up after `CHECK_TIMEOUT`,
+/// so a network that never answers cannot leave the section waiting.
+pub fn client() -> reqwest::Client {
+    client_with(CHECK_TIMEOUT)
+}
+/// [`client`] with another limit (tests).
+pub fn client_with(timeout: Duration) -> reqwest::Client {
+    reqwest::Client::builder().connect_timeout(timeout).timeout(timeout).build().unwrap_or_default()
+}
 
 /// The `GET /user` failure, or a network error (already redacted).
 #[derive(Clone, Debug, PartialEq, Eq)]
