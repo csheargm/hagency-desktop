@@ -4,7 +4,8 @@
 //! second HTTP stack. Nothing here writes to GitHub.
 pub use hagency_agent_local::issue_watch::wire::{FetchError, GITHUB_API};
 pub use hagency_agent_local::issue_watch::{DEFAULT_LABEL, Issue, IssueWatch, WatchMode, WatchSetting, select};
-use hagency_agent_local::issue_watch::wire::{USER_AGENT, next_page, page_url, parse_issues};
+pub use hagency_agent_local::issue_watch::valid_repo;
+use hagency_agent_local::issue_watch::wire::{MAX_PAGE_BYTES, USER_AGENT, append_capped, next_page, page_url, parse_issues, status_error};
 
 /// The HTTP client `fetch_open_issues` takes.
 pub type Client = reqwest::Client;
@@ -35,9 +36,22 @@ async fn fetch_page(client: &Client, url: &str, token: &str) -> Result<Vec<Issue
         .await
         .map_err(http)?;
     let status = response.status();
-    let body = response.text().await.map_err(http)?;
+    let body = read_capped(response).await?;
     if !status.is_success() {
-        return Err(FetchError::Status { status: status.as_u16(), body });
+        return Err(status_error(status.as_u16(), &body));
     }
     parse_issues(&body)
+}
+
+/// The response body, refused once it passes `MAX_PAGE_BYTES` (also when
+/// GitHub announces a larger length up front).
+async fn read_capped(mut response: reqwest::Response) -> Result<String, FetchError> {
+    if response.content_length().is_some_and(|length| length > MAX_PAGE_BYTES as u64) {
+        return Err(FetchError::TooLarge(MAX_PAGE_BYTES));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|e| FetchError::Http(e.to_string()))? {
+        append_capped(&mut body, &chunk)?;
+    }
+    Ok(String::from_utf8_lossy(&body).into_owned())
 }

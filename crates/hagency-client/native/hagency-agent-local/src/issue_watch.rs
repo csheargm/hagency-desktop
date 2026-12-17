@@ -101,10 +101,21 @@ pub struct Issue {
 /// Authors `Trusted` hands off: the repository's owner, org members and collaborators.
 pub const TRUSTED_ASSOCIATIONS: [&str; 3] = ["OWNER", "MEMBER", "COLLABORATOR"];
 
-/// `owner/name` with GitHub's allowed characters.
-pub(crate) fn valid_repo(repo: &str) -> bool {
-    let ok = |part: &str| !part.is_empty() && part.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
-    matches!(repo.split_once('/'), Some((owner, name)) if ok(owner) && ok(name) && !name.contains('/'))
+/// Longest GitHub account name and repository name.
+const MAX_OWNER_LEN: usize = 39;
+const MAX_NAME_LEN: usize = 100;
+
+/// `owner/name` with GitHub's allowed characters: an account name of ASCII
+/// letters, digits and `-`; a repository name that may also hold `_` and
+/// `.` but is not only dots, so neither part can be a `.`/`..` path step.
+pub fn valid_repo(repo: &str) -> bool {
+    let chars = |part: &str, extra: &[char]| part.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || extra.contains(&c));
+    let Some((owner, name)) = repo.split_once('/') else { return false };
+    (1..=MAX_OWNER_LEN).contains(&owner.len())
+        && chars(owner, &[])
+        && (1..=MAX_NAME_LEN).contains(&name.len())
+        && chars(name, &['_', '.'])
+        && !name.chars().all(|c| c == '.')
 }
 
 /// Matrix spec: `!` + opaque id, optionally `:server` (room v12 IDs have no

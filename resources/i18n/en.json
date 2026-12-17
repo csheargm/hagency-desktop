@@ -3659,7 +3659,7 @@
   "View profile": "View profile",
   "Click the avatar to open this profile": "Click the avatar to open this profile",
   "Issue watching": "Issue watching",
-  "New GitHub issues are posted to the chosen Room as a request to this Agent. Its normal approvals apply; nothing is merged or written to GitHub.": "New GitHub issues are posted to the chosen Room as a request to this Agent. Its normal approvals apply; nothing is merged or written to GitHub.",
+  "New GitHub issues are posted to the chosen Room as a request to this Agent. Its normal approvals apply; with GitHub access it may push a branch and open a draft pull request, and nothing is merged automatically.": "New GitHub issues are posted to the chosen Room as a request to this Agent. Its normal approvals apply; with GitHub access it may push a branch and open a draft pull request, and nothing is merged automatically.",
   "Repository": "Repository",
   "Save issue watching": "Save issue watching",
   "Could not save issue watching: {error}": "Could not save issue watching: {error}",
@@ -3685,11 +3685,11 @@
   "Last check {time} failed: {error}": "Last check {time} failed: {error}",
   "Could not hand off issue #{number}: {error}": "Could not hand off issue #{number}: {error}",
   "Issue #{number} was handed off but not recorded: {error}": "Issue #{number} was handed off but not recorded: {error}",
-  "Suggested a skill for this room": "Suggested a skill for this room",
   "Reading issue watching…": "Reading issue watching…",
   "No answer from this device's Agent host": "No answer from this device's Agent host",
   "From issue watching": "From issue watching",
   "New GitHub issue #{number} in {repo}": "New GitHub issue #{number} in {repo}",
   "Asked {agent} to fix it": "Asked {agent} to fix it",
-  "Open on GitHub": "Open on GitHub"
+  "Open on GitHub": "Open on GitHub",
+  "This device is not registered yet": "This device is not registered yet"
 }

@@ -17,7 +17,7 @@ script_mod! {
     mod.widgets.IssueWatchSection = #(IssueWatchSection::register_widget(vm)) {
         width: Fill height: Fit flow: Down spacing: 8
         Text {text: #(crate::i18n::tr("Issue watching")) i18n_text: "Issue watching" draw_text.text_style: theme.font_bold{font_size: (13 * mod.widgets.RINX_TEXT_SCALE)}}
-        Muted {text: #(crate::i18n::tr("New GitHub issues are posted to the chosen Room as a request to this Agent. Its normal approvals apply; nothing is merged or written to GitHub.")) i18n_text: "New GitHub issues are posted to the chosen Room as a request to this Agent. Its normal approvals apply; nothing is merged or written to GitHub."}
+        Muted {text: #(crate::i18n::tr("New GitHub issues are posted to the chosen Room as a request to this Agent. Its normal approvals apply; with GitHub access it may push a branch and open a draft pull request, and nothing is merged automatically.")) i18n_text: "New GitHub issues are posted to the chosen Room as a request to this Agent. Its normal approvals apply; with GitHub access it may push a branch and open a draft pull request, and nothing is merged automatically."}
         watch_mode := Select {labels: ["Off"]}
         watch_hint := Muted {}
         Text {text: #(crate::i18n::tr("Repository")) i18n_text: "Repository"}
@@ -61,6 +61,26 @@ pub struct IssueWatchSection {
     pending: bool,
     #[rust]
     note: String,
+    /// What the controls show now; `render` changes nothing while it holds.
+    #[rust]
+    shown: Option<Shown>,
+}
+
+/// Everything `render` puts into the controls. The section is told its
+/// context on every draw of the settings panel, and setting a dropdown's
+/// labels redraws it, so an unchanged view must not be set again: that would
+/// ask for the next frame forever while the panel is open.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Shown {
+    mode_labels: Vec<String>,
+    mode: usize,
+    hint: String,
+    room_names: Vec<String>,
+    room: usize,
+    usable: bool,
+    has_rooms: bool,
+    note: String,
+    status: String,
 }
 
 /// The last answer, for a section that did not receive the action.
@@ -155,6 +175,9 @@ impl IssueWatchSection {
         self.pending = false;
         match &reply.result {
             Ok(value) => {
+                if reply.saving {
+                    super::watch_changed(&self.agent_id);
+                }
                 self.watch = saved_or_off(value);
                 self.fill(cx);
                 self.note = if reply.saving { crate::i18n::tr("Saved").to_owned() } else { String::new() };
@@ -193,27 +216,54 @@ impl IssueWatchSection {
         }
         self.render(cx);
     }
-    fn render(&mut self, cx: &mut Cx) {
-        let labels = choices::MODE_LABELS.iter().map(|l| crate::i18n::tr(l).to_owned()).collect();
-        self.view.drop_down(cx, ids!(watch_mode)).set_labels(cx, labels);
-        let index = self.view.drop_down(cx, ids!(watch_mode)).selected_item();
-        self.view.label(cx, ids!(watch_hint)).set_text(cx, crate::i18n::tr(choices::hint(index)));
-        let names = if self.rooms.is_empty() {
+    /// What the controls should show now.
+    fn shown(&self, cx: &mut Cx) -> Shown {
+        let mode = self.view.drop_down(cx, ids!(watch_mode)).selected_item();
+        let room_names: Vec<String> = if self.rooms.is_empty() {
             vec![crate::i18n::tr("No connected Rooms yet.").to_owned()]
         } else {
             self.rooms.iter().map(|(_, name)| name.clone()).collect()
         };
-        let room = self.view.drop_down(cx, ids!(watch_room)).selected_item().min(names.len() - 1);
-        self.view.drop_down(cx, ids!(watch_room)).set_labels(cx, names);
-        self.view.drop_down(cx, ids!(watch_room)).set_selected_item(cx, room);
-        let usable = self.editable && self.watch.is_object() && !self.pending;
-        for id in [ids!(watch_mode), ids!(watch_repo)] {
-            self.view.widget(cx, id).set_disabled(cx, !usable);
+        let room = self.view.drop_down(cx, ids!(watch_room)).selected_item().min(room_names.len() - 1);
+        Shown {
+            mode_labels: choices::MODE_LABELS.iter().map(|l| crate::i18n::tr(l).to_owned()).collect(),
+            mode,
+            hint: crate::i18n::tr(choices::hint(mode)).to_owned(),
+            room_names,
+            room,
+            usable: self.editable && self.watch.is_object() && !self.pending,
+            has_rooms: !self.rooms.is_empty(),
+            note: self.note.clone(),
+            status: self.status_line(),
         }
-        self.view.widget(cx, ids!(watch_room)).set_disabled(cx, !usable || self.rooms.is_empty());
-        self.view.button(cx, ids!(save_watch)).set_enabled(cx, usable);
-        self.view.label(cx, ids!(watch_note)).set_text(cx, &self.note);
-        self.view.label(cx, ids!(watch_status)).set_text(cx, &self.status_line());
+    }
+    /// Puts `shown` into the controls, only when it differs from what they show.
+    fn render(&mut self, cx: &mut Cx) {
+        let shown = self.shown(cx);
+        if self.shown.as_ref() == Some(&shown) {
+            return;
+        }
+        let last = self.shown.take();
+        if last.as_ref().is_none_or(|last| last.mode_labels != shown.mode_labels) {
+            self.view.drop_down(cx, ids!(watch_mode)).set_labels(cx, shown.mode_labels.clone());
+        }
+        self.view.label(cx, ids!(watch_hint)).set_text(cx, &shown.hint);
+        if last.as_ref().is_none_or(|last| last.room_names != shown.room_names) {
+            self.view.drop_down(cx, ids!(watch_room)).set_labels(cx, shown.room_names.clone());
+        }
+        if last.as_ref().is_none_or(|last| last.room != shown.room || last.room_names != shown.room_names) {
+            self.view.drop_down(cx, ids!(watch_room)).set_selected_item(cx, shown.room);
+        }
+        if last.as_ref().is_none_or(|last| last.usable != shown.usable || last.has_rooms != shown.has_rooms) {
+            for id in [ids!(watch_mode), ids!(watch_repo)] {
+                self.view.widget(cx, id).set_disabled(cx, !shown.usable);
+            }
+            self.view.widget(cx, ids!(watch_room)).set_disabled(cx, !shown.usable || !shown.has_rooms);
+            crate::shared::icon_button::set_button_enabled(cx, &self.view.button(cx, ids!(save_watch)), shown.usable);
+        }
+        self.view.label(cx, ids!(watch_note)).set_text(cx, &shown.note);
+        self.view.label(cx, ids!(watch_status)).set_text(cx, &shown.status);
+        self.shown = Some(shown);
     }
     fn status_line(&self) -> String {
         if self.editable && self.pending && !self.watch.is_object() {
@@ -246,6 +296,14 @@ impl IssueWatchSectionRef {
 #[cfg(test)]
 pub(super) mod test_support {
     use super::*;
+    /// The room names and save state the controls were last given, if any.
+    pub fn shown_rooms(section: &IssueWatchSection) -> Option<(Vec<String>, bool)> {
+        section.shown.as_ref().map(|shown| (shown.room_names.clone(), shown.usable))
+    }
+    /// Whether a `render` now would set any control.
+    pub fn would_render(section: &IssueWatchSection, cx: &mut Cx) -> bool {
+        section.shown.as_ref() != Some(&section.shown(cx))
+    }
     /// Feeds one answer as if the owner API had sent it for the current request.
     pub fn answer(section: &mut IssueWatchSection, cx: &mut Cx, saving: bool, result: Result<Value, String>) {
         let reply = Reply { request: section.request, agent_id: section.agent_id.clone(), saving, result };

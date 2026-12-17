@@ -1,4 +1,4 @@
-use super::wire::{FetchError, parse_issues};
+use super::wire::{FetchError, MAX_ERROR_CHARS, MAX_PAGE_BYTES, append_capped, parse_issues, status_error};
 use super::*;
 use serde_json::json;
 
@@ -60,7 +60,7 @@ fn a_database_from_before_issue_watch_gains_the_tables() {
 #[test]
 fn invalid_settings_are_refused_and_other_owners_cannot_set() {
     let (_temp, mut ledger) = ledger();
-    for repo in ["acme", "acme/", "/app", "acme/app/x", "ac me/app", ""] {
+    for repo in ["acme", "acme/", "/app", "acme/app/x", "ac me/app", "", "acme/..", "acme/.", "acme/...", "../app", "./app", "ac.me/app", "ac_me/app", "acme/app?x", "acme/app#1", "acme/app%2f"] {
         let mut bad = setting(WatchMode::All, "");
         bad.repo = repo.into();
         assert!(ledger.set_issue_watch(OWNER, "a", bad, 1).is_err(), "{repo}");
@@ -175,4 +175,32 @@ fn page_urls_are_built_only_for_owner_name_repositories() {
         "https://api.github.com/repos/acme/app/issues?state=open&sort=created&direction=desc&per_page=100&page=2"
     );
     assert!(matches!(page_url("https://api.github.com", "acme/app/../x", 1), Err(FetchError::Repo(_))));
+    // A repository of dots would make `/repos/acme/..` read another API path.
+    assert!(matches!(page_url("https://api.github.com", "acme/..", 1), Err(FetchError::Repo(_))));
+}
+
+#[test]
+fn responses_are_read_up_to_a_cap_and_error_bodies_are_cut() {
+    let mut body = Vec::new();
+    append_capped(&mut body, &vec![b'x'; MAX_PAGE_BYTES - 1]).unwrap();
+    append_capped(&mut body, b"y").unwrap();
+    assert!(matches!(append_capped(&mut body, b"z"), Err(FetchError::TooLarge(MAX_PAGE_BYTES))));
+    assert_eq!(body.len(), MAX_PAGE_BYTES, "the refused chunk is not kept");
+    let long = "é".repeat(MAX_ERROR_CHARS + 5);
+    let FetchError::Status { status, body } = status_error(502, &long) else { panic!() };
+    assert_eq!(status, 502);
+    assert_eq!(body.chars().count(), MAX_ERROR_CHARS + 1);
+    assert!(body.ends_with('…'));
+    let FetchError::Status { body, .. } = status_error(404, "Not Found") else { panic!() };
+    assert_eq!(body, "Not Found");
+}
+
+#[test]
+fn repository_names_follow_github_rules() {
+    for repo in ["acme/app", "acme-co/my_app.rs", "a/.github", "a/b..c", "A1/x", &format!("{}/{}", "a".repeat(39), "b".repeat(100))] {
+        assert!(valid_repo(repo), "{repo}");
+    }
+    for repo in ["acme/..", "acme/.", "-/..", "a/b/c", &format!("{}/x", "a".repeat(40)), &format!("a/{}", "b".repeat(101)), "a/b c", "a/b\n"] {
+        assert!(!valid_repo(repo), "{repo}");
+    }
 }

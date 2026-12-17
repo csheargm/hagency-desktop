@@ -107,6 +107,35 @@ fn a_malformed_agents_reply_is_an_error_not_an_empty_list() {
     assert_eq!(active_agents(&listed).unwrap().len(), 1);
 }
 
+/// Each minute only the Agents this device runs are read; the others' watch
+/// is not in its ledger.
+#[test]
+fn only_agents_this_device_runs_are_checked() {
+    use super::run_here;
+    use serde_json::json;
+    let agents = vec![json!({"id": "a", "executionDeviceId": "dev1"}), json!({"id": "b", "executionDeviceId": "dev2"}), json!({"id": "c"})];
+    let here = run_here(agents.clone(), &json!({"currentDeviceId": "dev1"})).unwrap();
+    assert_eq!(here, vec![json!({"id": "a", "executionDeviceId": "dev1"})]);
+    assert!(run_here(agents.clone(), &json!({})).is_err(), "an unregistered device is an error, not no Agents");
+    assert!(run_here(agents, &json!({"currentDeviceId": ""})).is_err());
+}
+
+/// An Agent found Off is read again after `OFF_RECHECK`, or at once after
+/// its setting is saved here.
+#[test]
+fn an_agent_found_off_is_read_again_later_or_after_a_save() {
+    use super::{FOUND_OFF, OFF_RECHECK, due, watch_changed};
+    use std::time::{Duration, Instant};
+    let now = Instant::now();
+    assert!(due(None, now), "never read");
+    assert!(!due(Some(now), now));
+    assert!(!due(Some(now), now + OFF_RECHECK - Duration::from_secs(1)));
+    assert!(due(Some(now), now + OFF_RECHECK));
+    FOUND_OFF.lock().unwrap().insert("agt_off_test".into(), now);
+    watch_changed("agt_off_test");
+    assert!(!FOUND_OFF.lock().unwrap().contains_key("agt_off_test"));
+}
+
 #[test]
 fn a_check_from_an_ended_session_records_nothing_and_stale_agents_are_pruned() {
     use super::{prune, record, status_line, still_current};
@@ -207,4 +236,32 @@ fn another_device_cannot_edit_the_watch() {
     panel.set_context(&mut cx, "agt_1", false, Vec::new());
     assert!(!panel.button(&mut cx, ids!(save_watch)).borrow().unwrap().enabled());
     assert!(panel.label(&mut cx, ids!(watch_status)).text().contains("runs on the device"));
+}
+
+/// The settings panel hands its context to the section on every draw, and a
+/// dropdown redraws whenever its labels are set: setting them again for an
+/// unchanged view asked for the next frame forever while the panel was open.
+#[test]
+fn an_unchanged_context_sets_no_control_again() {
+    use super::section::test_support::{answer, shown_rooms, would_render};
+    use makepad_widgets::*;
+    use serde_json::json;
+    let mut cx = Cx::new(Box::new(|_, _| {}));
+    let mut panel = section(&mut cx);
+    let rooms = vec![("!r:s".to_owned(), "Project".to_owned())];
+    panel.set_context(&mut cx, "agt_1", true, rooms.clone());
+    answer(&mut panel, &mut cx, false, Ok(json!({"issueWatch": {"mode": "off"}, "issueSeen": []})));
+    assert_eq!(shown_rooms(&panel), Some((vec!["Project".to_owned()], true)));
+    for _ in 0..3 {
+        panel.set_context(&mut cx, "agt_1", true, rooms.clone());
+        assert!(!would_render(&panel, &mut cx), "the same context changes nothing");
+    }
+    assert!(panel.button(&mut cx, ids!(save_watch)).borrow().unwrap().enabled());
+    // A real change still reaches the controls.
+    let renamed = vec![("!r:s".to_owned(), "Renamed".to_owned())];
+    panel.set_context(&mut cx, "agt_1", true, renamed);
+    assert_eq!(shown_rooms(&panel), Some((vec!["Renamed".to_owned()], true)));
+    panel.set_context(&mut cx, "agt_1", false, Vec::new());
+    assert_eq!(shown_rooms(&panel).map(|(_, usable)| usable), Some(false));
+    assert!(!panel.button(&mut cx, ids!(save_watch)).borrow().unwrap().enabled());
 }

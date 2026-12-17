@@ -3659,7 +3659,7 @@
   "View profile": "查看资料",
   "Click the avatar to open this profile": "点击头像打开此资料",
   "Issue watching": "议题监视",
-  "New GitHub issues are posted to the chosen Room as a request to this Agent. Its normal approvals apply; nothing is merged or written to GitHub.": "新的 GitHub 议题会作为请求发到所选房间并交给此 Agent。照常走它的审批流程；不会合并代码，也不会写入 GitHub。",
+  "New GitHub issues are posted to the chosen Room as a request to this Agent. Its normal approvals apply; with GitHub access it may push a branch and open a draft pull request, and nothing is merged automatically.": "新的 GitHub 议题会作为请求发到所选房间并交给此 Agent。照常走它的审批流程；配置 GitHub 访问权限后，它可能推送分支并创建草稿 PR，但不会自动合并任何内容。",
   "Repository": "仓库",
   "Save issue watching": "保存议题监视",
   "Could not save issue watching: {error}": "无法保存议题监视：{error}",
@@ -3685,11 +3685,11 @@
   "Last check {time} failed: {error}": "上次检查 {time} 失败：{error}",
   "Could not hand off issue #{number}: {error}": "无法交出议题 #{number}：{error}",
   "Issue #{number} was handed off but not recorded: {error}": "议题 #{number} 已交出但未记录：{error}",
-  "Suggested a skill for this room": "建议了一项房间技能",
   "Reading issue watching…": "正在读取议题监视设置…",
   "No answer from this device's Agent host": "这台设备上的 Agent 主机没有响应",
   "From issue watching": "来自议题监视",
   "New GitHub issue #{number} in {repo}": "{repo} 中的新 GitHub 议题 #{number}",
   "Asked {agent} to fix it": "已请 {agent} 修复",
-  "Open on GitHub": "在 GitHub 上打开"
+  "Open on GitHub": "在 GitHub 上打开",
+  "This device is not registered yet": "此设备尚未注册"
 }

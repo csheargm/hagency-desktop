@@ -15,6 +15,12 @@ pub const PAGE_SIZE: u32 = 100;
 pub const MAX_PAGES: u32 = 10;
 /// The `User-Agent` GitHub requires on every request.
 pub const USER_AGENT: &str = "hagency-issue-watch";
+/// Largest response read for one page. A page holds up to `PAGE_SIZE` issues
+/// with their bodies (GitHub caps one body at 65,536 characters); typical
+/// pages are well under 1 MiB, and anything past this is refused unread.
+pub const MAX_PAGE_BYTES: usize = 8 * 1024 * 1024;
+/// How much of an error answer is kept for the status line and the log.
+pub const MAX_ERROR_CHARS: usize = 300;
 
 #[derive(Debug, thiserror::Error)]
 pub enum FetchError {
@@ -26,6 +32,8 @@ pub enum FetchError {
     Status { status: u16, body: String },
     #[error("unreadable GitHub issue list: {0}")]
     Parse(String),
+    #[error("GitHub answer larger than {0} bytes")]
+    TooLarge(usize),
 }
 
 #[derive(Deserialize)]
@@ -45,6 +53,26 @@ struct WireIssue {
     created_at: String,
     #[serde(default)]
     author_association: String,
+}
+
+/// Adds one received `chunk` to `body`, refusing a response that grows past
+/// `MAX_PAGE_BYTES`.
+pub fn append_capped(body: &mut Vec<u8>, chunk: &[u8]) -> Result<(), FetchError> {
+    if body.len().saturating_add(chunk.len()) > MAX_PAGE_BYTES {
+        return Err(FetchError::TooLarge(MAX_PAGE_BYTES));
+    }
+    body.extend_from_slice(chunk);
+    Ok(())
+}
+
+/// The error for a non-success answer, keeping at most `MAX_ERROR_CHARS` of
+/// its body so a large error page cannot fill the status line or the log.
+pub fn status_error(status: u16, body: &str) -> FetchError {
+    let mut kept: String = body.chars().take(MAX_ERROR_CHARS).collect();
+    if kept.len() < body.len() {
+        kept.push('…');
+    }
+    FetchError::Status { status, body: kept }
 }
 
 /// Turn GitHub's JSON issue list into `Issue`s.

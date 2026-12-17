@@ -292,7 +292,8 @@ fn owner_mutation(command: &crate::native_owner::Command) -> bool {
                     | LocalAction::Policy
                     | LocalAction::Runtime
                     | LocalAction::AgentServiceStatus
-                    | LocalAction::Approvals,
+                    | LocalAction::Approvals
+                    | LocalAction::IssueWatch,
                 input: None,
                 ..
             }
@@ -312,7 +313,9 @@ fn owner_mutation(command: &crate::native_owner::Command) -> bool {
 /// request: the Desktop reuses the request for 24 hours and the daemon
 /// answered every reuse with `daemon_command_recovery_required`. Commands that
 /// create something or decide something (a new Agent, a room binding, a saved
-/// policy, an approval) are not listed and keep the original rule.
+/// policy, an approval) are not listed and keep the original rule. Saving an
+/// issue watch states the watch (its start time is kept when the setting is
+/// unchanged) and records a handed-off issue at most once, so it is listed.
 #[cfg(any(unix, test))]
 fn repeatable_owner_command(command: &crate::native_owner::Command) -> bool {
     use crate::native_owner::{Command, LocalAction, ProviderAction};
@@ -327,6 +330,10 @@ fn repeatable_owner_command(command: &crate::native_owner::Command) -> bool {
             action: ProviderAction::UseLocal | ProviderAction::Disconnect,
             ..
         } | Command::EnsureAgentOwnerDirect { .. }
+            | Command::Local {
+                action: LocalAction::SaveIssueWatch,
+                ..
+            }
     )
 }
 
@@ -345,6 +352,7 @@ mod mutation_tests {
             Command::RuntimeProvider { runtime: "claude".into(), action: ProviderAction::UseLocal },
             Command::RuntimeProvider { runtime: "claude".into(), action: ProviderAction::Disconnect },
             Command::EnsureAgentOwnerDirect { agent_id: "a".into() },
+            local(LocalAction::SaveIssueWatch),
         ] {
             assert!(owner_mutation(&command), "{command:?}");
             assert!(repeatable_owner_command(&command), "{command:?}");
@@ -373,6 +381,17 @@ mod mutation_tests {
         for read in [Command::LocalApprovals, local(LocalAction::Approvals)] {
             assert!(!owner_mutation(&read), "{read:?}");
         }
+        // The issue watcher reads every Agent's watch each minute: no receipt
+        // per read, so a read cut short cannot hold the next one for a day.
+        assert!(!owner_mutation(&local(LocalAction::IssueWatch)));
+        let save_read = Command::Local {
+            agent_id: "a".into(),
+            action: LocalAction::IssueWatch,
+            input: Some(serde_json::json!({})),
+            binding_id: None,
+            requester: None,
+        };
+        assert!(owner_mutation(&save_read), "a read with input is not a plain read");
     }
     #[test]
     fn nested_queries_are_repeatable_and_only_real_writes_need_receipts() {

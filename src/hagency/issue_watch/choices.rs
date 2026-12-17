@@ -44,8 +44,7 @@ pub(crate) fn change(index: usize, repo: &str, room_id: Option<&str>) -> Result<
     let repo = repo.trim();
     let room_id = room_id.unwrap_or("");
     if mode != "off" {
-        let part = |p: &str| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
-        if !repo.split_once('/').is_some_and(|(owner, name)| part(owner) && part(name)) {
+        if !::hagency::issue_watch::valid_repo(repo) {
             return Err("Enter the repository as owner/name.");
         }
         if room_id.is_empty() {
