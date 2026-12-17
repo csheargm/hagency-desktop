@@ -73,6 +73,13 @@ CASES={
   'empty':('H.page="personal_agents" H.personal_list=listing listing.items=[]','assert(has(A.t("No local agents yet","还没有本地 Agent")))'),
   'list':('H.page="personal_agents" H.personal_list=listing','''assert(has("Personal A") && has(A.personal_state("suspended")))
 button("personal_open").on_click()
+// A row opens the native Agent panel; the page stays.
+let open=index_of("hagency.navigation.open")
+assert(open>=0 && calls[open].args.destination=="local_agent" && calls[open].args.agentId=="agent_a")
+assert(H.page=="personal_agents" && index_of("hagency.personal_agents.get")<0)
+answer(open,{})
+// The bundle's own detail page (from Advanced settings) still reads the Agent.
+A.open_personal_agent_page("agent_a")
 let get=index_of("hagency.personal_agents.get")
 assert(get>=0 && calls[get].args.id=="agent_a" && H.page=="personal_agent" && H.personal_id=="agent_a")
 assert(calls[index_of("hagency.personal_agents.status")].args.id=="agent_a")'''),

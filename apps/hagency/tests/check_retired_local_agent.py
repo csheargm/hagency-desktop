@@ -63,10 +63,12 @@ replies[2]({is_ok:true data:starting})
 assert(H.local_list[0].local!=nil && H.local_list[0].local.service.state=="unknown" && !H.local_list[0].local.here)
 assert(A.my_local_state(H.local_list[0])==A.t("Status unavailable","状态不可用"))
 assert(A.my_local_names()=="Lima Bot")
-// Refresh reads the list and every status again.
+// Refresh reads the list and every status again. Each row keeps its last status
+// until the new one lands, so the 5-second re-read does not flash "Checking…".
 calls.clear() replies.clear() A.load_local_list()
 replies[0]({is_ok:true data:{protocol:"hagency-personal-settings-v1" items:[{id:"l1" displayName:"Kilo Bot" state:"active"}] nextAfter:nil}})
-assert(H.local_list[0].local==nil && A.my_local_state(H.local_list[0])==A.t("Checking…","正在检查…"))
+assert(count("hagency.personal_agents.status")==1)
+assert(H.local_list[0].local.service.state=="unknown" && A.my_local_state(H.local_list[0])==A.t("Status unavailable","状态不可用"))
 replies[1]({is_ok:true data:starting})
 assert(H.local_list[0].local.service.state=="starting")''',
     'retired_detail_neither_starts_nor_messages':'''open_detail("retired",starting)
@@ -103,6 +105,11 @@ for state in ["retired","retiring"] {
 H.personal_detail.agent.state="active"
 H.local_status={agentState:"retiring"}
 assert(!A.personal_can_edit() && !A.personal_can_observe())''',
+    # A status without `detail` (an older host, a failed read) shows the state alone.
+    'service_detail_is_optional':'''assert(A.local_detail(nil)=="" && A.local_detail(starting)=="" && A.local_detail({here:false})=="")
+assert(A.local_detail({here:true service:{state:"unknown"}})=="")
+assert(A.local_detail({service:{state:"attention" detail:""}})=="")
+assert(A.local_detail({service:{state:"attention" detail:"provider login expired"}})==" · provider login expired")''',
     'retired_error_is_worded':'assert(A.local_reason("personal_agent_retired")==A.t("This Agent is retired. It can’t be started or messaged.","此 Agent 已停用，无法启动或发消息。"))',
 }
 

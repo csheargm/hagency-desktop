@@ -9522,10 +9522,16 @@ A.local_reason=fn(code){
 A.local_state=fn(){if H.local_status==nil {return ""} return H.local_status.service.state}
 A.local_running=fn(state){return state=="running" || state=="processing" || state=="starting" || state=="waiting" || state=="attention"}
 A.local_reset_time=fn(){return if H.local_status!=nil && H.local_status.resetLocalTime!=nil {H.local_status.resetLocalTime} else {"08:00"}}
-// The engine's own words under the state, so Starting/Needs attention say why.
+// The engine's own words under the state, so Starting/Needs attention say why. Read
+// as optional: reading a missing field is a script error, and an older host's or a
+// failed read's status has no `detail`.
 A.local_detail=fn(st){
-    if st==nil || st.service==nil || st.service.detail==nil || st.service.detail=="" {return ""}
-    return " · "+st.service.detail
+    if st==nil || !st.is_object() {return ""}
+    let service=A.recipient_optional(st,"service")
+    if service==nil || !service.is_object() {return ""}
+    let detail=A.recipient_optional(service,"detail")
+    if detail==nil || detail=="" {return ""}
+    return " · "+detail
 }
 A.local_state_text=fn(state){
     if state=="offline" {return A.t("Device offline","设备离线")}

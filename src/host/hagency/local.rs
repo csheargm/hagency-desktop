@@ -188,9 +188,19 @@ fn direct_room(agent: &Agent) -> Result<matrix_sdk::ruma::OwnedRoomId, String> {
     matrix_sdk::ruma::OwnedRoomId::try_from(text(binding, "roomId")).map_err(|_| "personal_agent_chat_unavailable".into())
 }
 
+/// The engine's own words for the state, "" when it gave none: this Agent's
+/// runtime error, otherwise the service's.
+fn service_detail(value: &Value, agent: &str) -> String {
+    let runtime = &value["runtime"];
+    let own = if text(runtime, "agentId") == agent { text(runtime, "lastError") } else { "" };
+    let words = if own.trim().is_empty() { text(&value["service"], "lastError") } else { own };
+    words.trim().chars().take(200).collect()
+}
+
 async fn status(account: &str, id: &str) -> Result<Value, String> {
     let service = service_for(account)?;
     let agent = agent(&service, id).await?;
+    let mut detail = String::new();
     let state = if let Some(retired) = retirement(&agent.state) {
         retired
     } else if agent.here && service.local_agent_host().is_ok_and(|host| host != LocalAgentHost::Here) {
@@ -209,7 +219,10 @@ async fn status(account: &str, id: &str) -> Result<Value, String> {
             })
             .await;
         match status {
-            Ok(value) => service_state(&value, id),
+            Ok(value) => {
+                detail = service_detail(&value, id);
+                service_state(&value, id)
+            }
             Err(_) => "unknown",
         }
     } else {
@@ -241,7 +254,7 @@ async fn status(account: &str, id: &str) -> Result<Value, String> {
         .date_naive()
         .and_hms_opt(0, 0, 0)
         .map(|midnight| midnight.and_utc().with_timezone(&chrono::Local).format("%H:%M").to_string());
-    Ok(json!({"agentId": id, "agentState": agent.state, "here": agent.here, "deviceName": agent.device_name, "service": {"state": state}, "chat": chat, "rooms": rooms, "resetLocalTime": reset}))
+    Ok(json!({"agentId": id, "agentState": agent.state, "here": agent.here, "deviceName": agent.device_name, "service": {"state": state, "detail": detail}, "chat": chat, "rooms": rooms, "resetLocalTime": reset}))
 }
 
 impl Call {
@@ -310,6 +323,20 @@ mod tests {
         // Another Agent's runtime never reports this Agent as running.
         let other = json!({"service": {"enabled": false}, "runtime": {"agentId": "agt_2", "phase": "online"}});
         assert_eq!(service_state(&other, agent), "stopped");
+    }
+    /// The bundle shows `service.detail` under the state; it is always present.
+    #[test]
+    fn service_detail_is_the_engines_own_error() {
+        let agent = "agt_1";
+        let reply = |service: Value, runtime: Value| json!({"service": service, "runtime": runtime});
+        assert_eq!(service_detail(&reply(json!({"enabled": true}), Value::Null), agent), "");
+        let failed = json!({"lastError": " provider login expired "});
+        assert_eq!(service_detail(&reply(failed.clone(), Value::Null), agent), "provider login expired");
+        let own = json!({"agentId": agent, "lastError": "model unavailable"});
+        assert_eq!(service_detail(&reply(failed.clone(), own), agent), "model unavailable");
+        let other = json!({"agentId": "agt_2", "lastError": "not ours"});
+        assert_eq!(service_detail(&reply(json!({}), other), agent), "");
+        assert_eq!(service_detail(&reply(json!({"lastError": "x".repeat(500)}), Value::Null), agent).len(), 200);
     }
     #[test]
     fn session_names_what_a_local_agent_needs_here() {
