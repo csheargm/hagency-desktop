@@ -379,6 +379,25 @@ assert(v.maxMin==9000000)
 H.pool_info.floor=A.pool_floor_read({is_ok:true data:{contributionId:"con_main" heldTokens:9000000 heldAgents:1 mostTokens:20000000}},"con_main")
 assert(A.pool_quota_fixed(v)==nil && A.pool_quota_min(v)==1)
 ''',
+'raising_only_the_total_shows_the_published_change_not_a_per_agent_one': '''
+// The maximum went up to 9 M after 5 M was published; each request stays at 2 M.
+let raised={..grant publishedTokens:5000000 perRequestTokens:2000000}
+open(main)
+H.pool_info.grant=raised
+A.pool_edit_sync()
+let v=A.pool_view(H.resource_detail)
+assert(v.quotaMode=="amend" && v.totalTokens==5000000 && v.publishedTokens==2000000 && v.b.ceiling==9000000)
+assert(A.pool_whole(H.pool_edit.quota)==2000000)
+let s=A.pool_save_state()
+assert(s.publicationDirty && !s.maxDirty && s.quotaDirty)
+assert(s.label==A.t("Update Pool Allowance","更新资源池额度"))
+assert(s.note==A.t("Published pool allowance · ","已发布的资源池额度 · ")+A.tokens(5000000)+" → "+A.tokens(9000000))
+// The per-Agent value did not change, so it is not marked unsaved (it said 2 M → 2 M).
+assert(A.pool_unsaved().quota=="")
+// A real per-Agent change is still marked.
+H.pool_edit.quota="3000000"
+assert(A.pool_unsaved().quota==A.t("Unsaved · ","未保存 · ")+A.tokens(2000000)+" → "+A.tokens(3000000))
+''',
 'a_month_all_given_out_says_so_and_how_to_give_more': '''
 open(main)
 H.pool_meta={epoch:0 conns:[conn,spare_conn] connsError:false grants:[grant,{id:"con_spare" ownerMxid:"@owner:test" publishedTokens:nil grantRevision:nil}] grantsError:false requests:[] counts:[] now:now board:nil boardState:"ready"}
