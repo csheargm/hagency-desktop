@@ -9,6 +9,7 @@ mod roles;
 mod room_tools;
 pub(in crate::console) mod run_controls;
 mod service;
+pub(super) use service::ServiceRestart;
 mod wakeups;
 #[cfg(unix)]
 mod working_directory;
@@ -52,6 +53,7 @@ pub(super) struct StartConfig {
     // Overwritten from authenticated server binding metadata, never a UI option.
     pub owner_direct: bool,
     pub recovery_device_id: Option<String>,
+    pub recovery_device_generation: Option<u64>,
     pub recovery_consent_id: Option<String>,
 }
 /// Explicit startup consent only. Never contains credentials, approvals, paths,
@@ -130,19 +132,19 @@ fn read_intents(path: &std::path::Path, identity: &str) -> Result<RuntimeIntents
     use std::io::Read;
     let file = match hagency_store::private::open(path, false) {
         Ok(file) => file,
-        Err(_) if !path.exists() => {
+        Err(hagency_store::Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(RuntimeIntents {
                 version: RUNTIME_STATE_VERSION,
                 profile_identity: identity.into(),
                 intents: Vec::new(),
             });
         }
-        Err(_) => return Err(RuntimeError::Profile),
+        Err(error) => return Err(runtime_store_error("open_runtime_intents", error)),
     };
     let mut bytes = Vec::new();
     file.take(262145)
         .read_to_end(&mut bytes)
-        .map_err(|_| RuntimeError::Profile)?;
+        .map_err(|error| runtime_io_error("read_runtime_intents", &error))?;
     if bytes.len() > 262144 {
         return Err(RuntimeError::Profile);
     }
@@ -210,10 +212,8 @@ fn change_intent_checked(
     expected_consent: Option<&str>,
 ) -> Result<(), RuntimeError> {
     let lock_path = path.with_file_name("runtime-intents.lock");
-    let lock = hagency_store::private::open(&lock_path, true)
-        .or_else(|_| hagency_store::private::open(&lock_path, false))
-        .map_err(|_| RuntimeError::Profile)?;
-    lock.try_lock().map_err(|_| RuntimeError::Profile)?;
+    let lock = open_runtime_lock(&lock_path, "open_runtime_intent_lock")?;
+    lock_runtime_state(&lock, "lock_runtime_intents")?;
     let mut values = read_intents(path, identity)?;
     // This comparison and publication share the journal lock with Stop, even
     // when a different manager read its recovery snapshot before the deletion.
@@ -222,6 +222,7 @@ fn change_intent_checked(
         if replacement.consent_id != consent || !values.intents.iter().any(|v| v == replacement) {
             return Err(RuntimeError::Stopped);
         }
+        return Ok(());
     }
     values
         .intents
@@ -233,13 +234,17 @@ fn change_intent_checked(
     if bytes.len() > 262144 || values.intents.len() > 1024 {
         return Err(RuntimeError::Profile);
     }
-    hagency_store::private::replace(path, &bytes).map_err(|_| RuntimeError::Profile)
+    hagency_store::private::replace(path, &bytes)
+        .map_err(|error| runtime_store_error("write_runtime_intents", error))
 }
 fn verify_recovery_intent(
     console: &Console,
     device: &AuthorizedDevice,
     config: &StartConfig,
 ) -> Result<(), RuntimeError> {
+    if config.recovery_device_generation.is_some_and(|generation|generation != device.generation()) {
+        return Err(RuntimeError::ExecutionDevice);
+    }
     match (&config.recovery_device_id, &config.recovery_consent_id) {
         (None, None) => Ok(()),
         (Some(expected_device), Some(consent)) if expected_device == device.device_id() => {
@@ -323,12 +328,24 @@ pub(super) enum RuntimeError {
     ExecutionDevice,
     #[error("provider profile or local state unavailable")]
     Profile,
+    #[error("Agent ledger could not be opened or read")]
+    Ledger,
+    #[error("saved Agent model configuration does not match the runtime")]
+    ModelProfile,
+    #[error("Agent runtime executable does not match the installed provider")]
+    Executable,
+    #[error("Agent runtime intent is locked by another operation")]
+    IntentBusy,
+    #[error("local Agent state I/O unavailable")]
+    LocalIo,
     #[error("shared provider account or environment unavailable")]
     Provider,
     #[error("provider execution unavailable: {0}")]
     Execution(&'static str),
     #[error("device transport unavailable")]
     Transport,
+    #[error("server storage temporarily unavailable")]
+    StorageUnavailable,
     #[error("the current request is no longer executable")]
     Request,
     #[error("invalid or expired tool approval")]
@@ -337,6 +354,15 @@ pub(super) enum RuntimeError {
     LedgerRecovery,
     #[error("runtime stopped")]
     Stopped,
+}
+pub(super) const STORAGE_UNAVAILABLE: &str = "storage_unavailable";
+fn server_storage_unavailable(status: u16, code: &str) -> bool {
+    status == 503 && code == STORAGE_UNAVAILABLE
+}
+impl RuntimeError {
+    fn unanswered(&self) -> bool {
+        matches!(self, Self::Transport | Self::StorageUnavailable)
+    }
 }
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -355,6 +381,13 @@ pub(super) struct RuntimeStatus {
     pub capability_version: Option<&'static str>,
 }
 impl RuntimeStatus {
+    fn storage_health(&mut self, unavailable: bool) -> bool {
+        if unavailable == (self.last_error == Some(STORAGE_UNAVAILABLE)) {
+            return false;
+        }
+        self.last_error = unavailable.then_some(STORAGE_UNAVAILABLE);
+        true
+    }
     fn with_capabilities(self, config: &StartConfig) -> Self {
         let mut status = self.with_host_files(config.host_files || config.shared_workspace);
         status.file_replace = config.shared_workspace;
@@ -435,6 +468,19 @@ struct BindingWork {
     cancel: watch::Sender<bool>,
     receiver: watch::Receiver<bool>,
     status: watch::Sender<RuntimeStatus>,
+}
+struct BindingExit(watch::Sender<RuntimeStatus>);
+impl Drop for BindingExit {
+    fn drop(&mut self) {
+        self.0.send_if_modified(|status| {
+            if status.phase == "stopped" {
+                return false;
+            }
+            status.phase = "stopped";
+            status.last_error = Some("agent_worker_exited");
+            true
+        });
+    }
 }
 fn binding_work(config: StartConfig) -> (BindingWork, BindingHandle, RuntimeStatus) {
     let (cancel, receiver) = watch::channel(false);
@@ -538,11 +584,30 @@ fn lock_agent(path: &std::path::Path, agent: &str) -> Result<AgentLock, RuntimeE
     use sha2::{Digest, Sha256};
     let name = format!("runtime_{:x}.lock", Sha256::digest(agent.as_bytes()));
     let path = path.parent().ok_or(RuntimeError::Profile)?.join(name);
-    let file = hagency_store::private::open(&path, true)
-        .or_else(|_| hagency_store::private::open(&path, false))
-        .map_err(|_| RuntimeError::Profile)?;
-    file.try_lock().map_err(|_| RuntimeError::AlreadyActive)?;
+    let file = open_runtime_lock(&path, "open_agent_process_lock")?;
+    file.try_lock().map_err(|error| match error {
+        std::fs::TryLockError::WouldBlock => RuntimeError::AlreadyActive,
+        std::fs::TryLockError::Error(error) => runtime_io_error("lock_agent_process", &error),
+    })?;
     Ok(AgentLock { _file: file })
+}
+fn open_runtime_lock(path: &std::path::Path, stage: &'static str) -> Result<std::fs::File, RuntimeError> {
+    use hagency_store::private::open;
+    use std::io::ErrorKind::{AlreadyExists, NotFound};
+    let result = match open(path, false) {
+        Err(hagency_store::Error::Io(error)) if error.kind() == NotFound => match open(path, true) {
+            Err(hagency_store::Error::Io(error)) if error.kind() == AlreadyExists => open(path, false),
+            result => result,
+        },
+        result => result,
+    };
+    result.map_err(|error| runtime_store_error(stage, error))
+}
+fn lock_runtime_state(file: &std::fs::File, stage: &'static str) -> Result<(),RuntimeError> {
+    file.try_lock().map_err(|error| match error {
+        std::fs::TryLockError::WouldBlock => RuntimeError::IntentBusy,
+        std::fs::TryLockError::Error(error) => runtime_io_error(stage,&error),
+    })
 }
 #[derive(Default, Clone)]
 pub(super) struct OwnedRuntime {
@@ -564,7 +629,35 @@ fn identity(device: &AuthorizedDevice, agent: &str) -> String {
     .expect("string tuple")
 }
 fn local<T>(r: hagency_agent_local::Result<T>) -> Result<T, RuntimeError> {
-    r.map_err(|_| RuntimeError::Profile)
+    r.map_err(|error| runtime_ledger_error("agent_ledger", error))
+}
+fn runtime_io_error(stage: &'static str, error: &std::io::Error) -> RuntimeError {
+    tracing::warn!(stage, category = ?error.kind(), os_error = error.raw_os_error(), "Local Agent state I/O failed");
+    RuntimeError::LocalIo
+}
+fn runtime_store_error(stage: &'static str, error: hagency_store::Error) -> RuntimeError {
+    match error {
+        hagency_store::Error::Io(error) => runtime_io_error(stage, &error),
+        _ => RuntimeError::Profile,
+    }
+}
+pub(super) fn runtime_ledger_error(stage: &'static str, error: hagency_agent_local::Error) -> RuntimeError {
+    match error {
+        hagency_agent_local::Error::Installation(hagency_platform::legacy_writer::Error::Io(error)) => runtime_io_error(stage, &error),
+        hagency_agent_local::Error::Sql(error) => {
+            let Some(sqlite) = error.sqlite_error() else { return RuntimeError::Ledger };
+            // The lowest byte of an extended SQLite code is its primary code.
+            // BUSY, LOCKED, READONLY, IOERR, FULL and CANTOPEN are local state failures.
+            if matches!(sqlite.extended_code & 0xff, 5 | 6 | 8 | 10 | 13 | 14) {
+                tracing::warn!(stage, category = ?sqlite.code, sqlite_code = sqlite.extended_code, "Local Agent ledger I/O failed");
+                RuntimeError::LocalIo
+            } else {
+                RuntimeError::Ledger
+            }
+        }
+        hagency_agent_local::Error::ForeignDatabase | hagency_agent_local::Error::Json(_) => RuntimeError::Ledger,
+        _ => RuntimeError::Profile,
+    }
 }
 fn wall_ms() -> i64 {
     std::time::SystemTime::now()
@@ -611,10 +704,13 @@ pub(super) fn verify_execution_device(
 ) -> Result<(), RuntimeError> {
     let record: super::owned_agents::ServerAgent = serde_json::from_value(value["agent"].clone())
         .map_err(|_| RuntimeError::ExecutionDevice)?;
-    if record.id != agent
-        || record.execution_device_id.as_deref() != Some(device)
-        || record.generation <= 0
-    {
+    if record.id != agent || record.generation <= 0 {
+        return Err(RuntimeError::ExecutionDevice);
+    }
+    if record.state == "retired" {
+        return Err(RuntimeError::Execution("agent_retired"));
+    }
+    if record.execution_device_id.as_deref() != Some(device) {
         return Err(RuntimeError::ExecutionDevice);
     }
     Ok(())
@@ -656,9 +752,9 @@ impl OwnedRuntime {
         if config.profile.executable
             != super::owner_provider::external::execution_binary(runtime::kind(&config.credential_ref))
                 .await
-                .map_err(|_| RuntimeError::Profile)?
+                .map_err(|error| RuntimeError::Execution(error.code))?
         {
-            return Err(RuntimeError::Profile);
+            return Err(RuntimeError::Executable);
         }
         if runtime::managed_reference(&config.credential_ref).is_some() {
             super::owner_provider::external::verify_reference(
@@ -760,7 +856,7 @@ impl OwnedRuntime {
         {
             return Err(RuntimeError::Profile);
         }
-        let mut ledger = local(Ledger::open_scoped(
+        let mut ledger = Ledger::open_scoped(
             &path,
             device.owner_mxid(),
             &profile_identity(
@@ -770,7 +866,7 @@ impl OwnedRuntime {
                 device.owner_mxid(),
             )
             .map_err(|_| RuntimeError::Authorization)?,
-        ))?;
+        ).map_err(|error| runtime_ledger_error("open_agent_runtime_ledger", error))?;
         let scope = Scope {
             agent: config.agent_id.clone(),
             binding: binding.id,
@@ -779,7 +875,7 @@ impl OwnedRuntime {
             thread: "runtime-profile-validation".into(),
         };
         local(ledger.register_binding(device.owner_mxid(), &scope))?;
-        match local(ledger.model_profile(&scope))? {
+        match ledger.model_profile(&scope).map_err(|error|runtime_ledger_error("read_agent_model_profile",error))? {
             Some(p)
                 if p.model == config.profile.model
                     && p.workspace_root == config.profile.cwd.to_string_lossy()
@@ -787,7 +883,7 @@ impl OwnedRuntime {
                     && (p.credential_ref.starts_with("keychain:")
                         || p.credential_ref.starts_with("codex-managed:")
                         || runtime::managed_reference(&p.credential_ref).is_some()) => {}
-            _ => return Err(RuntimeError::Profile),
+            _ => return Err(RuntimeError::ModelProfile),
         }
         let key = identity(&device, &config.agent_id);
         let mut entries = self.entries_for(&device).await?;
@@ -1008,6 +1104,10 @@ impl OwnedRuntime {
         }
         Ok(entries.get(&identity(&device, agent)).map(|e| {
             let mut status = e.status.borrow().clone();
+            if e.task.is_finished() && status.phase != "stopped" {
+                status.phase = "stopped";
+                status.last_error = Some("agent_worker_exited");
+            }
             status.bindings = e
                 .bindings
                 .values()
@@ -1308,6 +1408,8 @@ fn transport_error(status: u16, code: &str, acquiring: bool, request: bool) -> R
         RuntimeError::LeaseBusy
     } else if code == CLOCK_AHEAD {
         RuntimeError::Execution(CLOCK_AHEAD)
+    } else if server_storage_unavailable(status, code) {
+        RuntimeError::StorageUnavailable
     } else if matches!(
         code,
         "execution_history_changed" | "ledger_recovery_required"
@@ -1422,7 +1524,7 @@ async fn ask_start<T: Transport>(
             Ok(response) => return (Ok(response), unanswered),
             Err(failure) => failure,
         };
-        let undecided = matches!(error, RuntimeError::Transport);
+        let undecided = error.unanswered();
         unanswered |= sent && undecided;
         if !undecided
             || asked_again == START_ASKED_AGAIN
@@ -1519,6 +1621,7 @@ async fn heartbeat(
     let mut next = heartbeat_next(Instant::now(), first_expiry.min(device.valid_until()));
     // Since when the device refresh after a renewal has had no answer.
     let mut refresh_unanswered: Option<Instant> = None;
+    let mut renewal_storage_unavailable = false;
     let reason = loop {
         let Ok(expiry) = deadline(&lease) else {
             break lease_over(&lease, Instant::now());
@@ -1531,13 +1634,14 @@ async fn heartbeat(
             let value = match renewed {
                 Ok(Response::Lease(value)) => value,
                 Err(error) if error.said() != super::native::Said::Decided => {
+                    renewal_storage_unavailable = server_storage_unavailable(error.status, &error.code);
                     tracing::warn!(
                         stage = "lease_renewal",
                         status = error.status,
                         code = %error.code,
                         remaining_ms =
                             expiry.saturating_duration_since(Instant::now()).as_millis() as u64,
-                        "Lease renewal transport failure; retrying before deadline"
+                        "Lease renewal unavailable; retrying before deadline"
                     );
                     next = Instant::now() + Duration::from_secs(1);
                     tokio::select! {biased; _=canceled(&mut receiver)=>return,
@@ -1552,6 +1656,7 @@ async fn heartbeat(
                 }
                 Ok(_) => break "lease_renewal_rejected",
             };
+            renewal_storage_unavailable = false;
             lease = value;
             // The successful renewal replaces the lease deadline. Waiting for a
             // fresh device against the previous deadline would cancel a valid renewal.
@@ -1613,6 +1718,8 @@ async fn heartbeat(
         5
     } else if terminal {
         1
+    } else if renewal_storage_unavailable {
+        6
     } else {
         2
     };
@@ -1652,13 +1759,19 @@ async fn current_program(
         .map_err(|error| RuntimeError::Execution(error.code))?;
     Ok((program != profile.executable).then(|| std::mem::replace(&mut profile.executable, program)))
 }
-fn failure_code(result: &Result<(), RuntimeError>) -> Option<&'static str> {
+pub(super) fn failure_code(result: &Result<(), RuntimeError>) -> Option<&'static str> {
     match result {
         Ok(()) | Err(RuntimeError::Stopped) => None,
         Err(RuntimeError::Authorization) => Some("authorization_or_lease_lost"),
         Err(RuntimeError::LeaseBusy) => Some("agent_lease_busy"),
         Err(RuntimeError::Profile) => Some("profile_or_local_state_unavailable"),
+        Err(RuntimeError::Ledger) => Some("agent_runtime_ledger_unavailable"),
+        Err(RuntimeError::ModelProfile) => Some("agent_runtime_model_profile_changed"),
+        Err(RuntimeError::Executable) => Some("agent_runtime_executable_changed"),
+        Err(RuntimeError::IntentBusy) => Some("agent_runtime_intent_busy"),
+        Err(RuntimeError::LocalIo) => Some("agent_local_io_unavailable"),
         Err(RuntimeError::Provider) => Some("provider_authorization_lost"),
+        Err(RuntimeError::StorageUnavailable) => Some(STORAGE_UNAVAILABLE),
         Err(RuntimeError::Execution(code)) => Some(code),
         Err(RuntimeError::LedgerRecovery) => Some("ledger_recovery_required"),
         Err(RuntimeError::ExecutionDevice) => Some("agent_execution_device_required"),
@@ -1956,7 +2069,8 @@ async fn run_host(
     let checked = tokio::select! {biased;_=canceled(&mut cancel)=>Err(RuntimeError::Stopped),r=async {provider.session.initialize().await?;provider.session.verify_host_environment().await?;provider.session.require_local_account().await}=>r.map_err(|error|startup_check_failure(&error))};
     provider.stop().await.map_err(|_| RuntimeError::Provider)?;
     checked?;
-    let mut ledger = local(Ledger::open_scoped(&path, &owner, &profile_id))?;
+    let mut ledger = Ledger::open_scoped(&path, &owner, &profile_id)
+        .map_err(|error|runtime_ledger_error("open_agent_runtime_ledger",error))?;
     let (lease, history_snapshot, pre_covered) = acquire_for_start(
         &transport,
         &mut ledger,
@@ -2000,6 +2114,7 @@ async fn run_host(
             let provider_tasks=provider_tasks.clone();
             let completion=provider_tasks.checked();
             tokio::spawn(async move {
+                let _exit = BindingExit(work.status.clone());
                 let Ok(completion)=completion else {return;};
                 let mut work=work;
                 let result=async {
@@ -2031,6 +2146,7 @@ fn heartbeat_result(failed: u8, result: Result<(), RuntimeError>) -> Result<(), 
         2 => Err(RuntimeError::Transport),
         4 => Err(RuntimeError::Execution(CLOCK_AHEAD)),
         5 => Err(RuntimeError::Execution(LEASE_ELAPSED)),
+        6 => Err(RuntimeError::StorageUnavailable),
         _ => result,
     }
 }
@@ -2070,7 +2186,7 @@ async fn release<T: Transport>(transport: &T, lease: &LeaseRef, time: Duration, 
         match sent {
             Ok(Ok(_)) => return,
             // Not decided: it may not have reached the server.
-            Ok(Err(RuntimeError::Transport)) => {}
+            Ok(Err(error)) if error.unanswered() => {}
             Ok(Err(_)) => {
                 tracing::debug!(
                     stage = "lease_release",
@@ -2305,8 +2421,14 @@ async fn execution_loop_with_gate<T: Transport>(
         )
         .await
         {
-            Ok(Response::Events(events)) => events,
-            Err(RuntimeError::Transport) => {
+            Ok(Response::Events(events)) => {
+                status.send_if_modified(|state| state.storage_health(false));
+                events
+            }
+            Err(error) if error.unanswered() => {
+                if matches!(error, RuntimeError::StorageUnavailable) {
+                    status.send_if_modified(|state| state.storage_health(true));
+                }
                 tokio::select! {biased; _=canceled(cancel)=>return Err(RuntimeError::Stopped), _=tokio::time::sleep(Duration::from_secs(1))=>{}}
                 continue;
             }
@@ -2372,7 +2494,12 @@ async fn execution_loop_with_gate<T: Transport>(
             .await
             {
                 Ok(Response::Acknowledged) => local(ledger.acknowledge_dispatch(owner, &event.id))?,
-                Err(RuntimeError::Transport) => continue,
+                Err(error) if error.unanswered() => {
+                    if matches!(error, RuntimeError::StorageUnavailable) {
+                        status.send_if_modified(|state| state.storage_health(true));
+                    }
+                    continue;
+                }
                 Err(RuntimeError::Request) => {
                     // No provider work was started. Retain a terminal witness,
                     // retire this offer, and let the next request be polled.
@@ -2423,13 +2550,14 @@ async fn execution_loop_with_gate<T: Transport>(
             }
             let scope = record.dispatch.scope();
             // Profile changes require another explicit owner start.
-            let profile = local(ledger.model_profile(&scope))?.ok_or(RuntimeError::Profile)?;
+            let profile = ledger.model_profile(&scope).map_err(|error|runtime_ledger_error("read_agent_model_profile",error))?
+                .ok_or(RuntimeError::ModelProfile)?;
             if profile.model != config.profile.model
                 || profile.credential_ref != config.credential_ref
                 || profile.workspace_root != config.profile.cwd.to_string_lossy()
                 || profile.web_search != config.profile.web_search
             {
-                return Err(RuntimeError::Profile);
+                return Err(RuntimeError::ModelProfile);
             }
             if local(ledger.inbox_available_bytes(owner))? < 65_536 {
                 return Err(RuntimeError::Profile);
@@ -2484,6 +2612,12 @@ async fn execution_loop_with_gate<T: Transport>(
                 RuntimeError::Provider => "provider_authorization_lost",
                 RuntimeError::Authorization => "authorization_or_lease_lost",
                 RuntimeError::Profile => "profile_or_local_state_unavailable",
+                RuntimeError::Ledger => "agent_runtime_ledger_unavailable",
+                RuntimeError::ModelProfile => "agent_runtime_model_profile_changed",
+                RuntimeError::Executable => "agent_runtime_executable_changed",
+                RuntimeError::IntentBusy => "agent_runtime_intent_busy",
+                RuntimeError::LocalIo => "agent_local_io_unavailable",
+                RuntimeError::StorageUnavailable => STORAGE_UNAVAILABLE,
                 RuntimeError::Execution(code) => code,
                 _ => "device_transport_unavailable",
             });
@@ -2620,7 +2754,7 @@ async fn fresh_running<T: Transport>(
     loop {
         match check_running(transport, lease, expected, execution, cancel).await {
             Ok(()) => return true,
-            Err(RuntimeError::Transport) if tokio::time::Instant::now() < give_up => {}
+            Err(error) if error.unanswered() && tokio::time::Instant::now() < give_up => {}
             Err(_) => return false,
         }
         tracing::warn!(
@@ -2740,7 +2874,7 @@ async fn monitor_running<T: Transport>(
     let mut unanswered_since: Option<tokio::time::Instant> = None;
     loop {
         tokio::select! {biased;_=canceled(&mut cancel)=>return RuntimeError::Stopped,_=tokio::time::sleep(Duration::from_secs(5))=>{}}
-        match tokio::time::timeout(
+        let error = match tokio::time::timeout(
             Duration::from_secs(5),
             check_running(
                 transport,
@@ -2756,14 +2890,15 @@ async fn monitor_running<T: Transport>(
                 unanswered_since = None;
                 continue;
             }
-            Ok(Err(RuntimeError::Transport)) | Err(_) => {}
+            Ok(Err(error)) if error.unanswered() => error,
+            Err(_) => RuntimeError::Transport,
             Ok(Err(error)) => return error,
-        }
+        };
         let unanswered = unanswered_since
             .get_or_insert_with(tokio::time::Instant::now)
             .elapsed();
         if unanswered >= RUNNING_CHECK_GRACE {
-            return RuntimeError::Transport;
+            return error;
         }
         tracing::warn!(
             stage = "running_check",
@@ -3791,7 +3926,7 @@ mod tests {
         let held = hagency_store::private::open(&path.with_file_name("runtime-intents.lock"), true)
             .unwrap();
         held.try_lock().unwrap();
-        assert!(change_intent(&path, "owner-a", "a", "b", Some(intended("a", "b", "d"))).is_err());
+        assert!(matches!(change_intent(&path, "owner-a", "a", "b", Some(intended("a", "b", "d"))), Err(RuntimeError::IntentBusy)));
         assert!(!path.exists());
         drop(held);
         change_intent(&path, "owner-a", "a", "b", Some(intended("a", "b", "d"))).unwrap();
@@ -4000,6 +4135,7 @@ mod tests {
             shared_workspace_pin: None,
             owner_direct: false,
             recovery_device_id: None,
+            recovery_device_generation: None,
             recovery_consent_id: None,
         }
     }
@@ -6952,6 +7088,49 @@ for raw in sys.stdin:
         ));
     }
     #[test]
+    fn storage_503_keeps_the_server_code_through_execution_and_heartbeat() {
+        let outage = transport_error(503, STORAGE_UNAVAILABLE, false, true);
+        assert!(outage.unanswered());
+        assert_eq!(failure_code(&Err(outage)), Some(STORAGE_UNAVAILABLE));
+        assert_eq!(failure_code(&heartbeat_result(6, Ok(()))), Some(STORAGE_UNAVAILABLE));
+    }
+    #[test]
+    fn storage_503_is_cleared_when_the_room_poll_recovers() {
+        struct Poll {
+            status: watch::Receiver<RuntimeStatus>,
+            stop: watch::Sender<bool>,
+            observed: StdMutex<Vec<Option<&'static str>>>,
+        }
+        impl Transport for Poll {
+            async fn execute(&self, op: Op) -> Result<Response, RuntimeError> {
+                assert!(matches!(op, Op::Poll { .. }));
+                let mut observed = self.observed.lock().unwrap();
+                observed.push(self.status.borrow().last_error);
+                match observed.len() {
+                    1 => Err(transport_error(503, STORAGE_UNAVAILABLE, false, false)),
+                    2 => Ok(Response::Events(vec![])),
+                    3 => {
+                        self.stop.send_replace(true);
+                        Ok(Response::Events(vec![]))
+                    }
+                    _ => panic!("unexpected extra Room poll"),
+                }
+            }
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            tokio::time::pause();
+            let tmp = hagency_platform::legacy_writer::test_support::initialized_tempdir().unwrap();
+            let mut ledger = setup(&tmp.path().join("ledger"), tmp.path());
+            let (status, rx) = watch::channel(RuntimeStatus::new("agent-a", "online_chat_only", None));
+            let (stop, mut cancel) = watch::channel(false);
+            let fake = Poll { status: rx, stop, observed: StdMutex::new(Vec::new()) };
+            let result = execution_loop(&fake, OWNER, &mut ledger, &config(tmp.path()), &lease(), &mut cancel, &status).await;
+            assert!(matches!(result, Err(RuntimeError::Stopped)));
+            assert_eq!(*fake.observed.lock().unwrap(), [None, Some(STORAGE_UNAVAILABLE), None]);
+        });
+    }
+    #[test]
     fn a_runtime_ends_with_what_stopped_its_heartbeat() {
         let code = |failed: u8| failure_code(&heartbeat_result(failed, Ok(())));
         assert_eq!(code(0), None);
@@ -7138,6 +7317,14 @@ mod http_tests;
 #[cfg(test)]
 mod device_assignment_tests {
     use super::*;
+    #[test]
+    fn legacy_room_start_refuses_a_retired_agent_even_on_its_assigned_device() {
+        let mut agent = serde_json::json!({"agent":{"id":"a","ownerUserId":"owner","puppetMxid":"@a:test","displayName":"A","state":"retired","executionDeviceId":"d","generation":1}});
+        assert!(matches!(verify_execution_device(&agent, "a", "d"), Err(RuntimeError::Execution("agent_retired"))));
+        agent["agent"]["executionDeviceId"] = serde_json::Value::Null;
+        assert!(matches!(verify_execution_device(&agent, "a", "d"), Err(RuntimeError::Execution("agent_retired"))));
+    }
+
     #[test]
     fn assignment_is_required_and_cannot_be_bypassed_by_takeover() {
         let correct = serde_json::json!({"agent":{"id":"a","ownerUserId":"owner","puppetMxid":"@a:test","displayName":"A","state":"active","executionDeviceId":"d","generation":1}});

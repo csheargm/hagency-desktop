@@ -8,6 +8,8 @@ pub struct RuntimeStartRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery_device_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_device_generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery_consent_id: Option<String>,
     #[serde(default)]
     pub binding_id: String,

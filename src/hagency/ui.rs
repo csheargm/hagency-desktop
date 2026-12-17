@@ -186,10 +186,20 @@ pub(crate) fn no_local_host_text(host: super::backend::LocalAgentHost) -> Option
         HostingNotSetUp => Some("Set up resource hosting on this computer first. Local Agents run through it."),
     }
 }
+fn service_requires_restart(service:&Value)->bool {
+    service["phase"] == "restart_required" || (service["phase"] == "enabled_not_running"
+        && matches!(string(service,"lastError"), "agent_execution_device_required" | "device_identity_changed"))
+}
 pub(crate) fn runtime_list_label(runtime:Option<&Result<Value,String>>,agent:&str)->&'static str {
     let Some(runtime)=runtime else {return "Checking local processing…";};
+    if runtime.as_ref().is_err_and(|code|code=="agent_retired") {return user_error("agent_retired");}
     let Ok(value)=runtime else {return "Local processing could not be verified. Refresh to retry.";};
+    if value["service"]["lastError"] == "agent_retired" {return user_error("agent_retired");}
     if value["service"]["enabled"] == false && value["runtime"].is_null() {return "Not running on this device. Open Service to configure and start.";}
+    if service_requires_restart(&value["service"]) {
+        return "Agent service requires a restart. Stop it and start it again.";
+    }
+    if value["service"]["phase"] == "enabled_not_running" {return "Agent service is recovering automatically.";}
     if value["service"]["enabled"] == true && (value["service"]["watcherRunning"] == false || !string(&value["service"],"lastError").is_empty()) {return "Service needs attention. Refresh status or stop and start again.";}
     if !array(&value["service"],"problems").is_empty() {return "Some Rooms could not start. The service will retry automatically.";}
     if value["service"]["enabled"] == true && value["runtime"].is_null() {return if value["service"]["phase"] == "starting" {"Starting service. Discovering connected Rooms…"} else {"Service enabled. Waiting for an available Room."};}
@@ -209,12 +219,16 @@ pub(crate) fn runtime_list_label(runtime:Option<&Result<Value,String>>,agent:&st
     else if phases.iter().all(|p|matches!(*p,"stopped"|"")) {"Not running on this device. Open Service to configure and start."}
     else {"The runtime has not confirmed it is ready. Refresh its status."}
 }
+const SERVER_STORAGE_UNAVAILABLE: &str = "The server's storage is temporarily unavailable. The service will retry automatically.";
 fn runtime_diagnostic(code: &str) -> String {
     // Only engine-defined codes are rendered; arbitrary backend text is discarded.
     let message = match code {
         "agent_lease_busy" => "The previous runtime lease is still active. Wait briefly and retry.",
-        "authorization_or_lease_lost" => "Runtime authorization or its lease was lost. Stop the service, check your account and device assignment, then start again.",
+        "authorization_or_lease_lost" | "device_identity_changed" => "Runtime authorization or its lease was lost. Stop the service, check your account and device assignment, then start again.",
         "device_transport_unavailable" => "The runtime could not reach the server. Check the connection; the service will retry automatically.",
+        "storage_unavailable" => SERVER_STORAGE_UNAVAILABLE,
+        "agent_local_io_unavailable" => "Local Agent storage could not be accessed. Check available disk space and access. The service will retry automatically.",
+        "agent_worker_exited" => "A Room worker exited unexpectedly. The service will retry automatically.",
         // The wall clock ended the lease ahead of its count: the computer slept, or its clock was set.
         "execution_lease_elapsed" => "The Agent's lease ran out while this computer was asleep or its clock was changed. The service will retry automatically.",
         "agent_process_closing" => "The previous runtime is still stopping. The service will retry automatically.",
@@ -236,10 +250,23 @@ fn runtime_diagnostic(code: &str) -> String {
 pub(crate) fn runtime_service_description(runtime: Option<&Result<Value,String>>, agent: &str) -> String {
     let mut text=crate::i18n::tr(runtime_list_label(runtime,agent)).to_owned();
     let Some(runtime)=runtime else {return text;};
-    let value=match runtime {Ok(value)=>value,Err(code)=>{text.push_str(&format!("\n{}",runtime_diagnostic(code)));return text;}};
+    let value=match runtime {Ok(value)=>value,Err(code)=>{if code!="agent_retired" {text.push_str(&format!("\n{}",runtime_diagnostic(code)));}return text;}};
+    let service_error=string(&value["service"],"lastError");
+    if service_error=="agent_retired" {return text;}
+    if service_requires_restart(&value["service"]) {
+        if matches!(service_error,"agent_execution_device_required"|"device_identity_changed") {
+            text.push_str(&format!("\n{}",runtime_diagnostic(service_error)));
+        } else if let Some(code) = value["service"]["startupFailure"].as_str().filter(|code|
+            code.len()<=80 && !code.is_empty() && code.bytes().all(|b|b.is_ascii_lowercase() || b.is_ascii_digit() || b==b'_')) {
+            let reason = if provider_error_message(code).is_some() {visible_error(code)}
+            else {crate::i18n::format("Automatic startup stopped ({code}).",&[("code",code.to_owned())])};
+            text.push_str(&format!("\n{reason}"));
+        }
+        return text;
+    }
     let mut diagnostics=Vec::new();
     let mut add=|code:&str| {if !code.is_empty() {let message=runtime_diagnostic(code);if !diagnostics.contains(&message) {diagnostics.push(message);}}};
-    add(string(&value["service"],"lastError"));
+    if service_error != "agent_service_not_running" {add(service_error);}
     // A mismatched runtime must never supply another Agent's diagnostics.
     if string(&value["runtime"],"agentId")==agent {
         add(string(&value["runtime"],"lastError"));
@@ -291,7 +318,7 @@ fn remote_configuration_command(command: &Command) -> bool {
         | Command::RuntimeProvider {action: ProviderAction::Status | ProviderAction::Models | ProviderAction::UseLocal, ..})
 }
 fn configuration_outcome_unconfirmed(error: &str) -> bool {
-    matches!(error,"invalid_configuration_response"|"configuration_outcome_unknown"|"configuration_request_unknown"|"configuration_request_timeout"|"server_unavailable"|"device_transport_unavailable"|"matrix_authorization_unavailable"|"daemon_command_pending"|"daemon_command_recovery_required"|"daemon_command_receipt_expired"|"daemon_bridge_journal_unavailable"|"owner_daemon_unavailable"|"agent_policy_recovery_device_changed"|"agent_policy_recovery_required")
+    matches!(error,"invalid_configuration_response"|"configuration_outcome_unknown"|"configuration_request_unknown"|"configuration_request_timeout"|"server_unavailable"|"storage_unavailable"|"device_transport_unavailable"|"matrix_authorization_unavailable"|"daemon_command_pending"|"daemon_command_recovery_required"|"daemon_command_receipt_expired"|"daemon_bridge_journal_unavailable"|"owner_daemon_unavailable"|"agent_policy_recovery_device_changed"|"agent_policy_recovery_required")
 }
 /// A save the daemon took but has not finished, or whose request it already holds: the
 /// original request may still apply, so its result is unconfirmed rather than refused.
@@ -307,7 +334,7 @@ fn policy_save_feedback(result: &Result<Value, String>) -> (bool, String) {
     }
 }
 fn configuration_connection_lost(error: &str) -> bool {
-    matches!(error,"configuration_device_offline"|"configuration_device_unavailable"|"execution_device_offline"|"configuration_target_changed"|"server_unavailable"|"device_transport_unavailable"|"matrix_authorization_unavailable"|"device_authorization_required")
+    matches!(error,"configuration_device_offline"|"configuration_device_unavailable"|"execution_device_offline"|"configuration_target_changed"|"server_unavailable"|"storage_unavailable"|"device_transport_unavailable"|"matrix_authorization_unavailable"|"device_authorization_required")
 }
 fn configuration_matches(configuration: &Value, agent: &Value) -> bool {
     configuration["agentId"] == agent["id"] && configuration["agentGeneration"] == agent["generation"]
@@ -375,7 +402,7 @@ pub(crate) fn runtime_summary(runtime:&Value,agent:&str,binding:Option<&str>)->S
     };
     let failure=string(value,"lastError");
     let text = crate::i18n::tr(text);
-    if failure.is_empty() {text.into()} else if failure=="ledger_recovery_required" {crate::i18n::tr("Restore this owner's complete ledger before new requests. Stop, restore, then start again.").into()} else {format!("{text} {}",user_error(failure))}
+    if failure.is_empty() {text.into()} else if failure=="ledger_recovery_required" {crate::i18n::tr("Restore this owner's complete ledger before new requests. Stop, restore, then start again.").into()} else {format!("{text} {}",crate::i18n::tr(user_error(failure)))}
 }
 // Only these static native error codes are safe to expose as diagnostics.
 // Never render a provider's raw JSON, stderr, filesystem paths, or credentials.
@@ -408,6 +435,10 @@ fn provider_error_message(error: &str) -> Option<&'static str> {
         "codex_provider_request_rejected" => "Codex rejected this request. Check the local account and configuration before retrying.",
         "provider_login_method_rejected" => "Codex on this computer is not signed in with a ChatGPT account. Run “codex login” in a terminal, sign in with ChatGPT, then check the account.",
         "profile_or_local_state_unavailable" => "The saved model or workspace is unavailable. Check this Agent's local resources and save them before starting.",
+        "agent_runtime_ledger_unavailable" => "Could not open or read the Agent ledger. Check this Agent's local storage before restarting.",
+        "agent_runtime_model_profile_changed" => "The saved Agent model settings changed. Reload its model and resources before starting again.",
+        "agent_runtime_executable_changed" => "The installed coding tool changed. Check the local installation and start the Agent again.",
+        "agent_runtime_intent_busy" => "Another operation is updating this Agent's service settings. Wait briefly and retry.",
         _ => return None,
     })
 }
@@ -520,6 +551,11 @@ fn user_error(error: &str) -> &str {
     if let Some(message) = provider_error_message(error) { return message; }
     match error {
         "shared_workspace_changed" => "The workspace changed. Refresh its settings and confirm the directory again.",
+        "storage_unavailable" => SERVER_STORAGE_UNAVAILABLE,
+        "agent_service_not_running" => "Service needs attention. Refresh status or stop and start again.",
+        "agent_retired" => "This Agent is permanently retired and cannot be started.",
+        "agent_local_io_unavailable" => "Local Agent storage could not be accessed. Check available disk space and access. The service will retry automatically.",
+        "agent_worker_exited" => "A Room worker exited unexpectedly. The service will retry automatically.",
         "configuration_unsupported" | "unsupported_hagency_capabilities" => "This server does not support execution device configuration. Upgrade the server and execution device client, then refresh.",
         "server_unavailable" | "configuration_local_state_unavailable" => "Could not reach execution device configuration. Check your connection and refresh.",
         "configuration_authority_changed" | "configuration_authority_invalidated" => "Account or device authorization changed. Sign in again and reopen this Agent.",
@@ -5867,6 +5903,69 @@ mod tests {
         // A lease a sleep ran past is not worded as a connection fault.
         let elapsed = runtime_diagnostic("execution_lease_elapsed");
         assert!(elapsed.contains("execution_lease_elapsed") && elapsed.contains("asleep") && !elapsed.contains("connection"), "{elapsed}");
+    }
+    #[test]
+    fn storage_unavailable_service_and_room_use_the_server_message() {
+        let runtime = json!({"agentId":"a","phase":"online_chat_only","lastError":"storage_unavailable"});
+        let result = json!({"service":{"enabled":true,"watcherRunning":true,"lastError":"storage_unavailable"},"runtime":runtime});
+        let message = crate::i18n::tr(SERVER_STORAGE_UNAVAILABLE);
+        let service = runtime_service_description(Some(&Ok(result.clone())), "a");
+        assert!(service.contains(message) && service.contains("(storage_unavailable)"), "{service}");
+        let room = runtime_summary(&result["runtime"], "a", None);
+        assert!(room.contains(message), "{room}");
+        let recovered = json!({"agentId":"a","phase":"online_chat_only","lastError":null});
+        assert!(!runtime_summary(&recovered, "a", None).contains(message));
+    }
+    #[test]
+    fn configuration_storage_outage_keeps_the_original_command_pending() {
+        assert!(configuration_outcome_unconfirmed("storage_unavailable"));
+        assert!(configuration_connection_lost("storage_unavailable"));
+        assert!(!configuration_outcome_unconfirmed("invalid_local_policy"));
+    }
+    #[test]
+    fn enabled_service_distinguishes_automatic_recovery_from_required_restart() {
+        let mut state = json!({"service":{"enabled":true,"watcherRunning":false,"phase":"enabled_not_running","lastError":"agent_service_not_running"},"runtime":null});
+        let automatic = crate::i18n::tr("Agent service is recovering automatically.");
+        let restart = crate::i18n::tr("Agent service requires a restart. Stop it and start it again.");
+        assert_eq!(runtime_service_description(Some(&Ok(state.clone())), "a"), automatic);
+        for fence in ["agent_execution_device_required", "device_identity_changed"] {
+            state["service"]["lastError"] = fence.into();
+            let description = runtime_service_description(Some(&Ok(state.clone())), "a");
+            assert!(description.starts_with(restart) && description.contains(fence));
+        }
+        state["service"]["phase"] = "restart_required".into();
+        state["service"]["lastError"] = "agent_local_io_unavailable".into();
+        assert_eq!(runtime_service_description(Some(&Ok(state)), "a"), restart);
+    }
+    #[test]
+    fn exhausted_startup_recovery_shows_failure_without_promising_retry() {
+        let mut state=json!({"service":{"enabled":true,"watcherRunning":false,"phase":"restart_required",
+            "lastError":"agent_service_not_running","startupFailure":"storage_unavailable"},"runtime":null});
+        let status=runtime_service_description(Some(&Ok(state.clone())),"agent");
+        assert!(status.contains(crate::i18n::tr("Agent service requires a restart. Stop it and start it again.")));
+        assert!(status.contains("storage_unavailable"));
+        assert!(!status.contains(crate::i18n::tr(SERVER_STORAGE_UNAVAILABLE)));
+        state["service"]["startupFailure"]="agent_runtime_ledger_unavailable".into();
+        assert!(runtime_service_description(Some(&Ok(state)),"agent").contains(visible_error("agent_runtime_ledger_unavailable").as_str()));
+    }
+    #[test]
+    fn retired_agent_status_and_error_have_a_permanent_stop_message() {
+        let message = crate::i18n::tr("This Agent is permanently retired and cannot be started.");
+        let state = json!({"service":{"enabled":true,"watcherRunning":false,"phase":"restart_required","lastError":"agent_retired"},"runtime":null});
+        assert_eq!(runtime_service_description(Some(&Ok(state)), "a"), message);
+        assert_eq!(runtime_service_description(Some(&Err("agent_retired".into())), "a"), message);
+        assert_eq!(visible_error("agent_retired"), message);
+    }
+    #[test]
+    fn agent_startup_codes_report_ledger_model_binary_and_lock_separately() {
+        for (code,message) in [
+            ("agent_runtime_ledger_unavailable","Could not open or read the Agent ledger. Check this Agent's local storage before restarting."),
+            ("agent_runtime_model_profile_changed","The saved Agent model settings changed. Reload its model and resources before starting again."),
+            ("agent_runtime_executable_changed","The installed coding tool changed. Check the local installation and start the Agent again."),
+            ("agent_runtime_intent_busy","Another operation is updating this Agent's service settings. Wait briefly and retry."),
+        ] {
+            assert_eq!(runtime_diagnostic(code),format!("{} ({code})",crate::i18n::tr(message)));
+        }
     }
     #[test]
     fn service_detail_does_not_claim_readiness_and_preserves_action_failure() {

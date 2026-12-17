@@ -28,6 +28,7 @@ pub use shared_execution::{
     SharedSuccessorSummary, SharedWorkRecoveryProgress,
 };
 mod configuration;
+mod runtime_recovery;
 mod owner_grant;
 pub use allocation_transport::{AllocationProgress, AllocationTransport, ResourceGrantView};
 pub use owner_grant::{
@@ -1358,6 +1359,7 @@ struct Inner {
     cookie: Mutex<String>,
     nonce: Mutex<Option<String>>,
     calls: Mutex<()>,
+    runtime_recovery: Mutex<runtime_recovery::StartupRecovery>,
     matrix_sync: Mutex<()>,
     configuration_stopped: std::sync::atomic::AtomicBool,
     configuration_tasks: StdMutex<Vec<super::lifecycle::RetainedTask>>,
@@ -1536,6 +1538,7 @@ impl NativeOwner {
             cookie: Mutex::new(cookie),
             nonce: Mutex::new(None),
             calls: Mutex::new(()),
+            runtime_recovery: Mutex::default(),
             matrix_sync: Mutex::new(()),
             configuration_stopped: std::sync::atomic::AtomicBool::new(false),
             configuration_tasks: StdMutex::new(Vec::new()),
@@ -1828,55 +1831,6 @@ impl NativeOwner {
             }
         }
     }
-    /// Recover only explicitly enabled bindings from this exact owner's current
-    /// assigned device. Each request re-enters the normal start controller; no
-    /// lease, tool permission or unknown model execution is replayed here.
-    pub async fn restore_runtime_intents(&self) -> Result<Value, NativeError> {
-        let intents = {
-            let _guard = self.0.calls.lock().await;
-            self.sync_matrix().await?;
-            self.0
-                .host
-                .console
-                .0
-                .owned_runtime
-                .recovery_intents(&self.0.host.console)
-                .await
-                .map_err(|_| failure(409, "runtime_recovery_state_unavailable"))?
-        };
-        let mut results = Vec::new();
-        for intent in intents {
-            let input = intent.start_input();
-            let result = self
-                .execute(Command::Local {
-                    agent_id: intent.agent_id.clone(),
-                    action: if intent.binding_id == "*" {
-                        LocalAction::StartAgentService
-                    } else {
-                        LocalAction::RuntimeStart
-                    },
-                    input: Some(if intent.binding_id == "*" {
-                        let mut input = input;
-                        input.as_object_mut().unwrap().remove("bindingId");
-                        input
-                    } else {
-                        input
-                    }),
-                    binding_id: if intent.binding_id == "*" {
-                        None
-                    } else {
-                        Some(intent.binding_id.clone())
-                    },
-                    requester: None,
-                })
-                .await;
-            results.push(match result {
-                Ok(value) => json!({"agentId":intent.agent_id,"bindingId":intent.binding_id,"restored":true,"runtime":value["runtime"]}),
-                Err(error) => json!({"agentId":intent.agent_id,"bindingId":intent.binding_id,"restored":false,"error":error.code}),
-            });
-        }
-        Ok(json!({"recoveries":results}))
-    }
     pub async fn execute(&self, command: Command) -> Result<Value, NativeError> {
         self.admit_owner_command(&command).await?;
         if configuration::is_wrapper(&command) {
@@ -1991,6 +1945,7 @@ impl NativeOwner {
         if admitted.is_some_and(|admitted| !admitted()) {
             return Err(failure(401, "management_scope_changed"));
         }
+        self.fence_pending_runtime_stop(&command).await;
         if matches!(command, Command::BeginLogin) {
             let ticket = self
                 .0
@@ -2047,9 +2002,14 @@ impl NativeOwner {
             self.identity().await?;
         }
         let is_logout = matches!(command, Command::Logout);
+        let explicit_start = runtime_recovery::explicit_runtime_start(&command);
+        let service_status = match &command {
+            Command::Local {agent_id,action:LocalAction::AgentServiceStatus,..} => Some(agent_id.clone()),
+            _ => None,
+        };
         let server_command = server_administration.then(|| command.clone());
         let cookie = self.0.cookie.lock().await.clone();
-        let result = if let Some(action) = matrix_creations::action(&command)? {
+        let mut result = if let Some(action) = matrix_creations::action(&command)? {
             self.creation_locked(&cookie, action)
                 .await
                 .and_then(|reply| {
@@ -2093,6 +2053,12 @@ impl NativeOwner {
         }
         if admitted.is_some_and(|admitted| !admitted()) {
             return Err(failure(401, "management_scope_changed"));
+        }
+        if let Some((agent,binding)) = explicit_start && result.is_ok() {
+            self.0.runtime_recovery.lock().await.explicit_start(agent,binding);
+        }
+        if let (Some(agent), Ok(value)) = (service_status, &mut result) {
+            self.show_queued_startup_recovery(&agent,value).await;
         }
         result
     }

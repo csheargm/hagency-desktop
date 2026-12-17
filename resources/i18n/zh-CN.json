@@ -1782,6 +1782,9 @@
   "Some Rooms could not start. The service will retry automatically.": "部分房间启动失败，服务将自动重试。",
   "Runtime authorization or its lease was lost. Stop the service, check your account and device assignment, then start again.": "运行授权或租约已失效。请停止服务，检查账号和设备分配后重新启动。",
   "The runtime could not reach the server. Check the connection; the service will retry automatically.": "运行器无法连接服务器。请检查网络，服务将自动重试。",
+  "The server's storage is temporarily unavailable. The service will retry automatically.": "服务器存储暂时不可用。服务将自动重试。",
+  "Local Agent storage could not be accessed. Check available disk space and access. The service will retry automatically.": "无法访问 Agent 的本地存储。请检查剩余磁盘空间和访问权限。服务将自动重试。",
+  "A Room worker exited unexpectedly. The service will retry automatically.": "房间运行器意外退出。服务将自动重试。",
   "The Agent's lease ran out while this computer was asleep or its clock was changed. The service will retry automatically.": "这台电脑休眠或时钟被更改期间，Agent 的租约已到期。服务将自动重试。",
   "The previous runtime is still stopping. The service will retry automatically.": "上一次运行仍在停止中，服务将自动重试。",
   "A Room worker stopped before becoming ready. The service will retry automatically.": "房间运行器在就绪前停止，服务将自动重试。",
@@ -3637,5 +3640,13 @@
   "Ask the assistant to work for it, using the device's AI settings": "使用设备的 AI 配置请求助手代为处理任务",
   "Stop assistant work it started": "中止该应用发起的助手任务",
   "Run an assistant for this app ({tools}), inside this app's own data only": "仅在此应用自有数据内运行应用助手（{tools}）",
-  "Runs shared components App Hub reviewed, with only this app's permissions: {components}": "运行经 App Hub 审核的共享组件（仅限此应用权限）：{components}"
+  "Runs shared components App Hub reviewed, with only this app's permissions: {components}": "运行经 App Hub 审核的共享组件（仅限此应用权限）：{components}",
+  "Agent service is recovering automatically.": "Agent 服务正在自动恢复。",
+  "Agent service requires a restart. Stop it and start it again.": "Agent 服务需要重新启动。请先停止服务，再重新启动。",
+  "This Agent is permanently retired and cannot be started.": "此 Agent 已永久停用，无法启动。",
+  "Could not open or read the Agent ledger. Check this Agent's local storage before restarting.": "无法打开或读取 Agent 台账。请检查此 Agent 的本地存储后再启动。",
+  "The saved Agent model settings changed. Reload its model and resources before starting again.": "已保存的 Agent 模型设置发生了变化。请重新加载模型和资源后再启动。",
+  "The installed coding tool changed. Check the local installation and start the Agent again.": "已安装的编程工具发生了变化。请检查本地安装后再启动 Agent。",
+  "Another operation is updating this Agent's service settings. Wait briefly and retry.": "另一项操作正在更新此 Agent 的服务设置。请稍候重试。",
+  "Automatic startup stopped ({code}).": "自动启动已停止（{code}）。"
 }

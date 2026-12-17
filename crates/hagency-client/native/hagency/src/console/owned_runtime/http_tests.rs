@@ -36,6 +36,7 @@ struct WireState {
     binding_states: BTreeMap<String, String>,
     /// The owner retired the Agent: the server reads its state as "retired".
     agent_retired: bool,
+    agent_start_failures: usize,
     no_messages: bool,
     device_generation: i64,
     restart_busy_remaining: usize,
@@ -76,6 +77,10 @@ impl WireState {
                 200,
                 json!({"product":"hagency-server","version":"0.1.0","protocolVersion":3,"capabilities":["pasion-oauth","owner-agent-appservice-v1","global-agent-identity-v2","execution-device-v1","owner-direct-v1"],"homeserver":origin,"issuer":format!("{origin}auth/")}),
             ),
+            "/hagency/api/v1/agents/agent-a" if self.agent_start_failures>0 => {
+                self.agent_start_failures-=1;
+                (503,json!({"code":"storage_unavailable"}))
+            }
             "/hagency/api/v1/agents/agent-a" if self.restore_scope => (
                 200,
                 json!({"agent":{"id":"agent-a","ownerUserId":"uid","puppetMxid":"@agent:test","displayName":"Fixture","state":if self.agent_retired {"retired"} else {"active"},"generation":1,"executionDeviceId":"device-a","ownerDirectRoomId":"!room-a:test"}}),
@@ -648,6 +653,7 @@ async fn fixture_modes(unknown: bool, budget: u64, processing_failure: u8, conti
         shared_workspace_pin: None,
         owner_direct: false,
         recovery_device_id: None,
+        recovery_device_generation: None,
         recovery_consent_id: None,
     };
     host_round(
@@ -900,6 +906,7 @@ async fn typed_http_runtime_intent_recovery_rechecks_scope_and_explicit_stop_sur
         shared_workspace_pin: saved.shared_workspace_pin.clone(),
         owner_direct: false,
         recovery_device_id: Some(saved.device_id.clone()),
+        recovery_device_generation: None,
         recovery_consent_id: Some(saved.consent_id.clone()),
     };
     assert!(verify_recovery_intent(console, &device, &config).is_ok());
@@ -1224,17 +1231,39 @@ async fn typed_http_runtime_intent_positive_restore_child() {
         .binding_states
         .insert("binding-b".into(), "active".into());
     wait_binding(&stopped, &state, "binding-b", true).await;
-    // Restart recovers one owner/device-pinned Agent intent, rather than
-    // independently replaying every Room snapshot that discovery published.
+    // Switching away closes A. A different homeserver account has its own
+    // root and cannot see A's enabled service, even when the MXID is the same.
     stopped.suspend().await.unwrap();
     drop(stopped);
+    let (other_origin,other_state,other_server) = self::server(false,0).await;
+    let other_root = root.with_file_name("other-account");
+    let other = NativeOwner::open_with_matrix(&other_root,&other_origin,OWNER,Arc::new(Source)).await.unwrap();
+    assert!(other.restore_runtime_intents().await.unwrap()["recoveries"].as_array().unwrap().is_empty());
+    assert_eq!(other_state.lock().unwrap().epoch,0);
+    other.suspend().await.unwrap();
+    drop(other);
+    other_server.abort();
+
+    // Switching back queues the Agent-wide consent if the first server check fails.
+    state.lock().unwrap().agent_start_failures=1;
     let stopped = NativeOwner::open_with_matrix(&root, &origin, OWNER, Arc::new(Source))
         .await
         .unwrap();
     let recovery = stopped.restore_runtime_intents().await.unwrap();
     assert_eq!(recovery["recoveries"].as_array().unwrap().len(), 1);
     assert_eq!(recovery["recoveries"][0]["bindingId"], "*");
-    assert_eq!(recovery["recoveries"][0]["restored"], true, "{recovery}");
+    assert_eq!(recovery["recoveries"][0]["restored"], false, "{recovery}");
+    assert_eq!(recovery["recoveries"][0]["retrying"], true, "{recovery}");
+    let gate: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(||true);
+    tokio::time::timeout(Duration::from_secs(6),async {
+        loop {
+            stopped.reconcile_agent_service(&gate).await.unwrap();
+            let status = stopped.execute(Command::Local {agent_id:"agent-a".into(),action:LocalAction::AgentServiceStatus,
+                input:None,binding_id:None,requester:None}).await.unwrap();
+            if status["service"]["watcherRunning"]==true {break;}
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }).await.unwrap();
     wait_binding(&stopped, &state, "binding-a", true).await;
     wait_binding(&stopped, &state, "binding-b", true).await;
     wait_binding(&stopped, &state, "binding-d", true).await;

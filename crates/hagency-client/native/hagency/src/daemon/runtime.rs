@@ -654,8 +654,9 @@ impl Inner {
         // the normal start controller with fresh gates.
         match owner.restore_runtime_intents().await {
             Ok(value) => {
-                let total = value["recoveries"].as_array().map_or(0, Vec::len);
-                tracing::info!(total, "Agent startup recovery evaluated");
+                let rows = value["recoveries"].as_array().map(Vec::as_slice).unwrap_or_default();
+                let restored = rows.iter().filter(|row| row["restored"] == true).count();
+                tracing::info!(total = rows.len(), restored, "Agent startup recovery evaluated");
             }
             Err(error) => tracing::warn!(code = %error.code, "Agent startup recovery unavailable"),
         }
@@ -699,7 +700,18 @@ impl Inner {
         }
         #[cfg(not(feature = "resource-adoption"))]
         let _ = (selection, &gate);
-        let monitor = tokio::spawn(monitor(Arc::downgrade(self), custody.clone(), owner.clone(), retired.clone(), epoch));
+        let monitor_host = Arc::downgrade(self);
+        let (monitor_custody, monitor_owner, monitor_retired) = (custody.clone(), owner.clone(), retired.clone());
+        let recovery_gate: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new({
+            let monitor_host = monitor_host.clone();
+            move || gate() && monitor_host.upgrade().is_some_and(|inner| inner.generation.load(Ordering::Acquire) == epoch)
+        });
+        let monitor = tokio::spawn(async move {
+            tokio::select! {
+                _ = monitor(monitor_host, monitor_custody, monitor_owner.clone(), monitor_retired, epoch) => {},
+                _ = monitor_owner.watch_runtime_recovery(recovery_gate) => {},
+            }
+        });
         *hosted = Some(Hosted {
             custody,
             owner,

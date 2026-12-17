@@ -1775,6 +1775,9 @@
   "Some Rooms could not start. The service will retry automatically.": "Some Rooms could not start. The service will retry automatically.",
   "Runtime authorization or its lease was lost. Stop the service, check your account and device assignment, then start again.": "Runtime authorization or its lease was lost. Stop the service, check your account and device assignment, then start again.",
   "The runtime could not reach the server. Check the connection; the service will retry automatically.": "The runtime could not reach the server. Check the connection; the service will retry automatically.",
+  "The server's storage is temporarily unavailable. The service will retry automatically.": "The server's storage is temporarily unavailable. The service will retry automatically.",
+  "Local Agent storage could not be accessed. Check available disk space and access. The service will retry automatically.": "Local Agent storage could not be accessed. Check available disk space and access. The service will retry automatically.",
+  "A Room worker exited unexpectedly. The service will retry automatically.": "A Room worker exited unexpectedly. The service will retry automatically.",
   "The Agent's lease ran out while this computer was asleep or its clock was changed. The service will retry automatically.": "The Agent's lease ran out while this computer was asleep or its clock was changed. The service will retry automatically.",
   "The previous runtime is still stopping. The service will retry automatically.": "The previous runtime is still stopping. The service will retry automatically.",
   "A Room worker stopped before becoming ready. The service will retry automatically.": "A Room worker stopped before becoming ready. The service will retry automatically.",
@@ -3637,5 +3640,13 @@
   "Ask the assistant to work for it, using the device's AI settings": "Ask the assistant to work for it, using the device's AI settings",
   "Stop assistant work it started": "Stop assistant work it started",
   "Run an assistant for this app ({tools}), inside this app's own data only": "Run an assistant for this app ({tools}), inside this app's own data only",
-  "Runs shared components App Hub reviewed, with only this app's permissions: {components}": "Runs shared components App Hub reviewed, with only this app's permissions: {components}"
+  "Runs shared components App Hub reviewed, with only this app's permissions: {components}": "Runs shared components App Hub reviewed, with only this app's permissions: {components}",
+  "Agent service is recovering automatically.": "Agent service is recovering automatically.",
+  "Agent service requires a restart. Stop it and start it again.": "Agent service requires a restart. Stop it and start it again.",
+  "This Agent is permanently retired and cannot be started.": "This Agent is permanently retired and cannot be started.",
+  "Could not open or read the Agent ledger. Check this Agent's local storage before restarting.": "Could not open or read the Agent ledger. Check this Agent's local storage before restarting.",
+  "The saved Agent model settings changed. Reload its model and resources before starting again.": "The saved Agent model settings changed. Reload its model and resources before starting again.",
+  "The installed coding tool changed. Check the local installation and start the Agent again.": "The installed coding tool changed. Check the local installation and start the Agent again.",
+  "Another operation is updating this Agent's service settings. Wait briefly and retry.": "Another operation is updating this Agent's service settings. Wait briefly and retry.",
+  "Automatic startup stopped ({code}).": "Automatic startup stopped ({code})."
 }

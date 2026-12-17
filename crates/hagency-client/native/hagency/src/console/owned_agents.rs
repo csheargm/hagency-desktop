@@ -113,7 +113,7 @@ fn default_effort() -> String {
     "medium".into()
 }
 fn runtime_error(e: super::owned_runtime::RuntimeError) -> OwnerError {
-    use super::owned_runtime::RuntimeError::*;
+    use super::owned_runtime::{RuntimeError::*, STORAGE_UNAVAILABLE};
     match e {
         Approval => error(409, "invalid_tool_approval"),
         Authorization => error(401, "owner_authorization_required"),
@@ -122,9 +122,16 @@ fn runtime_error(e: super::owned_runtime::RuntimeError) -> OwnerError {
         ExecutionDevice => error(409, "agent_execution_device_required"),
         LedgerRecovery => error(409, "ledger_recovery_required"),
         Profile => error(409, "runtime_profile_unavailable"),
+        Ledger => error(503, "agent_runtime_ledger_unavailable"),
+        ModelProfile => error(409, "agent_runtime_model_profile_changed"),
+        Executable => error(409, "agent_runtime_executable_changed"),
+        IntentBusy => error(409, "agent_runtime_intent_busy"),
+        LocalIo => error(503, "agent_local_io_unavailable"),
         Provider => error(401, "provider_authorization_lost"),
+        Execution("agent_retired") => error(410, "agent_retired"),
         Execution(code) => error(503, code),
         Transport => error(503, "device_transport_unavailable"),
+        StorageUnavailable => error(503, STORAGE_UNAVAILABLE),
         Request => error(409, "execution_not_running"),
         Stopped => error(409, "runtime_stopped"),
     }
@@ -1025,10 +1032,11 @@ async fn call(req: &mut Request, depot: &Depot) -> Result<Value, OwnerError> {
                     profile_identity(&reply.origin, &reply.issuer, &reply.subject, &reply.owner)
                         .map_err(|_| error(403, "owner_scope_required"))?;
                 let ledger =
-                    Ledger::open_scoped(&path, &reply.owner, &profile_id).map_err(local_error)?;
+                    Ledger::open_scoped(&path, &reply.owner, &profile_id)
+                        .map_err(|error| runtime_error(super::owned_runtime::runtime_ledger_error("agent_service_profile_open", error)))?;
                 let profile = ledger
                     .agent_model_profile(&reply.owner, &agent)
-                    .map_err(local_error)?
+                    .map_err(|error| runtime_error(super::owned_runtime::runtime_ledger_error("agent_service_profile_read", error)))?
                     .ok_or_else(|| error(409, "runtime_profile_unavailable"))?;
                 if !input.accepts_shared_workspace(&profile.workspace_root) {
                     return Err(error(409, "shared_workspace_changed"));
@@ -1045,17 +1053,12 @@ async fn call(req: &mut Request, depot: &Depot) -> Result<Value, OwnerError> {
                 if profile.credential_ref != provider.credential_ref {
                     return Err(error(409, "provider_profile_mismatch"));
                 }
-                let saved_options = host
-                    .0
-                    .owned_runtime
-                    .saved_service_options(host, &agent)
-                    .await
-                    .map_err(runtime_error)?;
-                let effort = input
-                    .effort
-                    .clone()
-                    .or_else(|| saved_options.as_ref().map(|value| value.effort.clone()))
-                    .unwrap_or_else(default_effort);
+                let effort = if let Some(effort) = &input.effort {
+                    effort.clone()
+                } else {
+                    host.0.owned_runtime.saved_service_options(host, &agent).await.map_err(runtime_error)?
+                        .map(|value| value.effort).unwrap_or_else(default_effort)
+                };
                 let config = super::owned_runtime::StartConfig {
                     agent_id: agent,
                     binding_id: "*".into(),
@@ -1064,6 +1067,7 @@ async fn call(req: &mut Request, depot: &Depot) -> Result<Value, OwnerError> {
                     shared_workspace_pin: None,
                     owner_direct: false,
                     recovery_device_id: input.recovery_device_id,
+                    recovery_device_generation: input.recovery_device_generation,
                     recovery_consent_id: input.recovery_consent_id,
                     profile: hagency_agent_local::codex::Profile {
                         executable: super::owner_provider::external::execution_binary(
@@ -1205,6 +1209,7 @@ async fn call(req: &mut Request, depot: &Depot) -> Result<Value, OwnerError> {
                     shared_workspace_pin: None,
                     owner_direct: false,
                     recovery_device_id: input.recovery_device_id,
+                    recovery_device_generation: input.recovery_device_generation,
                     recovery_consent_id: input.recovery_consent_id,
                     profile: hagency_agent_local::codex::Profile {
                         executable: super::owner_provider::external::execution_binary(
@@ -1727,6 +1732,27 @@ mod profile_tests {
 #[cfg(test)]
 mod execution_projection_tests {
     use super::*;
+    #[test]
+    fn runtime_startup_errors_keep_distinct_http_codes() {
+        use super::super::owned_runtime::RuntimeError;
+        for (failure,status,code) in [
+            (RuntimeError::Ledger,503,"agent_runtime_ledger_unavailable"),
+            (RuntimeError::ModelProfile,409,"agent_runtime_model_profile_changed"),
+            (RuntimeError::Executable,409,"agent_runtime_executable_changed"),
+            (RuntimeError::IntentBusy,409,"agent_runtime_intent_busy"),
+        ] {
+            let error = runtime_error(failure);
+            assert_eq!((error.status,error.code.as_str()),(status,code));
+        }
+    }
+    #[test]
+    fn retired_agent_runtime_refusal_is_a_permanent_http_error() {
+        use super::super::owned_runtime::RuntimeError;
+        let retired = runtime_error(RuntimeError::Execution("agent_retired"));
+        assert_eq!((retired.status, retired.code.as_str()), (410, "agent_retired"));
+        let transient = runtime_error(RuntimeError::Transport);
+        assert_eq!((transient.status, transient.code.as_str()), (503, "device_transport_unavailable"));
+    }
     #[test]
     fn global_creation_has_no_room_and_device_projections_never_expose_tokens() {
         let agent = json!({"id":"a","ownerUserId":"o","puppetMxid":"@a:test","displayName":"Agent","state":"creating","generation":1,"executionDeviceId":"d","token":"secret"});

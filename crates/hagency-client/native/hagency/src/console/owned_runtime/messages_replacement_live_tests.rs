@@ -341,6 +341,7 @@ async fn real_palpo_signing_in_again_settles_unknown_reports_from_room_history()
         shared_workspace_pin: None,
         owner_direct: true,
         recovery_device_id: None,
+        recovery_device_generation: None,
         recovery_consent_id: None,
     };
     let (_stop, mut cancel) = tokio::sync::watch::channel(false);

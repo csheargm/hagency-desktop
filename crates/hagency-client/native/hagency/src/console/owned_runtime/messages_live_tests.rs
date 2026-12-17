@@ -206,6 +206,7 @@ async fn real_palpo_delivery_only_report_authorization_and_revocation() {
         shared_workspace_pin: None,
         owner_direct: true,
         recovery_device_id: None,
+        recovery_device_generation: None,
         recovery_consent_id: None,
     };
     let (_stop, mut cancel) = tokio::sync::watch::channel(false);
