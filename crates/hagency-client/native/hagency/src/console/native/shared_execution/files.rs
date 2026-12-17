@@ -243,9 +243,8 @@ impl<S: FileIo> Files<S> {
                     Ok(history.list_attachments(*after, *limit))
                 }
                 RoomFileOperation::ReceiveFile { event_id } => {
-                    if !history.contains_attachment(event_id) {
-                        return Err("attachment_not_observed_in_this_room");
-                    }
+                    tokio::time::timeout(self.transfer_timeout, history.check_received_attachment(event_id))
+                        .await.map_err(|_| "file_receive_timed_out")??;
                     self.receive(event_id).await
                 }
                 RoomFileOperation::SendFile { .. } => self.send(operation).await,

@@ -6,13 +6,36 @@ mod index;
 #[derive(Default)]
 pub(super) struct Documents {
     index: index::Index,
+    awaiting_keys: VecDeque<String>,
     cache: Option<(usize, Result<Text, String>)>,
 }
 
 impl Documents {
+    pub(super) fn observe_unreadable(&mut self, record: &Value) {
+        if record["status"] != "unavailable_encrypted_message" || record["unavailableReason"] != "unable_to_decrypt" {
+            return;
+        }
+        if let Some(event) = record["eventId"].as_str() {
+            // Keep the two most recent pages of candidates. No ciphertext or
+            // plaintext is retained, and a caller cannot seed this list by ID.
+            if self.awaiting_keys.len() == 2 * PAGE_EVENTS {
+                self.awaiting_keys.pop_front();
+            }
+            self.awaiting_keys.push_back(event.to_owned());
+        }
+    }
+
+    pub(super) fn waiting_for_key(&self, event: &str) -> bool {
+        self.awaiting_keys.iter().any(|seen| seen == event)
+    }
+
     pub(super) fn contains(&self, event: &str) -> bool { self.index.contains(event) }
     pub(super) fn list(&self, after: usize, limit: usize) -> Value {
-        self.index.list(after, limit).unwrap_or_else(|_| json!({"error":"history_index_unavailable"}))
+        let mut page = self.index.list(after, limit).unwrap_or_else(|_| json!({"error":"history_index_unavailable"}));
+        if page.get("files").is_some() && !self.awaiting_keys.is_empty() {
+            page["guidance"] = "Some observed events could not be decrypted. If you have the attachment event ID, retry receive_file for it. Read earlier history pages to discover older attachments.".into();
+        }
+        page
     }
 
     pub(super) fn describe(&mut self, record: &mut Value) {

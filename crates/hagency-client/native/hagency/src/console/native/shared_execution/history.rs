@@ -284,6 +284,28 @@ impl<S: HistoryIo> Reader<S> {
         Some(json!({"eventId":self.anchor,"attachment":record["attachment"]}))
     }
     pub(super) fn contains_attachment(&self, event: &str) -> bool { self.documents.contains(event) }
+    /// A key may arrive after the timeline page was read. Re-check only an
+    /// event that this reader actually saw undecryptable in the admitted room.
+    pub(super) async fn check_received_attachment(&self, event: &str) -> Result<(), &'static str> {
+        if self.contains_attachment(event) {
+            return Ok(());
+        }
+        if !self.documents.waiting_for_key(event) {
+            return Err("attachment_not_observed_in_this_room");
+        }
+        let current = self.device.request(&self.room, event).await
+            .map_err(|_| "attachment_unavailable")?.ok_or("attachment_unavailable")?;
+        if current["eventId"] != event {
+            return Err("attachment_unavailable");
+        }
+        if current["unavailableReason"] == "unable_to_decrypt" {
+            return Err("attachment_key_unavailable");
+        }
+        if current.get("status").is_some() || !current["attachment"].is_object() {
+            return Err("attachment_unavailable");
+        }
+        Ok(())
+    }
     pub(super) fn list_attachments(&self, after: usize, limit: usize) -> Value { self.documents.list(after, limit) }
 
     /// The native session already owns its earlier messages and compaction.
@@ -518,6 +540,7 @@ fn take_page(buffer: &mut VecDeque<Value>, documents: &mut Documents, limit: usi
         bytes += size;
         buffer.pop_front();
         *unavailable += usize::from(oversized);
+        documents.observe_unreadable(&record);
         messages.push(record);
     }
     (messages, bytes)
@@ -636,6 +659,32 @@ mod tests {
         assert!(reader.request_attachment(unavailable).is_none());
         assert_eq!(reader.list_attachments(0,16)["files"].as_array().unwrap().len(), 1);
         assert!(reader.records.buffer.is_empty());
+    }
+    #[tokio::test]
+    async fn receive_rechecks_only_an_observed_missing_key_in_the_same_room() {
+        struct LateKey(Value);
+        impl HistoryIo for LateKey {
+            async fn request(&self, room: &str, id: &str) -> Result<Option<Value>, NativeError> {
+                assert_eq!((room, id), ("!room:test", "$zip"));
+                Ok(Some(self.0.clone()))
+            }
+            async fn start(&self, _: &str, _: &str) -> Result<Option<String>, NativeError> { unreachable!() }
+            async fn page(&self, _: &str, _: &str) -> Result<HistoryBatch, NativeError> { unreachable!() }
+        }
+        let unreadable = json!({"eventId":"$zip","status":"unavailable_encrypted_message","unavailableReason":"unable_to_decrypt"});
+        for (current, expected) in [
+            (json!({"eventId":"$zip","attachment":{"filename":"site.zip"}}), Ok(())),
+            (unreadable.clone(), Err("attachment_key_unavailable")),
+            (json!({"eventId":"$zip","status":"redacted"}), Err("attachment_unavailable")),
+            (json!({"eventId":"$zip","unavailableReason":"sender_mismatch","status":"unavailable_encrypted_message"}), Err("attachment_unavailable")),
+            (json!({"eventId":"$other","attachment":{"filename":"other.zip"}}), Err("attachment_unavailable")),
+        ] {
+            let mut reader = Reader::from_source(Arc::new(LateKey(current)), "!room:test", "$request");
+            let mut records = VecDeque::from([unreadable.clone()]);
+            take_page(&mut records, &mut reader.documents, PAGE_BYTES, &mut reader.records.unavailable);
+            assert_eq!(reader.check_received_attachment("$unknown").await, Err("attachment_not_observed_in_this_room"));
+            assert_eq!(reader.check_received_attachment("$zip").await, expected);
+        }
     }
     fn message(id: &str, sender: &str, body: &str) -> Value {
         json!({"eventId":id,"sender":sender,"body":body})
