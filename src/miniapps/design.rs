@@ -755,10 +755,18 @@ script_mod! {
             ..mod.widgets.RinxFocusButton,
             ..mod.widgets.Button,
             ..mod.widgets.ButtonFlat,
+            // Mini-app buttons draw the focus ring and still mix their own focus
+            // colors: bundle buttons with their own pixel (the Hagency alert card)
+            // show keyboard focus only through `self.focus`.
+            animator +: {focus: {
+                default: @off
+                off: AnimatorState {from: {all: Snap} apply: {draw_bg: {focus: 0.0 focus_ring: 0.0} draw_text: {focus: 0.0}}}
+                on: AnimatorState {from: {all: Snap} apply: {draw_bg: {focus: 1.0 focus_ring: 1.0} draw_text: {focus: 1.0}}}
+            }}
         }
         mod.widgets.RinxKeyPrimaryButton = mod.widgets.RinxKeyButton {
             draw_bg +: {color: mod.widgets.RINX_ACCENT color_focus: mod.widgets.RINX_ACCENT color_hover: mod.widgets.RINX_ACCENT_HOVER color_down: mod.widgets.RINX_ACCENT_DOWN
-                border_color: mod.widgets.RINX_ACCENT border_color_hover: mod.widgets.RINX_ACCENT_HOVER border_color_down: mod.widgets.RINX_ACCENT_DOWN border_color_focus: mod.widgets.RINX_ON_ACCENT}
+                border_color: mod.widgets.RINX_ACCENT border_color_hover: mod.widgets.RINX_ACCENT_HOVER border_color_down: mod.widgets.RINX_ACCENT_DOWN border_color_focus: mod.widgets.RINX_ACCENT}
             draw_text +: {color: mod.widgets.RINX_ON_ACCENT color_hover: mod.widgets.RINX_ON_ACCENT color_down: mod.widgets.RINX_ON_ACCENT color_focus: mod.widgets.RINX_ON_ACCENT}
             draw_icon +: {color: mod.widgets.RINX_ON_ACCENT}
         }
