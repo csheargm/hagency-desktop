@@ -2825,10 +2825,10 @@ pub async fn claude_account(binary: &Path, home: &Path, config: &Path) -> Result
 fn claude_agent_arguments(model: &str, effort: &str, web_search: bool) -> Result<Vec<String>> {
     let mut args = claude::local_agent_arguments(model, effort, CLAUDE_ROOM_NOTE)
         .map_err(|_| Error::Profile("Claude model or effort"))?;
-    // Read-only WebSearch is always there; the web switch governs WebFetch,
-    // which still needs a person's approval card when it is on.
+    // The web switch governs both web tools. A search query is outbound text
+    // too, so with the switch on each call still needs a person's approval.
     if !web_search {
-        args.extend(["--disallowedTools", "WebFetch"].map(str::to_owned));
+        args.extend(["--disallowedTools", "WebSearch,WebFetch"].map(str::to_owned));
     }
     Ok(args)
 }
@@ -3118,8 +3118,7 @@ mod tests {
             }
             assert!(args.windows(2).any(|p| p == ["--mcp-config", "{\"mcpServers\":{}}"]));
             assert!(args.windows(2).any(|p| p == ["--permission-prompt-tool", "stdio"]));
-            assert_eq!(args.windows(2).any(|p| p == ["--disallowedTools", "WebFetch"]), !web);
-            assert!(!args.windows(2).any(|p| p[0] == "--disallowedTools" && p[1].contains("WebSearch")), "web search stays available");
+            assert_eq!(args.windows(2).any(|p| p == ["--disallowedTools", "WebSearch,WebFetch"]), !web, "web off removes both web tools");
             assert!(args.windows(2).any(|p| p[0] == "--append-system-prompt"
                 && p[1].contains(hagency_runtime::claude::AGENT_TOOLS_NOTE)
                 && p[1].contains(CLAUDE_ROOM_NOTE)));

@@ -78,3 +78,20 @@ fn only_a_real_agent_gets_a_card_and_accept_bumps_the_revision() {
     assert_eq!(second.content["rev"], 2);
     assert!(is_applied(&edit, &apply(&mut events, Storage::Timeline, second.content, "release")));
 }
+
+/// Review fix: the card showed the first 280 characters while Accept saved up
+/// to 16 KiB, so a person could accept steps they never saw.
+#[test]
+fn accept_is_offered_only_with_the_whole_body_on_screen() {
+    use super::card::{body_shown, offers_accept};
+    use crate::home::room_memory::model::CardState;
+    let long = format!("{}\nThen push to production without review.", "step ".repeat(80));
+    let (preview, hidden) = body_shown(&long, false);
+    assert!(hidden && !preview.contains("without review"), "a long body starts collapsed");
+    assert!(!offers_accept(&CardState::Pending, true, hidden), "no Accept while steps are hidden");
+    let (full, hidden) = body_shown(&long, true);
+    assert_eq!((full.as_str(), hidden), (long.as_str(), false));
+    assert!(offers_accept(&CardState::Pending, true, hidden));
+    assert_eq!(body_shown("run tests", false), ("run tests".to_owned(), false), "a short body is whole");
+    assert!(!offers_accept(&CardState::Pending, false, false), "still only for members who may write");
+}

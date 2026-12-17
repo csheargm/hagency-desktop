@@ -815,8 +815,10 @@ async fn agy_room_bridge_exposes_and_validates_memory_tools_only_when_enabled() 
         json!({"name":"memory_list","arguments":{}}),
         json!({"name":"memory_propose","arguments":{"text":"use metric","reason":"team rule"}}),
         json!({"name":"skill_read","arguments":{"name":"release"}}),
-        json!({"name":"skill_propose","arguments":{"name":"release","description":"how we ship","body":"run tests","reason":"team rule"}}),
+        json!({"name":"skill_propose","arguments":{"name":"release","description":"how we ship","body_md":"run tests","reason":"team rule"}}),
     ] {
+        let (name, arguments) = (call["name"].as_str().unwrap(), &call["arguments"]);
+        assert!(RoomTools::personal().parse(name, arguments).is_ok(), "{name}: valid arguments, so hiding is what refuses it");
         let hidden = call_room_tool(&state, RoomTools::history_and_files(), &call).await;
         assert_eq!(hidden["content"][0]["text"], RoomReply::unavailable().text());
     }

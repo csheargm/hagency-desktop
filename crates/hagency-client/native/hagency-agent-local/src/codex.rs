@@ -236,11 +236,13 @@ impl Profile {
                 "chatgpt_base_url=\"https://chatgpt.com/backend-api\"".into(),
             ]);
         }
-        // Team skills only: the owner's own instructions and skills stay out.
-        for value in hagency_runtime::codex::AGENT_ISOLATION_OVERRIDES {
+        for value in overrides.iter().cloned().chain(self.environment.codex_overrides()) {
             arguments.extend(["-c".into(), value.into()]);
         }
-        for value in overrides.iter().cloned().chain(self.environment.codex_overrides()) {
+        // Team skills only: the owner's own instructions and skills stay out.
+        // Last, so no earlier `-c` with the same key can undo them (a later
+        // `-c` wins in Codex).
+        for value in hagency_runtime::codex::AGENT_ISOLATION_OVERRIDES {
             arguments.extend(["-c".into(), value.into()]);
         }
         let mut environment = BTreeMap::from([
@@ -2523,6 +2525,18 @@ mod tests {
         for value in hagency_runtime::codex::AGENT_ISOLATION_OVERRIDES {
             assert!(launched.windows(2).any(|p| p == ["-c", value]), "{value}");
         }
+        // The isolation overrides come last and no other `-c` sets one of their keys.
+        let mut token = profile.clone();
+        token.environment = crate::agent_env::AgentEnvironment::github_token("t");
+        let caller = ["instructions=\"mine\"".to_owned()];
+        let launched: Vec<String> = token.launch(&caller).unwrap().arguments.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        let values: Vec<&str> = launched.windows(2).filter(|p| p[0] == "-c").map(|p| p[1].as_str()).collect();
+        let isolation = hagency_runtime::codex::AGENT_ISOLATION_OVERRIDES;
+        assert_eq!(values[values.len() - isolation.len()..], isolation, "isolation is applied last");
+        let key = |value: &str| value.split('=').next().unwrap_or_default().trim().to_owned();
+        let isolated: Vec<String> = isolation.iter().map(|v| key(v)).collect();
+        let mutable: Vec<String> = token.environment.codex_overrides().iter().map(|v| key(v)).collect();
+        assert!(!mutable.is_empty() && mutable.iter().all(|k| !isolated.contains(k)), "no key conflict: {mutable:?}");
         std::fs::create_dir(profile.cwd.join(".codex")).unwrap();
         std::fs::write(
             profile.cwd.join(".codex/config.toml"),

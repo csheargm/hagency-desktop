@@ -79,6 +79,22 @@ pub struct RoomSkillsPanel {
     awaiting: bool,
     #[rust]
     rows: Vec<hagency::room_skills::Skill>,
+    /// What the controls show now. A draw calls their setters only when this
+    /// changes: `set_is_read_only` redraws every time, so calling it from a
+    /// draw drew the panel again on every frame.
+    #[rust]
+    shown: Option<Controls>,
+}
+
+/// The values of the panel's controls outside the list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Controls {
+    notice: String,
+    intro: bool,
+    editing: bool,
+    save_text: String,
+    save_enabled: bool,
+    form: bool,
 }
 
 const FIELDS: [&[LiveId]; 3] = [ids!(skill_name), ids!(skill_description), ids!(skill_body)];
@@ -104,6 +120,7 @@ impl RoomSkillsPanel {
         for id in FIELDS {
             self.view.text_input(cx, id).set_text(cx, "");
         }
+        self.view.redraw(cx);
     }
     fn start_editing(&mut self, cx: &mut Cx, skill: &hagency::room_skills::Skill) {
         self.editing = Some(skill.name.clone());
@@ -111,6 +128,7 @@ impl RoomSkillsPanel {
             self.view.text_input(cx, id).set_text(cx, text);
         }
         self.view.text_input(cx, ids!(skill_body)).set_key_focus(cx);
+        self.view.redraw(cx);
     }
     fn save_form(&mut self, cx: &mut Cx) {
         let [name, description, body] = FIELDS.map(|id| self.view.text_input(cx, id).text());
@@ -142,8 +160,8 @@ impl RoomSkillsPanel {
             }
         }
     }
-    fn sync_controls(&mut self, cx: &mut Cx) {
-        let loaded = self.snapshot();
+    /// Brings the controls to `loaded` and the store; true when anything changed.
+    fn sync_controls(&mut self, cx: &mut Cx, loaded: Option<&Loaded>) -> bool {
         let (busy, error) = match self.room.as_ref() {
             Some(room) => {
                 let store = ops::lock();
@@ -151,20 +169,31 @@ impl RoomSkillsPanel {
             }
             None => (false, None),
         };
-        self.rows = loaded.as_ref().map(|l| l.skills.clone()).unwrap_or_default();
-        let can_write = loaded.as_ref().is_some_and(Loaded::can_write);
-        let notice = notice(loaded.as_ref(), error.as_deref());
-        self.view.label(cx, ids!(skills_notice)).set_visible(cx, !notice.is_empty());
-        self.view.label(cx, ids!(skills_notice)).set_text(cx, &notice);
-        self.view.label(cx, ids!(skills_intro)).set_visible(cx, loaded.is_some() && self.rows.is_empty());
+        let can_write = loaded.is_some_and(Loaded::can_write);
         let editing = self.editing.is_some();
+        let controls = Controls {
+            notice: notice(loaded, error.as_deref()),
+            intro: loaded.is_some_and(|l| l.skills.is_empty()),
+            editing,
+            save_text: crate::i18n::tr(if editing { "Save" } else { "Add skill" }).to_owned(),
+            save_enabled: can_write && !busy,
+            form: can_write,
+        };
+        if self.shown.as_ref() == Some(&controls) {
+            return false;
+        }
+        self.view.label(cx, ids!(skills_notice)).set_visible(cx, !controls.notice.is_empty());
+        self.view.label(cx, ids!(skills_notice)).set_text(cx, &controls.notice);
+        self.view.label(cx, ids!(skills_intro)).set_visible(cx, controls.intro);
         let save = self.view.button(cx, ids!(skill_save));
-        save.set_text(cx, crate::i18n::tr(if editing { "Save" } else { "Add skill" }));
-        save.set_enabled(cx, can_write && !busy);
-        self.view.button(cx, ids!(skill_cancel)).set_visible(cx, editing);
-        self.view.view(cx, ids!(form)).set_visible(cx, can_write);
+        save.set_text(cx, &controls.save_text);
+        save.set_enabled(cx, controls.save_enabled);
+        self.view.button(cx, ids!(skill_cancel)).set_visible(cx, controls.editing);
+        self.view.view(cx, ids!(form)).set_visible(cx, controls.form);
         // The name is the skill's key: editing keeps it.
-        self.view.text_input(cx, ids!(skill_name)).set_is_read_only(cx, editing);
+        self.view.text_input(cx, ids!(skill_name)).set_is_read_only(cx, controls.editing);
+        self.shown = Some(controls);
+        true
     }
 }
 
@@ -210,8 +239,11 @@ impl Widget for RoomSkillsPanel {
         }
     }
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
-        self.sync_controls(cx);
-        let can_write = self.snapshot().is_some_and(|l| l.can_write());
+        // One copy of the room's skills per draw.
+        let loaded = self.snapshot();
+        self.sync_controls(cx, loaded.as_ref());
+        let can_write = loaded.as_ref().is_some_and(Loaded::can_write);
+        self.rows = loaded.map(|l| l.skills).unwrap_or_default();
         let busy = self.room.as_ref().is_some_and(|room| ops::lock().busy(room));
         while let Some(item) = self.view.draw_walk(cx, scope, walk).step() {
             let Some(mut list) = item.borrow_mut::<PortalList>() else { continue };

@@ -416,10 +416,11 @@ mod room_tests {
             (MEMORY_LIST_TOOL, json!({})),
             (MEMORY_PROPOSE_TOOL, json!({"text":"t","reason":"r"})),
             (SKILL_READ_TOOL, json!({"name":"release"})),
-            (SKILL_PROPOSE_TOOL, json!({"name":"release","description":"how we ship","body":"run tests","reason":"r"})),
+            (SKILL_PROPOSE_TOOL, json!({"name":"release","description":"how we ship","body_md":"run tests","reason":"r"})),
             ("list_wakeups", json!({})),
             ("get_room_role", json!({})),
         ] {
+            assert!(personal.parse(name, &arguments).is_ok(), "{name}: the personal tool set parses these arguments");
             let operation = personal.parse(name, &arguments).expect(name);
             assert!(!offered_to_shared_run(&operation), "{name}");
             assert!(RoomTools::history_and_files().parse(name, &arguments).is_err(), "{name} is not offered");

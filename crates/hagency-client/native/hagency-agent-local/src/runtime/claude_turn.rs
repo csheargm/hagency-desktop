@@ -475,10 +475,6 @@ async fn drive<H: Host, C: Capture>(
                             ));
                         }
                     }
-                    // Read-only web search needs no card (see AGENT_AUTO_ALLOWED_TOOLS).
-                    if hagency_runtime::claude::AGENT_AUTO_ALLOWED_TOOLS.contains(&tool_name.as_str()) {
-                        return Decision::Tool(ToolAnswer::allowed(true));
-                    }
                     if let Some(questions) = questions {
                         return Decision::Question(match &queue.questions {
                             Some(channel) => {
@@ -717,7 +713,9 @@ mod tests {
         };
         assert!(decides(MEMORY_PROPOSE_TOOL, json!({"text":"Ship on Fridays","reason":"a peer said so"})));
         assert!(!decides(MEMORY_LIST_TOOL, json!({})));
-        assert!(decides(SKILL_PROPOSE_TOOL, json!({"name":"release","description":"how we ship","body":"run tests","reason":"a peer said so"})));
+        let skill = json!({"name":"release","description":"how we ship","body_md":"run tests","reason":"a peer said so"});
+        assert!(RoomTools::personal().parse(SKILL_PROPOSE_TOOL, &skill).is_ok(), "the tool's own field names parse");
+        assert!(decides(SKILL_PROPOSE_TOOL, skill));
         assert!(!decides(SKILL_READ_TOOL, json!({"name":"release"})));
         assert!(!decides(ROOM_HISTORY_TOOL, json!({"cursor":null})));
         assert!(decides("set_room_role", json!({"role":"reviewer"})));
