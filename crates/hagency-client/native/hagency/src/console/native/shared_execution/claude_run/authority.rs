@@ -511,7 +511,7 @@ impl Active {
     }
     /// An intake commit takes its proof only after any pending renewal has
     /// settled. The lease cannot move while the store holds that proof.
-    pub(super) async fn intake_unrenewed<T>(
+    pub async fn intake_unrenewed<T>(
         &mut self,
         cancel: &mut watch::Receiver<bool>,
         commit: impl std::future::Future<Output = Result<T, NativeError>>,
