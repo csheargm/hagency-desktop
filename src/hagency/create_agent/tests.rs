@@ -97,3 +97,13 @@ fn failures_name_the_step_and_say_what_to_do() {
     assert!(message.contains("\"start-service\"") && message.contains("invalid_arguments") && message.contains("malformed"), "{message}");
     assert!(failure_message("models", "zzz").contains("Try again"));
 }
+
+/// An unconfirmed policy save points the owner at the unfinished request
+/// (the save's receipt recovery) instead of suggesting a blind retry.
+#[test]
+fn an_unconfirmed_policy_save_says_where_to_check_it() {
+    let message = failure_message("save-policy", "agent_policy_recovery_required");
+    assert!(message.contains("\"save-policy\"") && message.contains("agent_policy_recovery_required"), "{message}");
+    assert!(!message.contains("Try again; the Agent may already exist"), "{message}");
+    assert!(message.contains(crate::host::hagency::errors::message("agent_policy_recovery_required").unwrap()), "{message}");
+}

@@ -67,8 +67,8 @@ pub(super) fn default_spec(name: String, runtime: Runtime) -> SimpleAgentSpec {
 
 /// Runs the shared setup and answers in the shape of a `CreateAgent` reply so
 /// the completion path (refresh, private chat) applies; the spec carries the dialog's model and Thinking.
-pub(super) async fn create_spec(service: Service, spec: SimpleAgentSpec) -> Result<Value, String> {
-    let report = simple_agent::create_simple_agent(&ServiceExecutor(service), &spec)
+pub(super) async fn create_spec(service: Service, spec: SimpleAgentSpec, progress: std::sync::Arc<simple_agent::SetupProgress>) -> Result<Value, String> {
+    let report = simple_agent::create_simple_agent_tracked(&ServiceExecutor(service), &spec, progress)
         .await
         .map_err(|error| error.code)?;
     Ok(json!({

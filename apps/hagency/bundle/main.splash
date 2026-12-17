@@ -3328,7 +3328,7 @@ A.personal_config_reply=fn(command,r){
     H.busy=false
     if r.is_ok && A.personal_config_result_valid(r.data,command.args.commandId,command.args.agentId,A.personal_config_op(command.service)){
         H.command=nil H.notice="" A.personal_config_recorded(r.data)
-        if A.save(){A.acknowledge(command.args.commandId)} A.open_personal_agent(r.data.agentId) A.redraw() return
+        if A.save(){A.acknowledge(command.args.commandId)} A.open_personal_agent_page(r.data.agentId) A.redraw() return
     }
     if !r.is_ok && A.personal_config_not_applied(r.error){A.personal_config_rejected(command.args.commandId,r.error) return}
     if !r.is_ok && (r.error=="personal_configuration_cancelled" || r.error=="provider_confirmation_expired" || r.error=="personal_confirmation_expired"){
@@ -3351,7 +3351,7 @@ A.recover_personal_config=fn(commandId,operation,agentId){
         }
         if r.data.operation!=operation || !A.personal_config_result_valid(r.data.data,commandId,agentId,operation){H.notice=A.personal_config_reason("management_outcome_unknown") A.redraw() return}
         H.command=nil H.notice="" A.personal_config_recorded(r.data.data)
-        if A.save(){A.acknowledge(commandId)} A.open_personal_agent(r.data.data.agentId) A.redraw()
+        if A.save(){A.acknowledge(commandId)} A.open_personal_agent_page(r.data.data.agentId) A.redraw()
     })
 }
 
@@ -4450,7 +4450,7 @@ A.connect = fn(){
         // In any workspace, and on the chooser: an account that decides admission sees what waits.
         if H.entry_role!="admin" {A.adm_pending_load()}
         if H.entry_role=="owner" && H.page=="overview" && H.command==nil{A.open_accounts()}else{A.refresh()}
-        if first_run {A.save() A.native_open("new_local_agent")}
+        if first_run {A.save() A.native_open("first_local_agent")}
     })
 }
 A.navigate = fn(page){
@@ -9436,7 +9436,7 @@ A.local_retry_delays=[2,4,8,16,30]
 // time), so an Agent created in the native dialog appears with its status.
 A.local_poll_secs=5
 A.local_poll_arm=fn(){
-    if H.local_poll_armed==true {return}
+    if H.local_poll_armed==true || H.page!="pool_agents" {return}
     H.local_poll_armed=true
     start_timeout(A.local_poll_secs,||{
         H.local_poll_armed=false

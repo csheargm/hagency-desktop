@@ -6,12 +6,11 @@
 use crate::native_owner::{Command, LocalAction, NativeError, NativeOwner, ProviderAction};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{future::Future, pin::Pin, time::Duration};
+use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 
 mod agents; mod start; mod profile; mod progress;
 pub use agents::{AgentIdentity, create_agent, find_agent};
-pub use progress::{STEPS, current_step, last_failed_step, progress_text};
-use progress::{CURRENT_STEP, LAST_FAILED_STEP, step_index};
+pub use progress::{STEPS, SetupProgress, progress_text};
 #[cfg(test)] mod policy_tests;
 
 pub type CommandFuture<'a> = Pin<Box<dyn Future<Output = Result<Value, NativeError>> + Send + 'a>>;
@@ -89,12 +88,12 @@ pub struct SimpleAgentReport {
 
 /// Run one step and name it when it fails, so a headless log says where.
 pub(super) async fn step(exec: &dyn CommandExecutor, label: &str, command: Command) -> Result<Value, NativeError> {
-    CURRENT_STEP.store(step_index(label), std::sync::atomic::Ordering::Relaxed);
+    progress::entered(label);
     match exec.execute(command).await {
         Ok(value) => Ok(value),
         Err(error) => {
             tracing::warn!(step = label, code = %error.code, status = error.status, "simple agent step failed");
-            LAST_FAILED_STEP.store(step_index(label), std::sync::atomic::Ordering::Relaxed);
+            progress::failed(label);
             Err(error)
         }
     }
@@ -221,15 +220,22 @@ pub async fn create_simple_agent(exec: &dyn CommandExecutor, spec: &SimpleAgentS
     create_simple_agent_as(exec, spec, AgentIdentity::ByName).await
 }
 
+/// Like `create_simple_agent`, recording this setup's running and failed step
+/// in `progress` (a caller watching a setup gives each setup its own record).
+pub async fn create_simple_agent_tracked(exec: &dyn CommandExecutor, spec: &SimpleAgentSpec, progress: Arc<SetupProgress>) -> Result<SimpleAgentReport, NativeError> {
+    run_tracked(exec, spec, AgentIdentity::ByName, progress).await
+}
+
 /// Like `create_simple_agent`, with the caller choosing which Agent to reuse.
 pub async fn create_simple_agent_as(exec: &dyn CommandExecutor, spec: &SimpleAgentSpec, identity: AgentIdentity<'_>) -> Result<SimpleAgentReport, NativeError> {
-    // The step record is per setup: forget the previous run's, and blame the
-    // running step for failures raised between commands (e.g. a bad reply).
-    // TODO: carry the step in the returned error; the atomics are one per process.
-    progress::begin();
-    let result = run_setup(exec, spec, identity).await;
+    run_tracked(exec, spec, identity, Arc::default()).await
+}
+
+async fn run_tracked(exec: &dyn CommandExecutor, spec: &SimpleAgentSpec, identity: AgentIdentity<'_>, progress: Arc<SetupProgress>) -> Result<SimpleAgentReport, NativeError> {
+    let result = progress::scoped(progress.clone(), run_setup(exec, spec, identity)).await;
     if result.is_err() {
-        progress::fail_current();
+        // A failure raised between commands (e.g. a bad reply) blames the running step.
+        progress.fail_current();
     }
     result
 }

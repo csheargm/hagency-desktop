@@ -1,15 +1,93 @@
 //! Which setup step is running or failed last, so a button can show one live
 //! progress line and name the step that stopped it.
-use std::sync::atomic::{AtomicUsize, Ordering};
+//!
+//! The record belongs to one setup: each caller hands its own
+//! `SetupProgress` to `create_simple_agent_tracked`, and the steps of that
+//! setup write only to it (through a task-local scope), so two setups that run
+//! at once never overwrite each other's step.
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 
 /// Every step name, in setup order; the UI names the one that failed.
-pub const STEPS: [&str; 14] = ["projects", "create-space", "agents", "create-agent", "use-local-login", "models", "read-model", "save-model", "agent-policy", "save-policy", "start-service", "agent-details", "assign-device", "owner-direct"];
-pub(super) static LAST_FAILED_STEP: AtomicUsize = AtomicUsize::new(usize::MAX);
-pub(super) static CURRENT_STEP: AtomicUsize = AtomicUsize::new(usize::MAX);
-/// The step a setup is on right now (for a live progress line), if one runs.
-pub fn current_step() -> Option<&'static str> {
-    STEPS.get(CURRENT_STEP.load(Ordering::Relaxed)).copied()
+pub const STEPS: [&str; 14] = [
+    "projects",
+    "create-space",
+    "agents",
+    "create-agent",
+    "use-local-login",
+    "models",
+    "read-model",
+    "save-model",
+    "agent-policy",
+    "save-policy",
+    "start-service",
+    "agent-details",
+    "assign-device",
+    "owner-direct",
+];
+const NONE: usize = usize::MAX;
+
+/// The running and the failed step of one setup.
+#[derive(Debug)]
+pub struct SetupProgress {
+    current: AtomicUsize,
+    failed: AtomicUsize,
 }
+impl Default for SetupProgress {
+    fn default() -> Self {
+        Self {
+            current: AtomicUsize::new(NONE),
+            failed: AtomicUsize::new(NONE),
+        }
+    }
+}
+impl SetupProgress {
+    /// The step this setup is on right now (for a live progress line), if any.
+    pub fn current_step(&self) -> Option<&'static str> {
+        STEPS.get(self.current.load(Ordering::Relaxed)).copied()
+    }
+    /// The step whose failure ended this setup, if any.
+    pub fn last_failed_step(&self) -> Option<&'static str> {
+        STEPS.get(self.failed.load(Ordering::Relaxed)).copied()
+    }
+    fn enter(&self, label: &str) {
+        self.current.store(step_index(label), Ordering::Relaxed);
+    }
+    fn fail(&self, label: &str) {
+        self.failed.store(step_index(label), Ordering::Relaxed);
+    }
+    /// Name the running step as the failed one unless a command already did.
+    pub(super) fn fail_current(&self) {
+        let _ = self.failed.compare_exchange(
+            NONE,
+            self.current.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+    }
+}
+
+tokio::task_local! {
+    static PROGRESS: Arc<SetupProgress>;
+}
+/// Run one setup with `progress` as its record.
+pub(super) async fn scoped<F: std::future::Future>(
+    progress: Arc<SetupProgress>,
+    setup: F,
+) -> F::Output {
+    PROGRESS.scope(progress, setup).await
+}
+/// Record the step that starts now; outside a tracked setup nothing is kept.
+pub(super) fn entered(label: &str) {
+    let _ = PROGRESS.try_with(|progress| progress.enter(label));
+}
+/// Record the step whose command failed.
+pub(super) fn failed(label: &str) {
+    let _ = PROGRESS.try_with(|progress| progress.fail(label));
+}
+
 /// One short progress line per step, for the owner watching the button.
 pub fn progress_text(step: Option<&str>) -> &'static str {
     match step {
@@ -21,27 +99,8 @@ pub fn progress_text(step: Option<&str>) -> &'static str {
         _ => "Working…",
     }
 }
-pub(super) fn step_index(label: &str) -> usize {
-    STEPS.iter().position(|s| *s == label).unwrap_or(usize::MAX)
-}
-/// Start a setup with no current or failed step recorded.
-pub(super) fn begin() {
-    reset_steps(&CURRENT_STEP, &LAST_FAILED_STEP);
-}
-/// Name the running step as the failed one unless a command already did.
-pub(super) fn fail_current() {
-    blame_current(&CURRENT_STEP, &LAST_FAILED_STEP);
-}
-fn reset_steps(current: &AtomicUsize, failed: &AtomicUsize) {
-    current.store(usize::MAX, Ordering::Relaxed);
-    failed.store(usize::MAX, Ordering::Relaxed);
-}
-fn blame_current(current: &AtomicUsize, failed: &AtomicUsize) {
-    let _ = failed.compare_exchange(usize::MAX, current.load(Ordering::Relaxed), Ordering::Relaxed, Ordering::Relaxed);
-}
-/// The step whose failure ended the most recent setup, if any.
-pub fn last_failed_step() -> Option<&'static str> {
-    STEPS.get(LAST_FAILED_STEP.load(Ordering::Relaxed)).copied()
+fn step_index(label: &str) -> usize {
+    STEPS.iter().position(|s| *s == label).unwrap_or(NONE)
 }
 
 #[cfg(test)]
@@ -53,23 +112,48 @@ mod tests {
         assert_eq!(progress_text(Some("use-local-login")), "Connecting your local login…");
         assert_eq!(progress_text(Some("start-service")), "Starting…");
         assert_eq!(progress_text(None), "Working…");
-        LAST_FAILED_STEP.store(step_index("save-model"), Ordering::Relaxed);
-        assert_eq!(last_failed_step(), Some("save-model"));
-        LAST_FAILED_STEP.store(usize::MAX, Ordering::Relaxed);
-        assert_eq!(last_failed_step(), None);
+        let progress = SetupProgress::default();
+        assert_eq!(progress.last_failed_step(), None);
+        progress.fail("save-model");
+        assert_eq!(progress.last_failed_step(), Some("save-model"));
     }
     /// Regression: a failure between commands kept the previous setup's step.
     #[test]
-    fn a_new_setup_forgets_the_old_failure_and_blames_its_running_step() {
-        let (current, failed) = (AtomicUsize::new(1), AtomicUsize::new(step_index("save-policy")));
-        reset_steps(&current, &failed);
-        assert_eq!(failed.load(Ordering::Relaxed), usize::MAX);
-        current.store(step_index("read-model"), Ordering::Relaxed);
-        blame_current(&current, &failed);
-        assert_eq!(failed.load(Ordering::Relaxed), step_index("read-model"));
+    fn a_failure_between_commands_blames_the_running_step() {
+        let progress = SetupProgress::default();
+        progress.enter("read-model");
+        progress.fail_current();
+        assert_eq!(progress.last_failed_step(), Some("read-model"));
         // A command that already named its own failure keeps it.
-        current.store(step_index("save-model"), Ordering::Relaxed);
-        blame_current(&current, &failed);
-        assert_eq!(failed.load(Ordering::Relaxed), step_index("read-model"));
+        progress.enter("save-model");
+        progress.fail_current();
+        assert_eq!(progress.last_failed_step(), Some("read-model"));
+    }
+    /// Regression: the step record was one per process, so two setups that
+    /// ran at once overwrote each other's running and failed step.
+    #[tokio::test]
+    async fn concurrent_setups_keep_their_own_steps() {
+        let (a, b) = (Arc::new(SetupProgress::default()), Arc::new(SetupProgress::default()));
+        let (a_entered, b_go) = (tokio::sync::Notify::new(), tokio::sync::Notify::new());
+        let first = scoped(a.clone(), async {
+            entered("save-model");
+            a_entered.notify_one();
+            b_go.notified().await;
+            failed("save-model");
+        });
+        let second = scoped(b.clone(), async {
+            a_entered.notified().await;
+            entered("start-service");
+            b_go.notify_one();
+        });
+        tokio::join!(first, second);
+        assert_eq!(a.current_step(), Some("save-model"));
+        assert_eq!(a.last_failed_step(), Some("save-model"));
+        assert_eq!(b.current_step(), Some("start-service"));
+        assert_eq!(b.last_failed_step(), None);
+        // Outside a tracked setup the steps are not recorded anywhere.
+        entered("projects");
+        failed("projects");
+        assert_eq!(b.current_step(), Some("start-service"));
     }
 }

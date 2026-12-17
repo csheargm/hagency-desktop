@@ -1909,6 +1909,15 @@ impl MiniAppsPanel {
                 cx.action(crate::hagency::create_agent::CreateAgentAction::Open);
                 return Ok(());
             }
+            // The first-run route opens the dialog only for an account known
+            // to have no Agent yet; an account whose Agents are not listed
+            // yet, or that has one, stays on the page.
+            (Some("first_local_agent"), 1) => {
+                if crate::hagency::agent_presence::needs_first_agent() {
+                    cx.action(crate::hagency::create_agent::CreateAgentAction::Open);
+                }
+                return Ok(());
+            }
             // Navigation only: the panel opens the Agent only if this owner has it.
             (Some("local_agent"), 2) => {
                 let agent_id = args.get("agentId").and_then(Value::as_str)

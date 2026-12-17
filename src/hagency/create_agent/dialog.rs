@@ -76,12 +76,14 @@ pub struct CreateAgentDialog {
     #[rust] request: u64,
     #[rust] busy: bool,
     #[rust] timer: Timer,
+    /// The running setup's own step record (a newer setup gets a new one).
+    #[rust] progress: std::sync::Arc<simple_agent::SetupProgress>,
 }
 impl Widget for CreateAgentDialog {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
         self.view.handle_event(cx, event, scope);
         if self.timer.is_event(event).is_some() && self.busy {
-            let line = simple_agent::progress_text(simple_agent::current_step());
+            let line = simple_agent::progress_text(self.progress.current_step());
             self.view.label(cx, ids!(status)).set_text(cx, crate::i18n::tr(line));
             self.timer = cx.start_timeout(0.5);
         }
@@ -199,8 +201,10 @@ impl CreateAgentDialog {
         self.view.label(cx, ids!(status)).set_text(cx, crate::i18n::tr("Creating…"));
         self.timer = cx.start_timeout(0.5);
         let (request, identity) = (self.request, service.identity());
+        let progress = std::sync::Arc::new(simple_agent::SetupProgress::default());
+        self.progress = progress.clone();
         spawn_async_task(async move {
-            let result = quick_setup::create_spec(service, spec).await;
+            let result = quick_setup::create_spec(service, spec, progress).await;
             Cx::post_action(Created { request, identity, result });
         });
     }
@@ -218,7 +222,7 @@ impl CreateAgentDialog {
                 cx.action(CreateAgentAction::Close);
             }
             Err(code) => {
-                let step = simple_agent::last_failed_step().unwrap_or("setup");
+                let step = self.progress.last_failed_step().unwrap_or("setup");
                 let message = super::failure_message(step, code);
                 self.view.label(cx, ids!(status)).set_text(cx, &message);
                 self.render_create(cx);
