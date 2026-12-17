@@ -3655,5 +3655,7 @@
   "Role: Agent": "角色：Agent",
   "No rooms in common": "没有共同的房间",
   "Rooms in common": "共同的房间",
-  "Some rooms' member lists are not loaded yet, so this list may be incomplete.": "部分房间的成员列表尚未加载，此列表可能不完整。"
+  "Some rooms' member lists are not loaded yet, so this list may be incomplete.": "部分房间的成员列表尚未加载，此列表可能不完整。",
+  "View profile": "查看资料",
+  "Click the avatar to open this profile": "点击头像打开此资料"
 }

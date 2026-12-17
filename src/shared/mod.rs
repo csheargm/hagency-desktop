@@ -4,6 +4,7 @@ pub mod attachment_download;
 pub mod document_preview;
 pub mod cached_widget;
 pub mod avatar;
+pub mod avatar_hover;
 pub mod avatar_crop;
 pub mod agent_usage;
 pub mod collapsible_header;
