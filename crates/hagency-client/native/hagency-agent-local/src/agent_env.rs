@@ -86,4 +86,25 @@ mod tests {
         assert!(!without.environment.contains_key(std::ffi::OsStr::new("GH_TOKEN")));
         assert!(!without.arguments.contains(&keep));
     }
+
+    #[test]
+    fn codex_commands_see_only_the_fixed_allowlist_and_the_agents_token() {
+        // `ignore_default_excludes` stops Codex filtering *KEY*/*SECRET*/*TOKEN*
+        // names from its commands, so every variable the runtime starts with
+        // reaches them: that set must stay this fixed allowlist, never the
+        // host's environment.
+        const ALLOWED: [&str; 10] = [
+            "HOME", "CODEX_HOME", "NO_PROXY", "PATH", "USER", "TMPDIR", "SystemRoot", "TEMP", "TMP",
+            GITHUB_TOKEN_VARIABLE,
+        ];
+        let launch = profile(AgentEnvironment::github_token("tok-a")).launch(&[]).unwrap();
+        for name in launch.environment.keys() {
+            let name = name.to_str().unwrap();
+            assert!(ALLOWED.contains(&name), "{name} would reach Codex commands unfiltered");
+        }
+        let secret_like = launch.environment.keys().filter_map(|name| name.to_str())
+            .filter(|name| ["KEY", "SECRET", "TOKEN"].iter().any(|part| name.to_ascii_uppercase().contains(part)))
+            .collect::<Vec<_>>();
+        assert_eq!(secret_like, [GITHUB_TOKEN_VARIABLE], "only the Agent's own token is secret-like");
+    }
 }
