@@ -75,6 +75,8 @@ pub(crate) fn failure_message(step: &str, code: &str) -> String {
         "provider_models_unavailable" | "provider_credential_unavailable" => "Sign in to Claude Code or Codex on this Mac, then try again.",
         "codex_version_unsupported" => "Update the Codex CLI to 0.167.0 or newer, or choose Claude.",
         "sign_in_required" | "matrix_oauth_sign_in_required" => "Sign in again, then retry.",
+        "agent_name_taken" => "You already have an Agent with this name. Choose another name, or open that Agent from the Agents list.",
+        "agent_on_another_device" => "This Agent runs on another of your devices. To move it here, use the Agents page.",
         _ => match crate::host::hagency::errors::message(code) {
             // A save the owner engine took but has not confirmed (e.g. the
             // policy save's receipt): the shared message says where to check it.
@@ -93,6 +95,22 @@ pub(crate) fn default_name(localpart: &str, runtime: &Runtime) -> String {
     format!("{localpart}-{}", harness_label(runtime).to_ascii_lowercase())
 }
 
+/// `base`, or `base-2`, `base-3`… when the owner already has an Agent named so.
+pub(crate) fn free_name(base: &str, taken: &[String]) -> String {
+    let free = |name: &String| !taken.contains(name);
+    std::iter::once(base.to_owned()).chain((2u32..).map(|n| format!("{base}-{n}"))).find(free).unwrap_or_default()
+}
+
+/// The display names of the owner's Agents (`Agents` reply) that Create would
+/// not reuse: every Agent except one that is gone.
+pub(crate) fn taken_names(reply: &Value) -> Vec<String> {
+    let rows = reply["agents"].as_array().cloned().unwrap_or_default();
+    rows.iter()
+        .filter(|a| !matches!(a["state"].as_str(), Some("retired" | "removed" | "deleted" | "failed" | "cancelled")))
+        .filter_map(|a| a["displayName"].as_str().map(str::to_owned))
+        .collect()
+}
+
 /// What the dialog holds between draws. Harness probes arrive one by one.
 #[derive(Default)]
 pub(crate) struct DialogState {
@@ -102,12 +120,32 @@ pub(crate) struct DialogState {
     pub model: usize,
     pub thinking: usize,
     pub name: String,
+    /// Names of the owner's Agents, once listed; the default name avoids them.
+    pub taken: Vec<String>,
 }
 impl DialogState {
     pub fn new(name_for: impl Fn(&Runtime) -> String) -> Self {
         let mut state = Self { thinking: THINKING.iter().position(|t| *t == DEFAULT_REASONING_EFFORT).unwrap_or(1), ..Self::default() };
         state.name = name_for(&HARNESSES[0]);
         state
+    }
+    /// The default name for `runtime`, made free among the owner's Agents.
+    pub fn default_for(&self, localpart: &str, runtime: &Runtime) -> String {
+        free_name(&default_name(localpart, runtime), &self.taken)
+    }
+    /// The owner's Agent names arrived. A name still at its default moves to a
+    /// free one (`ann-claude-2`); a name the owner typed is kept. True when the
+    /// name changed.
+    pub fn names_listed(&mut self, localpart: &str, taken: Vec<String>) -> bool {
+        let runtime = self.runtime().unwrap_or_else(|| HARNESSES[0].clone());
+        let untouched = self.name == self.default_for(localpart, &runtime);
+        self.taken = taken;
+        let free = self.default_for(localpart, &runtime);
+        if !untouched || self.name == free {
+            return false;
+        }
+        self.name = free;
+        true
     }
     pub fn probe_commands() -> impl Iterator<Item = (usize, Runtime)> {
         HARNESSES.into_iter().enumerate()

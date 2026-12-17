@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 
 mod agents; mod start; mod profile; mod progress;
-pub use agents::{AgentIdentity, create_agent, find_agent};
+pub use agents::{AgentIdentity, NAME_TAKEN, ON_ANOTHER_DEVICE, create_agent, find_agent};
 pub use progress::{STEPS, SetupProgress, progress_text};
 #[cfg(test)] mod policy_tests;
 
@@ -250,8 +250,13 @@ async fn run_setup(exec: &dyn CommandExecutor, spec: &SimpleAgentSpec, identity:
         if error.code != "agent_execution_device_required" {
             return Err(error);
         }
-        // A reused Agent may still be assigned to an earlier device of this owner.
+        // The Agent runs on no device yet: this one takes it. One that runs on
+        // another device of this owner is never moved here by setup (the
+        // Agents page asks the owner to confirm a switch).
         let details = step(exec, "agent-details", Command::AgentDetails { agent_id: agent_id.clone() }).await?;
+        if agents::execution_device(&details["agent"]).is_some() {
+            return Err(failure(agents::ON_ANOTHER_DEVICE));
+        }
         let generation = details["agent"]["generation"].as_i64().unwrap_or(0);
         step(exec, "assign-device", Command::AssignAgentToCurrentDevice { agent_id: agent_id.clone(), expected_generation: generation }).await?;
         configure(exec, &agent_id, spec, &model, &credential).await?;

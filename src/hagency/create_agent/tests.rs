@@ -108,16 +108,49 @@ fn an_unconfirmed_policy_save_says_where_to_check_it() {
     assert!(message.contains(crate::host::hagency::errors::message("agent_policy_recovery_required").unwrap()), "{message}");
 }
 
-/// Creation cannot be called back, and each run uses a fresh idempotency key:
-/// closing or reopening the dialog while it runs must keep that run's request
-/// (so its result lands and opens the Agent) and must not offer a fresh form
-/// that would create the same Agent and its private Space a second time.
+/// Creation cannot be called back, and each run uses a fresh idempotency key.
+/// A closed `Modal` passes no actions to its content, so a creation's result
+/// would be lost if Close went through while it runs: Close waits for it, and
+/// a second Open (the first-run check) neither wipes a running creation nor
+/// what the owner typed in an open dialog.
 #[test]
 fn closing_or_reopening_while_creating_keeps_the_running_creation() {
-    assert_eq!(dialog::request_after_close(true, 7), 7, "a running creation keeps its request");
-    assert!(!dialog::open_resets(true), "reopening shows the running creation");
-    let fresh = dialog::request_after_close(false, 7);
-    assert_ne!(fresh, 7, "an idle Close ignores late probe results");
-    assert_ne!(dialog::request_after_close(false, 7), fresh, "every Close takes a new request");
-    assert!(dialog::open_resets(false));
+    assert!(!dialog::close_allowed(true), "a running creation keeps the dialog open");
+    assert!(dialog::close_allowed(false));
+    assert!(!dialog::open_resets(true, true), "reopening shows the running creation");
+    assert!(!dialog::open_resets(false, true), "an Open of the dialog on screen keeps the form");
+    assert!(dialog::open_resets(false, false));
+}
+
+/// The default name is the first free one among the owner's Agents, and
+/// arriving names never replace a name the owner typed.
+#[test]
+fn the_default_name_avoids_the_owners_agents() {
+    let taken = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+    assert_eq!(free_name("ann-claude", &taken(&[])), "ann-claude");
+    assert_eq!(free_name("ann-claude", &taken(&["ann-claude"])), "ann-claude-2");
+    assert_eq!(free_name("ann-claude", &taken(&["ann-claude", "ann-claude-2"])), "ann-claude-3");
+    let listed = json!({"agents":[
+        {"displayName":"ann-claude","state":"active"},
+        {"displayName":"ann-codex","state":"retired"},
+        {"displayName":"old","state":"suspended"}]});
+    assert_eq!(taken_names(&listed), taken(&["ann-claude", "old"]));
+
+    let mut state = ready(Some(claude_models()), Some(codex_models()));
+    assert!(state.names_listed("ann", taken_names(&listed)));
+    assert_eq!(state.name, "ann-claude-2");
+    assert_eq!(state.default_for("ann", &Runtime::Codex), "ann-codex", "a retired Agent's name is free");
+
+    let mut typed = ready(Some(claude_models()), Some(codex_models()));
+    typed.name = "helper".into();
+    assert!(!typed.names_listed("ann", taken_names(&listed)));
+    assert_eq!(typed.name, "helper");
+}
+
+#[test]
+fn a_taken_name_says_what_to_do() {
+    for code in ["agent_name_taken", "agent_on_another_device"] {
+        let message = failure_message("agents", code);
+        assert!(message.contains(code) && !message.contains("may already exist"), "{message}");
+    }
 }

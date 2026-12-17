@@ -1,10 +1,10 @@
 //! The Create agent dialog widget. Opening it checks which local harnesses
 //! answer with models; Create runs `quick_setup::create_spec` (one-click
 //! defaults plus Model and Thinking) and opens the Agent's private chat.
-use super::{DialogState, default_name, harness_label, parse_models};
+use super::{DialogState, harness_label, parse_models, taken_names};
 use crate::hagency::{backend::Service, quick_setup};
 use crate::sliding_sync::{current_user_id, spawn_async_task};
-use ::hagency::native_owner::ProviderAction;
+use ::hagency::native_owner::{Command, ProviderAction};
 use ::hagency::simple_agent;
 use makepad_widgets::*;
 use serde_json::Value;
@@ -58,11 +58,12 @@ script_mod! {
 /// Opens or closes the dialog; the app shell owns its modal.
 #[derive(Clone, Debug)]
 pub enum CreateAgentAction {
+    /// Shows the dialog; one already open or creating keeps what it holds.
     Open,
-    /// Cancel, Escape or Back. A creation already running is not stopped and
-    /// keeps its request: its result still lands here (on success the
-    /// Agent's chat opens), and a later Open shows it instead of a fresh form
-    /// that could create the same Agent again.
+    /// Cancel, Escape or Back. Ignored while a creation runs: a closed `Modal`
+    /// passes no actions to its content, so the creation's result would be
+    /// lost and the dialog stay busy. It closes when the creation finishes or
+    /// fails (a few seconds; each setup step has its own time limit).
     Close,
     /// The session ended: forget the opening, a late result included.
     Discard,
@@ -71,13 +72,18 @@ pub enum CreateAgentAction {
 struct Probed { request: u64, index: usize, result: Result<Value, String> }
 #[derive(Debug)]
 struct Created { request: u64, identity: String, result: Result<Value, String> }
+/// The owner's Agents, read when the dialog opens to keep the default name free.
+#[derive(Debug)]
+struct Listed { request: u64, result: Result<Value, String> }
 static REQUEST: AtomicU64 = AtomicU64::new(1);
 fn next_request() -> u64 { REQUEST.fetch_add(1, Ordering::Relaxed) }
-/// The opening's request after a Close: a running creation keeps its own, so
-/// its result is still taken; otherwise late probe results are ignored.
-pub(super) fn request_after_close(busy: bool, request: u64) -> u64 { if busy { request } else { next_request() } }
-/// Whether an Open starts a fresh form: not while a creation still runs.
-pub(super) fn open_resets(busy: bool) -> bool { !busy }
+/// Whether Close may close the dialog: not while a creation runs (see
+/// [`CreateAgentAction::Close`]).
+pub(super) fn close_allowed(busy: bool) -> bool { !busy }
+/// Whether an Open starts a fresh form: not while a creation runs, and not
+/// when the dialog is already on screen (a second route opening it, such as
+/// the first-run check, must not wipe what the owner typed).
+pub(super) fn open_resets(busy: bool, shown: bool) -> bool { !busy && !shown }
 
 #[derive(Script, ScriptHook, Widget)]
 pub struct CreateAgentDialog {
@@ -118,6 +124,13 @@ impl CreateAgentDialog {
             if let Some(created) = action.downcast_ref::<Created>() && created.request == self.request {
                 self.finish(cx, &created.identity, &created.result);
             }
+            if let Some(listed) = action.downcast_ref::<Listed>() && listed.request == self.request
+                && let Ok(value) = &listed.result
+                && self.state.names_listed(&localpart(), taken_names(value))
+            {
+                self.view.text_input(cx, ids!(name)).set_text(cx, &self.state.name);
+                self.render_create(cx);
+            }
         }
         if self.view.button(cx, ids!(cancel)).clicked(actions) { cx.action(CreateAgentAction::Close); }
         if self.view.button(cx, ids!(create)).clicked(actions) { self.create(cx); }
@@ -127,22 +140,33 @@ impl CreateAgentDialog {
         if let Some(index) = self.view.drop_down(cx, ids!(thinking)).selected(actions) { self.state.thinking = index; }
     }
 
-    fn open(&mut self, cx: &mut Cx) {
-        if !open_resets(self.busy) {
+    fn open(&mut self, cx: &mut Cx, shown: bool) {
+        if !open_resets(self.busy, shown) {
             self.render(cx);
             return;
         }
         self.request = next_request();
         self.busy = false;
-        self.state = DialogState::new(|runtime| default_name(&localpart(), runtime));
+        self.state = DialogState::new(|runtime| super::default_name(&localpart(), runtime));
         self.view.text_input(cx, ids!(name)).set_text(cx, &self.state.name);
         self.view.drop_down(cx, ids!(thinking)).set_selected_item(cx, self.state.thinking);
         self.view.label(cx, ids!(status)).set_text(cx, "");
         match Service::for_current() {
-            Ok(service) => self.probe(service),
+            Ok(service) => {
+                self.list_names(service.clone());
+                self.probe(service);
+            }
             Err(code) => self.state.probes = [Some(Err(code.clone())), Some(Err(code))],
         }
         self.render(cx);
+    }
+    /// Read-only: the owner's Agent names, so the default name is a free one.
+    fn list_names(&self, service: Service) {
+        let request = self.request;
+        spawn_async_task(async move {
+            let result = service.execute(Command::Agents).await;
+            Cx::post_action(Listed { request, result });
+        });
     }
     /// Read-only: lists each harness's models without connecting a login.
     fn probe(&self, service: Service) {
@@ -161,9 +185,9 @@ impl CreateAgentDialog {
         self.state.harness = index;
         self.state.model = 0;
         if let (Some(before), Some(after)) = (before, self.state.runtime())
-            && self.state.name == default_name(&localpart(), &before)
+            && self.state.name == self.state.default_for(&localpart(), &before)
         {
-            self.state.name = default_name(&localpart(), &after);
+            self.state.name = self.state.default_for(&localpart(), &after);
             self.view.text_input(cx, ids!(name)).set_text(cx, &self.state.name);
         }
         self.render(cx);
@@ -198,6 +222,7 @@ impl CreateAgentDialog {
     fn render_create(&mut self, cx: &mut Cx) {
         let ready = !self.busy && self.state.spec(quick_setup::default_spec).is_ok();
         self.view.button(cx, ids!(create)).set_enabled(cx, ready);
+        self.view.button(cx, ids!(cancel)).set_enabled(cx, !self.busy);
         self.view.redraw(cx);
     }
 
@@ -256,12 +281,14 @@ impl CreateAgentDialogRef {
         let Some(mut inner) = self.borrow_mut() else { return };
         match action {
             CreateAgentAction::Open => {
-                inner.open(cx);
+                inner.open(cx, modal.is_open());
                 modal.open(cx);
             }
             CreateAgentAction::Close => {
-                inner.request = request_after_close(inner.busy, inner.request);
-                if !inner.busy { cx.stop_timer(inner.timer); }
+                if !close_allowed(inner.busy) { return; }
+                // Late probe results of this opening are ignored.
+                inner.request = next_request();
+                cx.stop_timer(inner.timer);
                 modal.close(cx);
             }
             CreateAgentAction::Discard => {

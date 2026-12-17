@@ -1738,7 +1738,7 @@ impl AppMain for App {
         }
         if back_unhandled || matches!(event, Event::KeyDown(k) if k.key_code == KeyCode::Escape) {
             if self.ui.modal(cx, ids!(create_agent_modal)).is_open() {
-                // Back and Escape close the Create agent dialog like Cancel (a running creation goes on).
+                // Back and Escape close the Create agent dialog like Cancel (not while it is creating).
                 event.back_pressed();
                 cx.action(crate::hagency::create_agent::CreateAgentAction::Close);
                 return;

@@ -3808,5 +3808,7 @@
   "Sign in to Claude Code or Codex on this Mac, then try again.": "请先在这台 Mac 上登录 Claude Code 或 Codex，然后重试。",
   "Update the Codex CLI to 0.167.0 or newer, or choose Claude.": "请将 Codex CLI 更新到 0.167.0 或更高版本，或选择 Claude。",
   "Sign in again, then retry.": "请重新登录后重试。",
-  "Try again; the Agent may already exist in your list.": "请重试；该 Agent 可能已经出现在列表中。"
+  "Try again; the Agent may already exist in your list.": "请重试；该 Agent 可能已经出现在列表中。",
+  "You already have an Agent with this name. Choose another name, or open that Agent from the Agents list.": "你已经有一个同名的 Agent。请换一个名字，或从 Agent 列表打开那个 Agent。",
+  "This Agent runs on another of your devices. To move it here, use the Agents page.": "这个 Agent 正在你的另一台设备上运行。如需迁移到本机，请到 Agent 页面操作。"
 }
