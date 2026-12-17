@@ -219,10 +219,13 @@ impl AvatarHoverCard {
             self.view.button(cx, id).reset_hover(cx);
         }
         self.populate_details(cx);
+        self.view.redraw(cx);
     }
 
     /// The server, then the role in this room:
     /// the same lines and role the right-hand profile shows.
+    /// Repaints only when the lines change: a UI Signal also accompanies GPU
+    /// work, and an open card must not keep the window repainting.
     fn populate_details(&mut self, cx: &mut Cx) {
         let Some(info) = self.target.clone() else { return };
         let route = profile_route::route_for(&info.user_id);
@@ -230,8 +233,12 @@ impl AvatarHoverCard {
         let state = member_summary::lookup(cx, &info.user_id, &info.room_id, true);
         let role = member_summary::standing_lines(&state).1;
         if !role.is_empty() { lines.push(role.into_owned()); }
-        self.view.label(cx, ids!(card_details)).set_text(cx, &lines.join("\n"));
-        self.view.redraw(cx);
+        let text = lines.join("\n");
+        let details = self.view.label(cx, ids!(card_details));
+        if details.text() != text {
+            details.set_text(cx, &text);
+            self.view.redraw(cx);
+        }
     }
 
     fn handle_buttons(&mut self, cx: &mut Cx, actions: &Actions) {
