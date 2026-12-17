@@ -118,12 +118,29 @@ impl PublisherKeys {
 }
 
 impl SignatureVerifier for PublisherKeys {
+    fn verify_github(
+        &self,
+        identity: &octosense_app_contract::GithubPublisher,
+        signed_bytes: &[u8],
+    ) -> Result<(), String> {
+        super::github_publisher::verify(identity, signed_bytes)
+    }
+
     fn verify(&self, key_id: &str, signature_hex: &str, signed_bytes: &[u8]) -> Result<(), String> {
         let (_, public) = self
             .keys
             .iter()
             .find(|(id, _)| id == key_id)
             .ok_or_else(|| format!("publisher key {key_id:?} is not registered with this hub"))?;
+        if self
+            .keys
+            .iter()
+            .any(|(id, candidate)| id == key_id && !candidate.eq_ignore_ascii_case(public))
+        {
+            return Err(format!(
+                "conflicting public keys for publisher key {key_id:?}"
+            ));
+        }
         verifying_key(public)?
             .verify(signed_bytes, &signature(signature_hex)?)
             .map_err(|_| format!("the signature from key {key_id:?} does not match the manifest"))
@@ -132,6 +149,11 @@ impl SignatureVerifier for PublisherKeys {
 
 /// Sign a manifest as a publisher would, for tests.
 pub fn sign_manifest(key: &HubKey, manifest: &mut AppManifest, key_id: &str) -> Result<(), String> {
+    if manifest.integrity.github.is_some() {
+        return Err(
+            "GitHub publisher manifests use an attestation, not a developer signing key".into(),
+        );
+    }
     manifest.integrity.signature = None;
     let bytes = manifest.signing_bytes()?;
     manifest.integrity.signature = Some(octosense_app_contract::Signature::new(

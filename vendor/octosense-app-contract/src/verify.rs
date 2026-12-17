@@ -7,13 +7,22 @@
 //! one of those rather than invent a third. Until then a host that sets
 //! `require_signature` and installs no verifier admits nothing, which is the
 //! safe direction to be wrong in.
-use crate::manifest::AppManifest;
+use crate::manifest::{AppManifest, GithubPublisher};
 
 /// Verifies a detached signature over the canonical manifest bytes.
 pub trait SignatureVerifier {
     /// `key_id` names the key as the host knows it. Return an error with a
     /// reason; returning `Ok(())` admits the bundle.
     fn verify(&self, key_id: &str, signature_hex: &str, signed_bytes: &[u8]) -> Result<(), String>;
+
+    /// Verifies GitHub Actions provenance over the canonical manifest bytes.
+    /// Default refuses so an embedder without a keyless verifier fails closed.
+    fn verify_github(&self, identity: &GithubPublisher, _signed_bytes: &[u8]) -> Result<(), String> {
+        Err(format!(
+            "no GitHub publisher verifier is installed, so provenance for {:?} cannot be checked",
+            identity.repository
+        ))
+    }
 }
 
 /// The default: refuses every signature. A host without a real verifier can
@@ -30,6 +39,30 @@ impl SignatureVerifier for RefuseAllSignatures {
 /// Hex blake3 of the bundle bytes, as the manifest records it.
 pub fn bundle_digest(bundle: &[u8]) -> String {
     blake3::hash(bundle).to_hex().to_string()
+}
+
+/// Verify a manifest's signature or GitHub publisher provenance.
+///
+/// If `integrity.github` is present, its attestation must be present and
+/// verified by `verifier.verify_github`: it can never silently fall back to
+/// unsigned admission or legacy signing.
+pub fn verify_manifest(manifest: &AppManifest, verifier: &dyn SignatureVerifier) -> Result<(), String> {
+    manifest.check_requires()?;
+    if let Some(github) = &manifest.integrity.github {
+        if github.attestation.is_none() {
+            return Err(format!(
+                "GitHub publisher attestation is missing: app {} version {}",
+                manifest.id, manifest.version
+            ));
+        }
+        let signed = manifest.signing_bytes()?;
+        verifier.verify_github(github, &signed)?;
+    }
+    if let Some(signature) = &manifest.integrity.signature {
+        let signed = manifest.signing_bytes()?;
+        verifier.verify(&signature.key_id, &signature.value, &signed)?;
+    }
+    Ok(())
 }
 
 /// Check a manifest against the bundle it describes, and its signature if it
@@ -52,9 +85,5 @@ pub fn admit_digest(manifest: &AppManifest, digest: &str, verifier: &dyn Signatu
             manifest.id, manifest.version
         ));
     }
-    if let Some(signature) = &manifest.integrity.signature {
-        let signed = manifest.signing_bytes()?;
-        verifier.verify(&signature.key_id, &signature.value, &signed)?;
-    }
-    Ok(())
+    verify_manifest(manifest, verifier)
 }

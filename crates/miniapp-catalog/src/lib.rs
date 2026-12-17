@@ -18,16 +18,34 @@ pub const HUB_ANCHOR: &str = "6000284a069ba7cada2925094074e8e0baae07e25d1b7fc31f
 pub const ARTICLE_ID: &str = "rinx.article-editor";
 const MAX_BYTES: usize = 8 * 1024 * 1024;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Channel {
+    LegacyEd25519,
+    GithubV2,
+}
+
+impl Channel {
+    fn cache_file(self) -> &'static str {
+        match self {
+            Self::LegacyEd25519 => "catalog.json",
+            Self::GithubV2 => "catalog-v2.json",
+        }
+    }
+}
+
 #[derive(Clone)]
 pub enum Source {
     Remote(String),
     Directory(PathBuf),
 }
 impl Source {
-    fn catalog(&self) -> Result<String, String> {
-        match self {
-            Self::Remote(base) => hub::Remote::new(base).catalog(),
-            Self::Directory(root) => fs::read_to_string(root.join("catalog.json")).map_err(err),
+    fn catalog(&self, channel: Channel) -> Result<String, String> {
+        match (self, channel) {
+            (Self::Remote(base), Channel::LegacyEd25519) => hub::Remote::new(base).catalog(),
+            (Self::Remote(base), Channel::GithubV2) => hub::Remote::new(base).github_catalog(),
+            (Self::Directory(root), _) => {
+                fs::read_to_string(root.join(channel.cache_file())).map_err(err)
+            }
         }
     }
     fn pack(&self, artifact: &str) -> Result<hub::Pack, String> {
@@ -111,7 +129,11 @@ impl VerifiedBundle {
         {
             return Err("Installed manifest differs from the verified catalog".into());
         }
-        let keys = hub::PublisherKeys::new().with(&self.publisher, &self.publisher_key);
+        let keys = if self.publisher_key.is_empty() {
+            hub::PublisherKeys::new()
+        } else {
+            hub::PublisherKeys::new().with(&self.publisher, &self.publisher_key)
+        };
         octosense_app_contract::admit_digest(
             &local,
             &octosense_app_contract::digest_dir(root)?,
@@ -169,6 +191,15 @@ pub fn compatible(
             "This app requires a Hub agent profile; Rinx provides explicit Octos services".into(),
         );
     }
+    for feature in &manifest.requires {
+        if feature != "publisher-github-v1" {
+            return Err(format!("Rinx does not yet support the {feature} feature"));
+        }
+    }
+    if !manifest.components.is_empty() {
+        return Err("Rinx does not yet support shared WebAssembly components".into());
+    }
+    manifest.check_host_apis(&std::collections::BTreeMap::new())?;
     if let Some(entry) = entry
         && let Some(about) = entry.about()?
         && !about.platforms.iter().any(|p| p == platform)
@@ -194,7 +225,7 @@ struct History {
 pub struct Client {
     root: PathBuf,
     source: Source,
-    anchor: String,
+    channel: Channel,
     platform: String,
     store: Store,
     history: History,
@@ -204,19 +235,29 @@ pub struct Client {
 }
 impl Client {
     pub fn production(root: PathBuf, platform: &str) -> Result<Self, String> {
-        Self::new(
-            root,
-            Source::Remote(HUB_URL.into()),
-            HUB_ANCHOR.into(),
-            platform,
-        )
+        Self::new_github(root, Source::Remote(HUB_URL.into()), platform)
     }
-    /// One serial worker owns a library; a file lock excludes other processes.
+    /// Legacy Ed25519 catalog channel (`catalog.json`), retained for tests.
     pub fn new(
         root: PathBuf,
         source: Source,
         anchor: String,
         platform: &str,
+    ) -> Result<Self, String> {
+        Self::open_channel(root, source, anchor, platform, Channel::LegacyEd25519)
+    }
+    /// GitHub-attested v2 catalog channel (`catalog-v2.json`). Strictly
+    /// isolated from legacy `catalog.json` caches and never falls back.
+    pub fn new_github(root: PathBuf, source: Source, platform: &str) -> Result<Self, String> {
+        Self::open_channel(root, source, String::new(), platform, Channel::GithubV2)
+    }
+    /// One serial worker owns a library; a file lock excludes other processes.
+    fn open_channel(
+        root: PathBuf,
+        source: Source,
+        anchor: String,
+        platform: &str,
+        channel: Channel,
     ) -> Result<Self, String> {
         fs::create_dir_all(&root).map_err(err)?;
         let lock = fs::OpenOptions::new()
@@ -233,18 +274,19 @@ impl Client {
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
+        let store = Self::make_store(&anchor, &root, channel);
         let mut client = Self {
-            store: Store::new(&anchor, &root, HostLimits::default()),
+            store,
             root,
             source,
-            anchor,
+            channel,
             platform: platform.into(),
             history,
             warning: None,
             durable: true,
             _lock: lock,
         };
-        match fs::read_to_string(client.root.join("catalog.json")) {
+        match fs::read_to_string(client.cache_path()) {
             Ok(json) => {
                 if let Err(error) = client.accept(&json) {
                     client.warning = Some(error);
@@ -255,27 +297,28 @@ impl Client {
         }
         Ok(client)
     }
-    fn accept(&mut self, json: &str) -> Result<(), String> {
-        let mut next = Store::new(&self.anchor, &self.root, HostLimits::default());
-        if let Some(old) = self.store.catalog_json() {
-            next.accept_catalog(old)?;
+    fn make_store(anchor: &str, root: &Path, channel: Channel) -> Store {
+        let store = Store::new(anchor, root, HostLimits::default());
+        match channel {
+            Channel::LegacyEd25519 => store,
+            Channel::GithubV2 => store.with_github_catalog(),
         }
+    }
+    fn cache_path(&self) -> PathBuf {
+        self.root.join(self.channel.cache_file())
+    }
+    fn accept(&mut self, json: &str) -> Result<(), String> {
+        let mut next = self.store.clone();
         next.accept_catalog(json)?;
         let catalog = next.catalog().unwrap();
         for entry in &catalog.entries {
             valid_id(entry.app_id())?;
             relative(&entry.artifact)?;
         }
-        if let Some(old) = self.store.catalog()
-            && catalog.sequence == old.sequence
-            && next.catalog_signing_bytes() != self.store.catalog_signing_bytes()
-        {
-            return Err("The Hub changed an existing catalog sequence".into());
-        }
         // Keep a verified withdrawal in memory even if disk persistence fails.
         self.store = next;
         self.durable = false;
-        atomic_write(&self.root.join("catalog.json"), json.as_bytes())?;
+        atomic_write(&self.cache_path(), json.as_bytes())?;
         self.durable = true;
         Ok(())
     }
@@ -286,7 +329,7 @@ impl Client {
         self.snapshot()
     }
     fn refresh_required(&mut self) -> Result<(), String> {
-        let json = self.source.catalog()?;
+        let json = self.source.catalog(self.channel)?;
         self.accept(&json)
     }
     pub fn snapshot(&self) -> Snapshot {
@@ -429,14 +472,10 @@ impl Client {
             publisher_key: entry.publisher_key.clone(),
         };
         verified.verify(&staged)?;
-        // The shared installer writes into an isolated staging root. A failed
-        // validation/copy must never delete the last working installed version.
-        let mut prepared = Store::new(
-            &self.anchor,
-            &work.0.join("verified"),
-            HostLimits::default(),
-        );
-        prepared.accept_catalog(self.store.catalog_json().unwrap())?;
+        // The shared installer writes into an isolated staging root while
+        // preserving the verified catalog and trust mode. A failed validation
+        // or copy must never delete the last working installed version.
+        let prepared = self.store.for_install_root(&work.0.join("verified"));
         prepared.install_staged(
             &consent.id,
             &staged,

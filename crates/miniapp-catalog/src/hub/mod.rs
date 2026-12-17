@@ -21,15 +21,21 @@
 //! entry carrying fields this build does not display (a newer listing, a
 //! newer optional manifest field) still verifies; anything this build
 //! cannot read is then refused or shown as unavailable, never widened.
+pub mod github_catalog;
+pub mod github_publisher;
 mod index;
 mod pack;
+pub mod publishers;
 mod remote;
 mod signing;
 mod store;
 mod words;
 
+pub use github_catalog::VerifiedCatalog;
+pub use github_publisher::GithubBinding;
 pub use index::{About, AboutPublisher, Catalog, Entry, Source, Status, WorkingKey, CATALOG_SCHEMA};
 pub use pack::{pack_dir, unpack, Pack, PACK_SCHEMA};
+pub use publishers::CatalogPublishers;
 pub use remote::{today, Remote};
 pub use signing::{sign_manifest, verify_catalog, HubKey, PublisherKeys};
 pub use store::{days_between, Availability, Listing, Store, CATALOG_FRESHNESS_DAYS};

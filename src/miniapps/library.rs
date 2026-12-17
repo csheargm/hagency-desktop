@@ -63,6 +63,9 @@ fn translate_catalog_text_in(language: crate::i18n::Language, text: &str) -> Str
         "Palpo administration mini-apps are no longer supported" => {
             return tr("Palpo administration mini-apps are no longer supported");
         }
+        "Rinx does not yet support shared WebAssembly components" => {
+            return tr("Rinx does not yet support shared WebAssembly components");
+        }
         _ => {}
     }
     if let Some(detail) =
@@ -93,6 +96,56 @@ fn translate_catalog_text_in(language: crate::i18n::Language, text: &str) -> Str
             language,
             "Rinx does not yet provide the {capability} service",
             &[("capability", capability.to_owned())],
+        );
+    }
+    if let Some(rest) = text.strip_prefix("Rinx does not yet support the ")
+        && let Some(feature) = rest.strip_suffix(" feature")
+    {
+        return crate::i18n::format_in(
+            language,
+            "Rinx does not yet support the {feature} feature",
+            &[("feature", feature.to_owned())],
+        );
+    }
+    if let Some(apis) = text.strip_prefix("this host does not implement required APIs: ") {
+        return crate::i18n::format_in(
+            language,
+            "This host does not implement required APIs: {apis}",
+            &[("apis", apis.to_owned())],
+        );
+    }
+    if let Some(rest) = text.strip_prefix("app ")
+        && let Some((id, method)) = rest.split_once(" needs a host implementing ")
+    {
+        return crate::i18n::format_in(
+            language,
+            "App {id} needs a host implementing {method}",
+            &[("id", id.to_owned()), ("method", method.to_owned())],
+        );
+    }
+    if let Some(hosts) = text.strip_prefix("Reach only: ") {
+        return crate::i18n::format_in(
+            language,
+            "Reach only: {hosts}",
+            &[("hosts", hosts.to_owned())],
+        );
+    }
+    if let Some(components) = text.strip_prefix(
+        "Runs shared components App Hub reviewed, with only this app's permissions: ",
+    ) {
+        return crate::i18n::format_in(
+            language,
+            "Runs shared components App Hub reviewed, with only this app's permissions: {components}",
+            &[("components", components.to_owned())],
+        );
+    }
+    if let Some(rest) = text.strip_prefix("Run an assistant for this app (")
+        && let Some(tools) = rest.strip_suffix("), inside this app's own data only")
+    {
+        return crate::i18n::format_in(
+            language,
+            "Run an assistant for this app ({tools}), inside this app's own data only",
+            &[("tools", tools.to_owned())],
         );
     }
     if let Some(rest) = text.strip_prefix("the catalog is ")
@@ -669,10 +722,10 @@ impl Widget for MiniAppLibrary {
                 cx,
                 &format!("{} · {}\n{}", app.publisher, app.version, app.repository),
             );
-            let permissions_text: Vec<&str> = app
+            let permissions_text: Vec<String> = app
                 .permissions
                 .iter()
-                .map(|p| crate::i18n::tr(p))
+                .map(|p| translate_catalog_text(p))
                 .collect();
             self.view.label(cx, ids!(details.permissions)).set_text(
                 cx,
@@ -1021,6 +1074,26 @@ mod tests {
         assert_eq!(
             crate::i18n::text_for(zh, "Built in"),
             "内置"
+        );
+        assert_eq!(
+            translate_catalog_text_in(zh, "Rinx does not yet support the wasm-components-v1 feature"),
+            "Rinx 暂不支持 wasm-components-v1 特性"
+        );
+        assert_eq!(
+            translate_catalog_text_in(zh, "Rinx does not yet support shared WebAssembly components"),
+            "Rinx 暂不支持共享 WebAssembly 组件"
+        );
+        assert_eq!(
+            translate_catalog_text_in(zh, "Reach only: api.open-meteo.com"),
+            "仅可访问网络主机：api.open-meteo.com"
+        );
+        assert_eq!(
+            translate_catalog_text_in(zh, "Draw its screens, and nothing else"),
+            "仅绘制自身界面，无其他权限"
+        );
+        assert_eq!(
+            translate_catalog_text_in(zh, "Keep its own data on this device"),
+            "在此设备上保存应用自身数据"
         );
     }
 

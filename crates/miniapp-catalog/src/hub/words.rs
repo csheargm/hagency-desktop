@@ -9,7 +9,9 @@ pub fn permissions(manifest: &AppManifest) -> Vec<String> {
     let mut lines = Vec::new();
     for capability in &manifest.capabilities {
         lines.push(match capability.as_str() {
+            "runtime" => "Read descriptions of APIs this device implements".to_string(),
             "storage" => "Keep its own data on this device".to_string(),
+            "files" => "Import or export files and photos you choose, and open the system sharing chooser".to_string(),
             "net" if manifest.network.hosts.is_empty() => "Reach the network: nothing listed".to_string(),
             "net" => format!("Reach only: {}", manifest.network.hosts.join(", ")),
             "prompt" => "Ask you questions".to_string(),
@@ -20,14 +22,36 @@ pub fn permissions(manifest: &AppManifest) -> Vec<String> {
             "images" => "Show pictures from any website".to_string(),
             "web" => "Open web pages in a browser view".to_string(),
             "microphone" => "Use the microphone".to_string(),
+            "audio" => "Play its own audio files while the app is active".to_string(),
             "library" => "Save to your photo library, where other apps can see it".to_string(),
             "mail" => "Read and send mail from accounts you sign in to on the device".to_string(),
+            "auth" => "Connect accounts you approve on the device, without seeing your passwords or tokens".to_string(),
+            "github" => "Read GitHub repositories and submit reviewed commits through your GitHub account".to_string(),
+            "gcalendar" => "Read and manage events through your Google Calendar account".to_string(),
+            "gmail" => "Read and send mail through your Gmail account".to_string(),
+            "calendar" => "Read and manage local events through the device's Calendar service".to_string(),
+            "device_calendar" => "Read and manage events in calendars you choose on this device".to_string(),
             "llm" => "Manage the assistant's AI providers, whose keys stay with the device".to_string(),
             "news" => "Read news the device collects from its feeds and topics".to_string(),
+            "photos" => "Read Photos's own library and publish collections".to_string(),
+            "youtube" => "Search YouTube and manage music recommendations".to_string(),
             "glance" => "Show cards on your glance screen".to_string(),
             "model" => "Send what you give it to the AI provider you configured, within a daily budget".to_string(),
             "research" => "Search the web".to_string(),
             "crawl" => "Crawl websites, which reaches more than searching".to_string(),
+            "wasm" => "Run its own sandboxed functions on this device; they reach only what the app itself may".to_string(),
+            "sheet" => "Use the device's spreadsheet engine on its own files".to_string(),
+            "photo" => "Use the device's image-editing engine on its own files".to_string(),
+            "word" => "Use the device's document engine on its own files".to_string(),
+            "deck" => "Use the device's presentation engine on its own files".to_string(),
+            "cad" => "Use the device's CAD engine on its own files".to_string(),
+            "light" => "Use the device's raw-photo engine on its own files".to_string(),
+            "sound" => "Use the device's audio-editing engine on its own files".to_string(),
+            "design" => "Use the device's page-layout engine on its own files".to_string(),
+            "film" => "Use the device's video-editing engine on its own files".to_string(),
+            "effect" => "Use the device's motion-graphics engine on its own files".to_string(),
+            "vector" => "Use the device's vector-drawing engine on its own files".to_string(),
+            "pdf" => "Use the device's PDF engine on its own files".to_string(),
             other => match service_words(other) {
                 Some(words) => words.to_string(),
                 None => format!("Use {other}"),
@@ -48,6 +72,17 @@ pub fn permissions(manifest: &AppManifest) -> Vec<String> {
                 lines.push(words.to_string());
             }
         }
+    }
+    if !manifest.components.is_empty() {
+        let pinned: Vec<String> = manifest
+            .components
+            .iter()
+            .map(|c| format!("{} {}", c.id, c.version))
+            .collect();
+        lines.push(format!(
+            "Runs shared components App Hub reviewed, with only this app's permissions: {}",
+            pinned.join(", ")
+        ));
     }
     if lines.is_empty() {
         lines.push("Draw its screens, and nothing else".to_string());

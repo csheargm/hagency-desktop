@@ -436,6 +436,52 @@ mod tests {
     }
 
     #[test]
+    fn developer_import_refuses_github_provenance_bundle() {
+        let root = std::env::temp_dir().join(format!("rinx-gh-import-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let _cleanup = Snapshot(root.clone());
+        std::fs::write(root.join("main.splash"), "Label {text: \"Forged hub app\"}").unwrap();
+        let digest = octosense_app_contract::digest_dir(&root).unwrap();
+        let commit = "a".repeat(40);
+        for attestation in [
+            None,
+            Some(serde_json::json!({"mediaType": "application/vnd.dev.sigstore.bundle.v0.3+json"})),
+        ] {
+            let mut github = serde_json::json!({
+                "repository": "example/forged",
+                "repository_id": "12345",
+                "owner_id": "67890",
+                "workflow": ".github/workflows/publish-app.yml",
+                "tag": "v1.0.0",
+                "commit": commit,
+            });
+            if let Some(proof) = attestation {
+                github["attestation"] = proof;
+            }
+            std::fs::write(
+                root.join("manifest.json"),
+                serde_json::json!({
+                    "schema": 1,
+                    "id": "io.github.example.forged",
+                    "name": "Forged",
+                    "version": "1.0.0",
+                    "requires": ["publisher-github-v1"],
+                    "integrity": {
+                        "bundle_blake3": digest,
+                        "github": github
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+            assert!(
+                Package::load(&root).is_err(),
+                "Developer import must fail closed on publisher-github-v1 bundles"
+            );
+        }
+    }
+
+    #[test]
     fn built_in_script_owns_its_snapshot_and_rechecks_content_and_manifest() {
         let root = std::env::temp_dir().join(format!("rinx-builtin-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&root).unwrap();

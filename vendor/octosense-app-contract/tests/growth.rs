@@ -15,8 +15,24 @@ fn manifest_with(body: &str) -> String {
 #[test]
 fn palpo_extension_preserves_schema_and_declares_its_host_feature() {
     assert_eq!(SCHEMA, 1);
-    assert_eq!(SCHEMA_MINOR, 0);
-    assert_eq!(KNOWN_FEATURES, &["hagency-management-v1", "palpo-admin-v1", "palpo-account-navigation-v1", "palpo-agent-navigation-v1", "palpo-actions-room-v1", "palpo-project-room-picker-v1"]);
+    assert_eq!(SCHEMA_MINOR, 1);
+    assert_eq!(
+        KNOWN_FEATURES,
+        &[
+            "hagency-management-v1",
+            "palpo-admin-v1",
+            "palpo-account-navigation-v1",
+            "palpo-agent-navigation-v1",
+            "palpo-actions-room-v1",
+            "palpo-project-room-picker-v1",
+            "host-api-v1",
+            "backend-api-v1",
+            "script-tools-v1",
+            "publisher-github-v1",
+            "wasm-components-v1",
+            "wasm-shared-components-v1",
+        ]
+    );
 }
 
 #[test]
@@ -94,7 +110,7 @@ fn the_new_fields_do_not_change_an_older_manifests_signing_bytes() {
 
 #[test]
 fn a_newer_minor_ignores_an_unknown_optional_field_and_reports_it() {
-    let manifest = parse(&manifest_with(r#""schema_minor":1,"capabilities":["storage"],"theme_color":"slate""#)).unwrap();
+    let manifest = parse(&manifest_with(r#""schema_minor":2,"capabilities":["storage"],"theme_color":"slate""#)).unwrap();
     assert_eq!(manifest.ignored_fields(), ["theme_color"]);
     assert_eq!(manifest.capabilities, ["storage"]);
     let limits = HostLimits::default().with_require_signature(false);
@@ -152,20 +168,63 @@ fn a_newer_minor_ignores_unknown_fields_at_every_level() {
 fn a_newer_minor_still_refuses_what_it_knows_to_be_wrong() {
     // Ignoring is for unknown fields only: a known field with a bad value,
     // a foreign schema and the old research shape are refused as before.
-    let err = parse(&manifest_with(r#""schema_minor":1,"storage":{"agent_workspace":"everything"}"#)).unwrap_err();
+    let err = parse(&manifest_with(r#""schema_minor":2,"storage":{"agent_workspace":"everything"}"#)).unwrap_err();
     assert!(err.contains("manifest is not valid"), "{err}");
-    let err = parse(&manifest_with(r#""schema_minor":1,"x":1"#).replace(r#""schema":1"#, r#""schema":2"#)).unwrap_err();
+    let err = parse(&manifest_with(r#""schema_minor":2,"x":1"#).replace(r#""schema":1"#, r#""schema":2"#)).unwrap_err();
     assert!(err.contains("manifest is not valid"), "{err}");
-    let err = parse(&manifest_with(r#""schema_minor":1,"capabilities":["research"],"research":{"languages":["en"]}"#)).unwrap_err();
+    let err = parse(&manifest_with(r#""schema_minor":2,"capabilities":["research"],"research":{"languages":["en"]}"#)).unwrap_err();
     assert!(err.contains("old toolbox shape"), "{err}");
 }
 
 #[test]
 fn a_newer_manifest_signs_with_the_fields_it_was_signed_with() {
-    let manifest = parse(&manifest_with(r#""schema_minor":1,"theme_color":"blue","network":{"hosts":[],"retry":2}"#)).unwrap();
+    let manifest = parse(&manifest_with(r#""schema_minor":2,"theme_color":"blue","network":{"hosts":[],"retry":2}"#)).unwrap();
     let bytes = String::from_utf8(manifest.signing_bytes().unwrap()).unwrap();
     assert!(bytes.contains(r#""theme_color":"blue""#), "{bytes}");
     assert!(bytes.contains(r#""network":{"hosts":[],"retry":2}"#), "{bytes}");
+}
+
+#[test]
+fn window_hint_requires_schema_minor_1_and_bounded_dimensions() {
+    assert!(parse(&manifest_with(r#""window":{"width":1200,"height":800}"#)).is_err());
+    let ok = parse(&manifest_with(r#""schema_minor":1,"window":{"width":1200,"height":800}"#)).unwrap();
+    assert_eq!(ok.window, Some(WindowHint::new(1200, 800)));
+    assert!(parse(&manifest_with(r#""schema_minor":1,"window":[1200,800]"#)).is_err());
+    assert!(parse(&manifest_with(r#""schema_minor":1,"window":{"width":100,"height":800}"#)).is_err());
+}
+
+#[test]
+fn github_publisher_requires_feature_and_fails_closed_without_verifier_or_attestation() {
+    let commit = "a".repeat(40);
+    let github_json = format!(
+        r#""integrity":{{"bundle_blake3":"00","github":{{"repository":"example/app","repository_id":"123","owner_id":"456","workflow":".github/workflows/publish-app.yml","tag":"v1.0.0","commit":"{commit}"}}}}"#
+    );
+    let missing_feature = format!(
+        r#"{{"schema":1,"id":"forecast","version":"1.0.0","name":"Forecast",{github_json}}}"#
+    );
+    assert!(parse(&missing_feature).is_err());
+    let without_attestation = format!(
+        r#"{{"schema":1,"id":"forecast","version":"1.0.0","name":"Forecast","requires":["publisher-github-v1"],{github_json}}}"#
+    );
+    let parsed = parse(&without_attestation).unwrap();
+    assert!(verify_manifest(&parsed, &RefuseAllSignatures).unwrap_err().contains("attestation is missing"));
+    assert!(admit_digest(&parsed, "00", &RefuseAllSignatures).is_err());
+    assert!(resolve(&parsed, &HostLimits::default()).is_err());
+    let with_attestation = format!(
+        r#"{{"schema":1,"id":"forecast","version":"1.0.0","name":"Forecast","requires":["publisher-github-v1"],"integrity":{{"bundle_blake3":"00","github":{{"repository":"example/app","repository_id":"123","owner_id":"456","workflow":".github/workflows/publish-app.yml","tag":"v1.0.0","commit":"{commit}","attestation":{{"mediaType":"application/vnd.dev.sigstore.bundle.v0.3+json"}}}}}}}}"#
+    );
+    let attested = parse(&with_attestation).unwrap();
+    assert_eq!(parsed.signing_bytes().unwrap(), attested.signing_bytes().unwrap());
+    assert!(verify_manifest(&attested, &RefuseAllSignatures).is_err());
+    assert!(admit_digest(&attested, "00", &RefuseAllSignatures).is_err());
+}
+
+#[test]
+fn reserved_host_file_ids_are_refused_case_insensitively() {
+    for id in ["catalog.json", "catalog-v2.json", "CATALOG-V2.LOCK"] {
+        assert!(check_reserved_id(id).is_err(), "{id}");
+    }
+    assert!(check_reserved_id("org.example.json").is_ok());
 }
 
 #[test]
