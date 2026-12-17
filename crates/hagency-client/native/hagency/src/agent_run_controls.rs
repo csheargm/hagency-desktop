@@ -111,6 +111,11 @@ pub struct Progress {
 }
 /// Longest step text a card carries.
 pub const MAX_STEP_BYTES: usize = 256;
+impl Progress {
+    fn is_valid(&self) -> bool {
+        self.step.len() <= MAX_STEP_BYTES && !self.step.chars().any(char::is_control)
+    }
+}
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Envelope {
@@ -228,9 +233,7 @@ impl Card {
                 .preview
                 .chars()
                 .any(|c| c.is_control() && !matches!(c, '\n' | '\t' | '\r'))
-            || self.progress.as_ref().is_some_and(|p| {
-                p.step.len() > MAX_STEP_BYTES || p.step.chars().any(char::is_control)
-            })
+            || self.progress.as_ref().is_some_and(|p| !p.is_valid())
             || self.action_receipts.len() > MAX_ACTION_RECEIPTS
             || serde_json::to_vec(self).map_or(true, |bytes| bytes.len() > MAX_CARD_BYTES)
             || self
@@ -282,8 +285,11 @@ impl Card {
             return None;
         }
         let mut card: Self = serde_json::from_value(content[MSGTYPE].clone()).ok()?;
-        // Presentation only: a malformed progress is dropped, not the card.
-        card.progress = content.get(PROGRESS_KEY).and_then(|p| serde_json::from_value(p.clone()).ok());
+        // Presentation only: a malformed or oversized progress is dropped, not the card.
+        card.progress = content
+            .get(PROGRESS_KEY)
+            .and_then(|p| serde_json::from_value::<Progress>(p.clone()).ok())
+            .filter(Progress::is_valid);
         card.validate().ok()?;
         Some(card)
     }
@@ -419,6 +425,9 @@ pub(crate) mod tests {
         let edit = card.edit_content("$card:x").unwrap();
         assert_eq!(edit[PROGRESS_KEY]["steps"], 3);
         assert_eq!(edit["m.new_content"][PROGRESS_KEY]["steps"], 3);
+        let mut oversized = content.clone();
+        oversized[PROGRESS_KEY]["step"] = json!("x".repeat(MAX_STEP_BYTES + 1));
+        assert_eq!(Card::from_content(&oversized).unwrap().progress, None);
     }
     #[test]
     fn receipt_history_keeps_card_edits_within_the_wire_budget() {

@@ -19,13 +19,19 @@ fn short(text: &str) -> String {
     out.push('…');
     out
 }
-/// The last two path components; Hagency's own folders mean nothing to people.
+/// The last two path components; Hagency's own folders and local home
+/// directory usernames mean nothing to room readers.
 fn file(path: &str) -> String {
+    let normalized = super::redact_home_paths(path);
     let internal = |part: &&str| {
         ["binding_", "owner_", "agt_", ".hagency"].iter().any(|p| part.starts_with(p))
     };
-    let parts: Vec<&str> =
-        path.trim_end_matches('/').rsplit('/').take_while(|p| !internal(p)).take(2).collect();
+    let parts: Vec<&str> = normalized
+        .trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .take_while(|p| !internal(p))
+        .take(2)
+        .collect();
     short(&parts.into_iter().rev().collect::<Vec<_>>().join("/"))
 }
 /// Shell wrappers Codex puts around a command (`bash -lc '…'`).
@@ -128,5 +134,20 @@ mod tests {
         let grep = claude_tool_step("Grep", &json!({"pattern": "ghp_abcdefghijklmnopqrstu"}));
         assert!(!grep.contains("ghp_"), "{grep}");
         assert!(command_step(&format!("echo {}", "word ".repeat(100))).chars().count() <= MAX_STEP_DETAIL_CHARS + 8);
+    }
+    #[test]
+    fn steps_generalize_local_home_directories() {
+        assert_eq!(
+            claude_tool_step("Read", &json!({"file_path": "/Users/alice/notes.md"})),
+            "reading ~/notes.md"
+        );
+        assert_eq!(
+            claude_tool_step("Edit", &json!({"file_path": r"C:\Users\carol\notes.md"})),
+            "editing ~/notes.md"
+        );
+        assert_eq!(
+            claude_tool_step("Bash", &json!({"command": "cat /home/bob/repo/README.md"})),
+            "running cat ~/repo/README.md"
+        );
     }
 }

@@ -65,7 +65,23 @@ fn common_safe_commands_read_unchanged() {
     for text in ["mkdir -p src/bin", "cargo test -p hagency-progress", "ls -la && echo hello world",
         "npm run build | tee out.log", "sudo apt-get install -y graphviz", "git checkout -b fix/redact",
         "git checkout release-2026-11-15-hotfix", "git push fork integration/demo-2026-11-14",
-        "cat crates/hagency-client/native/hagency-progress/src/step.rs"] {
+        "cat crates/hagency-client/native/hagency-progress/src/step.rs",
+        "curl https://example.com/users/alice/profile",
+        "curl https://example.com/home/bob/index.html"] {
         assert_eq!(redact(text), text);
     }
+}
+
+#[test]
+fn local_home_directory_prefixes_are_generalized_to_tilde() {
+    assert_eq!(redact("cat /Users/alice/Projects/app/src/main.rs"), "cat ~/Projects/app/src/main.rs");
+    assert_eq!(redact("python3 /home/bob/work/run.py"), "python3 ~/work/run.py");
+    assert_eq!(redact(r"type C:\Users\carol\app\config.toml"), r"type ~/app\config.toml");
+    assert_eq!(redact("cat C:/Users/carol/app/config.toml"), "cat ~/app/config.toml");
+    assert_eq!(redact("rg foo \"/Users/alice/my dir/file.rs\""), "rg foo \"~/my dir/file.rs\"");
+    assert_eq!(redact("env DIR=/home/bob/repo --cwd=/Users/alice"), "env DIR=~/repo --cwd=~");
+    assert_eq!(redact("sh -c \"cat /Users/alice/notes.md\""), "sh -c \"cat ~/notes.md\"");
+    assert_eq!(redact("open file:///Users/alice/report.html"), "open file://~/report.html");
+    assert_eq!(redact("cat /Users/alice/文档/说明.md"), "cat ~/文档/说明.md");
+    assert_eq!(redact(r"type C:\中文\文档.txt"), r"type C:\中文\文档.txt");
 }

@@ -211,8 +211,85 @@ fn words(text: &str) -> Vec<String> {
     out
 }
 
-/// The text with every secret replaced by [`REDACTED`]; whitespace between
-/// words is folded. A secret flag or header hides its whole (quoted) value.
+/// True when `before` ends at a path-start boundary (not inside a URL path).
+fn is_home_path_boundary(before: &str) -> bool {
+    match before.chars().next_back() {
+        None => true,
+        Some(c)
+            if c.is_whitespace()
+                || matches!(c, '\'' | '"' | '`' | '=' | ':' | ';' | ',' | '(' | '[' | '{') =>
+        {
+            true
+        }
+        Some('/') => before.ends_with("file://"),
+        _ => false,
+    }
+}
+
+/// Match a macOS (`/Users/`), Linux (`/home/`), or Windows (`C:\Users\` / `C:/Users/`)
+/// home-directory prefix at the start of `rest`, returning its byte length.
+fn home_prefix_len(rest: &str) -> Option<usize> {
+    if rest.starts_with("/Users/") {
+        return Some("/Users/".len());
+    }
+    if rest.starts_with("/home/") {
+        return Some("/home/".len());
+    }
+    let bytes = rest.as_bytes();
+    if bytes.len() >= 9
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+        && bytes[3..8].eq_ignore_ascii_case(b"users")
+        && matches!(bytes[8], b'\\' | b'/')
+    {
+        return Some(9);
+    }
+    None
+}
+
+/// Replace local absolute home-directory prefixes (`/Users/<name>/`,
+/// `/home/<name>/`, `C:\Users\<name>\`, `C:/Users/<name>/`) with `~/` (or `~`
+/// when no subpath follows) so OS usernames never leak into room history.
+pub fn redact_home_paths(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut idx = 0;
+    while idx < text.len() {
+        let rest = &text[idx..];
+        if is_home_path_boundary(&text[..idx])
+            && let Some(prefix_len) = home_prefix_len(rest)
+        {
+            let after_prefix = &rest[prefix_len..];
+            let name_len = after_prefix
+                .find(|c: char| {
+                    c.is_whitespace()
+                        || matches!(c, '/' | '\\' | '\'' | '"' | '`' | ':' | ';' | ',' | ')' | ']' | '}')
+                })
+                .unwrap_or(after_prefix.len());
+            let name = &after_prefix[..name_len];
+            if !name.is_empty() && name != "." && name != ".." {
+                let consumed = prefix_len + name_len;
+                let has_sep = rest[consumed..].starts_with(['/', '\\']);
+                if has_sep {
+                    out.push_str("~/");
+                    idx += consumed + 1;
+                } else {
+                    out.push('~');
+                    idx += consumed;
+                }
+                continue;
+            }
+        }
+        let ch = rest.chars().next().expect("idx < text.len()");
+        out.push(ch);
+        idx += ch.len_utf8();
+    }
+    out
+}
+
+/// The text with every secret replaced by [`REDACTED`] and local home-directory
+/// prefixes generalized to `~/`; whitespace between words is folded. A secret
+/// flag or header hides its whole (quoted) value.
 pub fn redact(text: &str) -> String {
     let mut programs: Vec<String> = Vec::new();
     let mut hide_next = false;
@@ -236,7 +313,7 @@ pub fn redact(text: &str) -> String {
         if tok.ends_with(';') {
             programs.clear();
         }
-        out.push(shown);
+        out.push(redact_home_paths(&shown));
     }
     out.join(" ")
 }
