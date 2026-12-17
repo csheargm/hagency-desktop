@@ -159,15 +159,7 @@ impl AgentRunCardRef {
             .label(cx, ids!(title))
             .set_text(cx, &format!("{} · {}", entry.name, entry.card.runtime));
         use ::hagency::agent_run_controls::State;
-        let status = match entry.card.state {
-            State::Running => crate::i18n::tr("Running. Added instructions join the current run."),
-            State::Stopping => crate::i18n::tr("Stopping; waiting for the run to end and settle."),
-            State::Completed => crate::i18n::tr("Completed"),
-            State::Interrupted => crate::i18n::tr("Stopped"),
-            State::Failed => crate::i18n::tr("Run failed"),
-            State::Unknown => crate::i18n::tr("Run outcome unknown. Review the original message and task records."),
-        };
-        inner.view.label(cx, ids!(status)).set_text(cx, status);
+        inner.view.label(cx, ids!(status)).set_text(cx, &card_status(&entry.card));
         let preview = inner.view.html_or_plaintext(cx, ids!(preview));
         preview.set_visible(cx, !entry.card.preview.is_empty());
         let open = entry.card.state == State::Running;
@@ -261,3 +253,5 @@ mod tests {
         assert!(!card.view(&mut cx, ids!(preview.html_view)).visible());
     }
 }
+
+pub(crate) use super::agent_run_status::{card_status, status_label};

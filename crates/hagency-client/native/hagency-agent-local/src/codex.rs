@@ -2004,6 +2004,13 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<R, W> {
                     self.items.insert(key, item.clone());
                     tools.item(item, method == "item/completed");
                     if event_scope.root
+                        && method == "item/started"
+                        && let (Some(output), Some(step)) =
+                            (&queue.live_text, hagency_runtime::progress::codex_item_step(item))
+                    {
+                        output.step(&step);
+                    }
+                    if event_scope.root
                         && method == "item/completed"
                         && item["type"] == "agentMessage"
                     {

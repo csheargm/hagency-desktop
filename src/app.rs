@@ -370,6 +370,8 @@ impl MatchEvent for App {
         crate::profile::profile_route::set_side_host(self.docks_mini_apps());
         self.approvals_timer = cx.start_interval(crate::hagency::pending_approvals::POLL_SECONDS);
         crate::hagency::owner_dashboard::register_host_accessibility(cx);
+        // Run-status lines this desktop's hosted Agents post follow the UI language.
+        ::hagency::agent_run_controls::set_status_text(crate::home::agent_run_card::status_label);
         init_tracing();
         // An update may have left the hosting service at this app's former executable.
         let _ = std::thread::Builder::new()

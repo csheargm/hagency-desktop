@@ -139,7 +139,10 @@ pub(in crate::console) struct CardHost {
     initial: Card,
     text: hagency_runtime::live_text::LiveText,
     messages: Option<Arc<super::messages::Outbox>>,
-    text_seen: StdMutex<(u64, Instant)>,
+    /// Text revision last applied, when the text was last checked, and when
+    /// the card was last edited for it.
+    text_seen: StdMutex<(u64, Instant, Option<Instant>)>,
+    started: Instant,
     state: StdMutex<Option<(Arc<e2ee::AgentDevice>, PathBuf, Record)>>,
     receipts: StdMutex<Vec<PendingReceipt>>,
 }
@@ -149,13 +152,100 @@ struct PendingReceipt {
     stop: bool,
     poll: Box<dyn FnMut() -> Option<&'static str> + Send>,
 }
+/// The card's live step from the runtime's text view; `None` until a first step.
+fn live_progress(
+    text: &hagency_runtime::live_text::LiveText,
+    shown: Option<&crate::agent_run_controls::Progress>,
+) -> Option<crate::agent_run_controls::Progress> {
+    let (step, steps) = text.current_step();
+    if steps == 0 {
+        return shown.cloned();
+    }
+    // One line of plain text: control characters (newlines, escapes) become spaces.
+    let step: String = step.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let mut end = step.len().min(crate::agent_run_controls::MAX_STEP_BYTES);
+    while !step.is_char_boundary(end) {
+        end -= 1;
+    }
+    let step = step[..end].to_owned();
+    Some(crate::agent_run_controls::Progress { step, steps, elapsed_secs: None })
+}
+/// How often the text is checked for a card edit.
+const TEXT_CHECK_INTERVAL: Duration = Duration::from_millis(1500);
+/// The least time between two card edits that only move the live step. Every
+/// edit is a room message, and homeservers limit messages per user (Synapse
+/// by default allows about one each 5 s after a short burst); new answer text
+/// and state changes are not held back.
+const STEP_EDIT_INTERVAL: Duration = Duration::from_secs(5);
+#[derive(Debug, PartialEq, Eq)]
+enum Refresh {
+    /// Edit the card now.
+    Edit,
+    /// Only the step moved and the last edit is recent: keep it for later.
+    Defer,
+    Unchanged,
+}
+fn refresh_kind(text_changed: bool, progress_changed: bool, since_edit: Option<Duration>) -> Refresh {
+    match (text_changed, progress_changed) {
+        (true, _) => Refresh::Edit,
+        (false, true) if since_edit.is_none_or(|d| d >= STEP_EDIT_INTERVAL) => Refresh::Edit,
+        (false, true) => Refresh::Defer,
+        (false, false) => Refresh::Unchanged,
+    }
+}
+#[cfg(test)]
+#[test]
+fn step_only_edits_are_spaced_but_text_edits_are_not() {
+    let soon = Some(Duration::from_secs(2));
+    assert_eq!(refresh_kind(false, true, soon), Refresh::Defer, "a step change 2 s after an edit waits");
+    assert_eq!(refresh_kind(false, true, Some(STEP_EDIT_INTERVAL)), Refresh::Edit);
+    assert_eq!(refresh_kind(false, true, None), Refresh::Edit, "the first step shows at once");
+    assert_eq!(refresh_kind(true, false, soon), Refresh::Edit, "new answer text is not held back");
+    assert_eq!(refresh_kind(true, true, soon), Refresh::Edit);
+    assert_eq!(refresh_kind(false, false, None), Refresh::Unchanged);
+    assert!(STEP_EDIT_INTERVAL >= Duration::from_secs(5) && TEXT_CHECK_INTERVAL < STEP_EDIT_INTERVAL);
+}
+#[cfg(test)]
+#[test]
+fn a_step_is_one_line_without_control_characters() {
+    let text = hagency_runtime::live_text::LiveText::default();
+    text.step("run \u{1b}[31mtests\tnow\u{7}");
+    let progress = live_progress(&text, None).unwrap();
+    assert!(!progress.step.chars().any(char::is_control), "{:?}", progress.step);
+    assert!(progress.step.contains("tests") && progress.step.contains("now"));
+}
+/// The finished summary ("Done in 41 s · 9 steps"); a run without steps
+/// keeps the plain completion state instead of a "0 steps" summary.
+fn completed_progress(
+    live: Option<crate::agent_run_controls::Progress>,
+    elapsed_secs: u64,
+) -> Option<crate::agent_run_controls::Progress> {
+    live.filter(|progress| progress.steps > 0).map(|mut progress| {
+        progress.step.clear();
+        progress.elapsed_secs = Some(elapsed_secs);
+        progress
+    })
+}
+#[cfg(test)]
+#[test]
+fn a_run_without_steps_finishes_without_a_summary() {
+    use crate::agent_run_controls::Progress;
+    assert_eq!(completed_progress(None, 3), None);
+    assert_eq!(completed_progress(Some(Progress::default()), 3), None);
+    let live = Progress { step: "running x".into(), steps: 2, elapsed_secs: None };
+    assert_eq!(
+        completed_progress(Some(live), 3),
+        Some(Progress { step: String::new(), steps: 2, elapsed_secs: Some(3) })
+    );
+}
 impl CardHost {
     pub(in crate::console) fn new(card: Card) -> Self {
         Self {
             initial: card,
             text: Default::default(),
             messages: None,
-            text_seen: StdMutex::new((0, Instant::now())),
+            text_seen: StdMutex::new((0, Instant::now(), None)),
+            started: Instant::now(),
             state: StdMutex::new(None),
             receipts: StdMutex::new(Vec::new()),
         }
@@ -175,7 +265,7 @@ impl CardHost {
     }
     fn refresh_text(&self) {
         let mut seen = self.text_seen.lock().unwrap_or_else(|e| e.into_inner());
-        if seen.0 != 0 && seen.1.elapsed() < Duration::from_millis(1500) {
+        if seen.0 != 0 && seen.1.elapsed() < TEXT_CHECK_INTERVAL {
             return;
         }
         let Some((revision, text)) = self.text.since(seen.0) else {
@@ -184,13 +274,26 @@ impl CardHost {
         let mut held = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((_, _, record)) = held.as_mut()
             && record.card.state.active()
-            && record.card.preview != text
         {
-            record.card.preview = text;
-            record.card.fit_display();
-            record.card.revision += 1;
+            let progress = live_progress(&self.text, record.card.progress.as_ref());
+            let kind = refresh_kind(record.card.preview != text, record.card.progress != progress, seen.2.map(|t| t.elapsed()));
+            match kind {
+                Refresh::Edit => {
+                    record.card.preview = text;
+                    record.card.progress = progress;
+                    record.card.fit_display();
+                    record.card.revision += 1;
+                    seen.2 = Some(Instant::now());
+                }
+                // The revision stays unseen, so a later check applies the step.
+                Refresh::Defer => {
+                    seen.1 = Instant::now();
+                    return;
+                }
+                Refresh::Unchanged => {}
+            }
         }
-        *seen = (revision, Instant::now());
+        (seen.0, seen.1) = (revision, Instant::now());
     }
     pub(in crate::console) fn open(&self, device: Arc<e2ee::AgentDevice>) -> Result<(), ()> {
         let path = path(&device, &self.initial);
@@ -226,6 +329,10 @@ impl CardHost {
                 record.card.revision += 1;
                 if state == CardState::Completed {
                     record.card.preview.clear();
+                    record.card.progress = completed_progress(
+                        live_progress(&self.text, record.card.progress.as_ref()),
+                        self.started.elapsed().as_secs_f64().round() as u64,
+                    );
                 }
                 if save(path, record).is_err() {
                     tracing::warn!("Run card outcome awaits recovery");
@@ -1108,6 +1215,24 @@ mod tests {
             "unavailable"
         );
         assert!(may_forget_closed_record(&record, true, later));
+    }
+    /// Runtime steps reach the card the room sees: the current step and the
+    /// count ride in the card content, bounded, and the card still validates.
+    #[test]
+    fn live_steps_ride_in_the_published_card() {
+        let text = hagency_runtime::live_text::LiveText::default();
+        assert_eq!(live_progress(&text, None), None);
+        text.step("running gh pr create --fill");
+        text.step(&"x".repeat(1000));
+        let mut card = crate::agent_run_controls::tests::card();
+        card.progress = live_progress(&text, None);
+        let progress = card.progress.clone().unwrap();
+        assert_eq!(progress.steps, 2);
+        assert!(progress.step.len() <= crate::agent_run_controls::MAX_STEP_BYTES);
+        card.validate().unwrap();
+        let content = card.content();
+        let back = Card::from_content(&content).unwrap();
+        assert_eq!(back.progress, Some(progress));
     }
     #[test]
     fn ending_during_authority_recheck_settles_every_staged_unwritten_action() {
