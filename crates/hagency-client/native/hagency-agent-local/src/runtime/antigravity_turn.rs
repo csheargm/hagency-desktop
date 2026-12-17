@@ -187,7 +187,20 @@ async fn wait_next<F: Future + ?Sized>(
     match wire
         .next_or_control(selected.as_mut())
         .await
-        .map_err(|_| Error::Protocol("Antigravity ACP event wait"))?
+        .map_err(|error| match error {
+            hagency_runtime::acp::Error::Timeout => Error::Timeout,
+            hagency_runtime::acp::Error::Envelope => {
+                Error::Protocol("invalid Antigravity ACP event envelope")
+            }
+            hagency_runtime::acp::Error::State => {
+                Error::Protocol("Antigravity ACP session is not running")
+            }
+            hagency_runtime::acp::Error::Rpc { code, .. } => {
+                tracing::warn!(code, "Antigravity ACP prompt returned an RPC error");
+                Error::Failed
+            }
+            _ => Error::Protocol("Antigravity ACP event wait"),
+        })?
     {
         ControlUpdate::Event(event) => Ok(Wait::Event(event)),
         ControlUpdate::Control(value) => Ok(value),
@@ -703,7 +716,10 @@ async fn serve_mcp(
     }
     if id.is_none() {
         return Ok(mcp_response(
-            if value["method"] == "notifications/initialized" {
+            if matches!(
+                value["method"].as_str(),
+                Some("notifications/initialized" | "notifications/roots/list_changed")
+            ) {
                 StatusCode::ACCEPTED
             } else {
                 StatusCode::BAD_REQUEST
@@ -804,5 +820,34 @@ async fn call_room_tool(
     tokio::select! { biased;
         _ = cancel.changed() => text_result(RoomReply::unavailable()),
         reply = queue.call(operation, call_id, Instant::now() + MCP_CALL_WAIT) => text_result(reply),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn agy_room_bridge_accepts_roots_changed_during_turn_setup() {
+        let bridge = RoomMcpBridge::new(RoomTools::history_and_files())
+            .await
+            .unwrap();
+        let authority = bridge
+            .url
+            .trim_start_matches("http://")
+            .trim_end_matches("/matrix");
+        let mut socket = tokio::net::TcpStream::connect(authority).await.unwrap();
+        let body = r#"{"jsonrpc":"2.0","method":"notifications/roots/list_changed"}"#;
+        let request = format!(
+            "POST /matrix HTTP/1.1\r\nHost: {authority}\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            bridge.token,
+            body.len()
+        );
+        socket.write_all(request.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        socket.read_to_string(&mut response).await.unwrap();
+        assert!(response.starts_with("HTTP/1.1 202"));
+        assert!(response.ends_with("\r\n\r\n"));
     }
 }

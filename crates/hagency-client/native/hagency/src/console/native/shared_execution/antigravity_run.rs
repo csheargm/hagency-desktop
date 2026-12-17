@@ -683,53 +683,67 @@ async fn work(
             hagency_runtime::room_tools::RoomTools::history()
         }
     });
-    let room_bridge = match room_tools {
-        Some(tools) if process.agent_capabilities().mcp_capabilities.http => Some(
-            antigravity_turn::RoomMcpBridge::new(tools)
+    // ACP setup can outlast an activity epoch, especially on a cold launch.
+    // Poll the same initialization future while the owner renews its lease.
+    let (room_bridge, acp_session_id) = active
+        .wait(cancel, async {
+            let room_bridge = match room_tools {
+                Some(tools) if process.agent_capabilities().mcp_capabilities.http => Some(
+                    antigravity_turn::RoomMcpBridge::new(tools)
+                        .await
+                        .map_err(|_| failure(409, "shared_execution_initialize_failed"))?,
+                ),
+                _ => None,
+            };
+
+            let cwd_str = workspace.to_str().ok_or_else(invalid)?.to_owned();
+            let mcp_servers = room_bridge
+                .as_ref()
+                .map(|b| vec![b.mcp_server()])
+                .unwrap_or_default();
+            let session_resp = process
+                .session_new(NewSessionRequest {
+                    cwd: cwd_str,
+                    mcp_servers,
+                    additional_directories: Vec::new(),
+                    system_prompt: None,
+                    meta: None,
+                })
                 .await
-                .map_err(|_| failure(409, "shared_execution_initialize_failed"))?,
-        ),
-        _ => None,
-    };
+                .map_err(|_| failure(409, "shared_execution_initialize_failed"))?;
+            let acp_session_id = session_resp.session_id.clone();
 
-    let cwd_str = workspace.to_str().ok_or_else(invalid)?.to_owned();
-    let mcp_servers = room_bridge
-        .as_ref()
-        .map(|b| vec![b.mcp_server()])
-        .unwrap_or_default();
-    let session_resp = process
-        .session_new(NewSessionRequest {
-            cwd: cwd_str,
-            mcp_servers,
-            additional_directories: Vec::new(),
-            system_prompt: None,
-            meta: None,
+            let effort_opt = match launch.profile.effort.as_str() {
+                "" | "none" => None,
+                other => Some(other),
+            };
+            let target_model =
+                antigravity::resolve_acp_model_id(&session_resp, &launch.profile.model, effort_opt);
+            if process
+                .models()
+                .and_then(|m| m.current_model_id.as_deref())
+                != Some(target_model.as_str())
+            {
+                let _ = process.session_set_model(&target_model).await;
+            }
+            Ok((room_bridge, acp_session_id))
         })
-        .await
-        .map_err(|_| failure(409, "shared_execution_initialize_failed"))?;
-    let acp_session_id = session_resp.session_id.clone();
+        .await?;
 
-    let effort_opt = match launch.profile.effort.as_str() {
-        "" | "none" => None,
-        other => Some(other),
-    };
-    let target_model =
-        antigravity::resolve_acp_model_id(&session_resp, &launch.profile.model, effort_opt);
-    if process
-        .models()
-        .and_then(|m| m.current_model_id.as_deref())
-        != Some(target_model.as_str())
-    {
-        let _ = process.session_set_model(&target_model).await;
-    }
-
-    let (_, proof, _) = live.proof().await?;
-    let call = live
-        .registry
-        .prepare_shared_input_call(proof, work.clone(), input.clone())
-        .await
-        .map_err(store)?;
-    let call_id = call.call_id.clone();
+    // Derive the room root and reserve the call under the same fresh proof.
+    // A concurrent epoch change would be reported as a local authority failure.
+    let (call_id, message_root) = active
+        .intake_unrenewed(cancel, async {
+            let (bound, proof, _) = live.proof().await?;
+            let root = super::e2ee::message_root(&live.io, &bound, &work.assignment_id)?;
+            let call = live
+                .registry
+                .prepare_shared_input_call(proof, work.clone(), input.clone())
+                .await
+                .map_err(store)?;
+            Ok((call.call_id, root))
+        })
+        .await?;
     let scope = hagency_agent_local::Scope {
         agent: live.authority.root().reserve_command.proposed_agent_id.clone(),
         binding: work.assignment_id.clone(),
@@ -737,8 +751,6 @@ async fn work(
         requester: work.requester_mxid.clone(),
         thread: work.thread_root.clone(),
     };
-    let (message_bound, _, _) = live.proof().await?;
-    let message_root = super::e2ee::message_root(&live.io, &message_bound, &work.assignment_id)?;
     let mut matrix = Matrix::new(
         live.clone(),
         work.clone(),
