@@ -333,6 +333,7 @@ async fn real_palpo_signing_in_again_settles_unknown_reports_from_room_history()
             effort: "low".into(),
             shared_auth: false,
             web_search: false,
+            environment: Default::default(),
         },
         credential_ref: "no-provider".into(),
         takeover: Takeover::Never,

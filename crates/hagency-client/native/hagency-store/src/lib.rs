@@ -12,6 +12,8 @@ pub use domain::coordinator;
 mod domain_worker;
 pub mod management;
 pub mod private;
+/// The secret buffer type `credential_vault::SecretStore` returns.
+pub use zeroize::Zeroizing;
 pub use domain::PrivateApprovalCard;
 pub use domain::StaleMatrixSessionReceipt;
 pub use domain::resource_publication::{

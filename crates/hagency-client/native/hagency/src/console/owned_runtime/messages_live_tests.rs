@@ -198,6 +198,7 @@ async fn real_palpo_delivery_only_report_authorization_and_revocation() {
             effort: "low".into(),
             shared_auth: false,
             web_search: false,
+            environment: Default::default(),
         },
         credential_ref: "no-provider".into(),
         takeover: Takeover::Never,
