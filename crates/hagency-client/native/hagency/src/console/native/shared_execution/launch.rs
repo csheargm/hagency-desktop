@@ -217,6 +217,7 @@ impl Launch {
                         .unwrap_or_else(|| "none".into()),
                     shared_auth: true,
                     web_search: false,
+                    environment: Default::default(),
                 },
                 policy: SharedAntigravityPolicy::Text,
             }));

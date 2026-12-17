@@ -3408,6 +3408,7 @@ for line in sys.stdin:
             effort: String::new(),
             shared_auth: true,
             web_search: false,
+            environment: Default::default(),
         };
         let key = (profile.executable.clone(), profile.home.clone(), profile.codex_home.clone());
         ANTIGRAVITY_SIGN_INS.lock().unwrap().record(key.clone(), true, Instant::now());
