@@ -296,3 +296,190 @@ async fn pool_owner_renewal_policy_is_in_receipt_and_cannot_be_changed_by_replay
         f.stop().await;
     }
 }
+
+#[cfg(all(target_os = "macos", feature = "resource-adoption"))]
+#[test]
+fn recurring_pool_auto_renews_through_native_access_successor_window() {
+    run_octos_access_subprocess(
+        "HAGENCY_OWNER_GRANT_RECURRING_RENEWAL_CHILD",
+        "recurring_pool_auto_renews_through_native_access_successor_window",
+        "OWNER_GRANT_RECURRING_RENEWAL_COMPLETE",
+        |home| async move {
+            use hagency_core::recurring_quota::{Cadence, Calendar};
+            let (f, access) = octos_access_fixture(home).await;
+            {
+                let mut s = f.publications.lock().unwrap();
+                s.admission_receipts = true;
+                s.succession = true;
+                s.calendar = true;
+                s.pool_renewal = true;
+            }
+            let calendar = Calendar {
+                cadence: Cadence::Monthly,
+                time_zone: "UTC".into(),
+            };
+            let current = calendar.period_at(now_ms().unwrap()).unwrap();
+            let previous = calendar.period_at(current.start_ms - 1).unwrap();
+            let root_id = publish_octos_root(
+                &access,
+                OwnerGrantChoices {
+                    renewal_mode: None,
+                    per_request_tokens: None,
+                    calendar: Some(calendar),
+                    delegation_expires_at_ms: current.end_ms,
+                    allocated_tokens: 400,
+                    ..Fixture::choices()
+                },
+            )
+            .await;
+            assert_eq!(access.renew_recurring().await.unwrap(), 0);
+
+            // Place the published V4 root in the immediately preceding UTC
+            // month across the journal, native ledger and mock server so
+            // renew_recurring_pool exercises prepare_successor + confirm
+            // through the native_window path for the current period.
+            let mut h = f.history().await;
+            let root_index = h.index(&root_id).unwrap();
+            let record = &mut h.data.records[root_index];
+            let mut receipt: NativeGrantReceipt =
+                serde_json::from_str(record.receipt.as_ref().unwrap()).unwrap();
+            receipt.period_key = previous.key.clone();
+            receipt.period_start_ms = previous.start_ms;
+            receipt.period_end_ms = previous.end_ms;
+            receipt.delegation_expires_at_ms = previous.end_ms;
+            let receipt_json = serde_json::to_string(&receipt).unwrap();
+            record.original.period = Period {
+                key: previous.key.clone(),
+                start_ms: previous.start_ms,
+                end_ms: previous.end_ms,
+            };
+            record.original.selection.delegation_expires_at_ms = previous.end_ms;
+            record.original_digest = digest(&record.original).unwrap();
+            record.receipt = Some(receipt_json.clone());
+            assert!(record.original.matches_receipt(&receipt));
+            let root_grant_id = record.original.selection.grant_id.clone();
+            let root_command_id = record.original.selection.command_id.clone();
+            let root_pub_command_id = record.publication.as_ref().unwrap().command_id.clone();
+            h.save().unwrap();
+            {
+                let db = rusqlite::Connection::open(f.root.path().join("registry/domain.sqlite3"))
+                    .unwrap();
+                assert_eq!(
+                    db.execute(
+                        "UPDATE owner_capacity_grants SET receipt = ?1 WHERE id = ?2",
+                        rusqlite::params![&receipt_json, &root_grant_id],
+                    )
+                    .unwrap(),
+                    1
+                );
+                assert_eq!(
+                    db.execute(
+                        "UPDATE owner_capacity_receipts SET result = ?1 WHERE command_id = ?2",
+                        rusqlite::params![&receipt_json, &root_command_id],
+                    )
+                    .unwrap(),
+                    1
+                );
+            }
+            let receipt_value = serde_json::to_value(&receipt).unwrap();
+            let receipt_digest = digest(&receipt).unwrap();
+            {
+                let state_root = f
+                    .owner
+                    .0
+                    .host
+                    .console
+                    .0
+                    .server_login
+                    .state_directory()
+                    .unwrap();
+                let profile = profile_digest(&h.data.identity).unwrap();
+                let intents_db = state_root
+                    .join("owned-agent-owners")
+                    .join(format!("management_{profile}"))
+                    .join("server-management.sqlite3");
+                let db = rusqlite::Connection::open(intents_db).unwrap();
+                let (input_raw, reply_raw): (String, String) = db
+                    .query_row(
+                        "SELECT input, reply FROM management_intents WHERE command_id = ?1",
+                        [&root_pub_command_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .unwrap();
+                let mut input_val: serde_json::Value = serde_json::from_str(&input_raw).unwrap();
+                input_val["receipt"] = receipt_value.clone();
+                let intent_digest = digest(&json!({
+                    "operation": hagency_store::management::IntentOperation::PublishGrant,
+                    "input": &input_val,
+                }))
+                .unwrap();
+                let mut reply_val: serde_json::Value = serde_json::from_str(&reply_raw).unwrap();
+                reply_val["data"]["receipt"] = receipt_value.clone();
+                reply_val["data"]["receiptDigest"] = json!(&receipt_digest);
+                assert_eq!(
+                    db.execute(
+                        "UPDATE management_intents SET digest = ?1, input = ?2, reply = ?3 WHERE command_id = ?4",
+                        rusqlite::params![
+                            &intent_digest,
+                            serde_json::to_string(&input_val).unwrap(),
+                            serde_json::to_string(&reply_val).unwrap(),
+                            &root_pub_command_id,
+                        ],
+                    )
+                    .unwrap(),
+                    1
+                );
+            }
+            {
+                let mut s = f.publications.lock().unwrap();
+                s.commands.get_mut(&root_pub_command_id).unwrap()["receipt"] = receipt_value;
+            }
+
+            let offers_before = NATIVE_SUCCESSOR_WINDOW_OFFERS.load(Ordering::Acquire);
+            let confirms_before = NATIVE_SUCCESSOR_WINDOW_CONFIRMS.load(Ordering::Acquire);
+            assert_eq!(access.renew_recurring().await.unwrap(), 1);
+            assert_eq!(
+                NATIVE_SUCCESSOR_WINDOW_OFFERS.load(Ordering::Acquire),
+                offers_before + 1
+            );
+            assert_eq!(
+                NATIVE_SUCCESSOR_WINDOW_CONFIRMS.load(Ordering::Acquire),
+                confirms_before + 1
+            );
+            assert_eq!(f.count("owner_capacity_grants"), 2);
+            assert_eq!(f.publications.lock().unwrap().successor_posts, 1);
+
+            let history = f.history().await;
+            assert_eq!(history.data.records.len(), 2);
+            let renewal = history
+                .data
+                .records
+                .iter()
+                .find(|r| r.original.intent_id != root_id)
+                .unwrap();
+            assert_eq!(renewal.state, State::Recorded);
+            assert!(renewal.publication.as_ref().is_some_and(|p| p.confirmed));
+            assert_eq!(renewal.original.receipt_version, 4);
+            assert_eq!(renewal.original.period.key, current.key);
+            assert_eq!(renewal.original.selection.allocated_tokens, 400);
+            let link = renewal.original.succession.as_ref().unwrap();
+            assert_eq!(link.kind, OwnerGrantSuccessionKind::Renewal);
+            assert_eq!(link.predecessor_intent_id, root_id);
+
+            let recovered = access
+                .recover(renewal.original.intent_id.clone())
+                .await
+                .unwrap();
+            assert_eq!(
+                recovered.succession_state,
+                Some(OwnerGrantSuccessionState::Effective)
+            );
+
+            // A second pass in the same period must be a no-op.
+            assert_eq!(access.renew_recurring().await.unwrap(), 0);
+            assert_eq!(f.count("owner_capacity_grants"), 2);
+            assert_eq!(f.publications.lock().unwrap().successor_posts, 1);
+            f.stop().await;
+        },
+    );
+}

@@ -369,3 +369,398 @@ async fn native_history_ignores_a_cancelled_renewal_for_next_months_regrant() {
     );
     f.stop().await;
 }
+
+#[cfg(all(target_os = "macos", feature = "resource-adoption"))]
+fn run_octos_access_subprocess<F, Fut>(
+    child_env: &str,
+    test_name: &str,
+    sentinel: &str,
+    body: F,
+) where
+    F: FnOnce(PathBuf) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    if std::env::var_os(child_env).is_none() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap().join("octos");
+        std::fs::create_dir_all(home.join("profiles")).unwrap();
+        let module = module_path!()
+            .strip_prefix("hagency::")
+            .unwrap_or(module_path!());
+        let test = format!("{module}::{test_name}");
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg(test)
+            .arg("--nocapture")
+            .arg("--test-threads=1")
+            .env(child_env, "1")
+            .env("OCTOS_HOME", &home)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        assert!(
+            result.status.success() && stdout.contains(sentinel),
+            "{}\n{}",
+            stdout,
+            String::from_utf8_lossy(&result.stderr)
+        );
+        return;
+    }
+    let home = PathBuf::from(std::env::var_os("OCTOS_HOME").unwrap())
+        .canonicalize()
+        .unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(body(home));
+    println!("{sentinel}");
+}
+
+#[cfg(all(target_os = "macos", feature = "resource-adoption"))]
+async fn octos_access_fixture(home: PathBuf) -> (Fixture, OwnerGrantAccess) {
+    write_octos_profile(&home, "http://127.0.0.1:9/v1", &["test-model"]);
+    let mut f = Fixture::new_octos(home).await;
+    let console = &f.owner.0.host.console;
+    let device = console.authorized_device().await.unwrap();
+    let root = console.0.server_login.state_directory().unwrap();
+    // Isolate from any real coding-agent CLI auto-discovered under the host HOME.
+    crate::console::owner_provider::record_disconnected(
+        &root,
+        device.origin(),
+        device.issuer(),
+        device.subject(),
+        device.owner_mxid(),
+    );
+    for kind in [
+        hagency_agent_local::runtime::Kind::Claude,
+        hagency_agent_local::runtime::Kind::Antigravity,
+    ] {
+        crate::console::owner_provider::external::record_disconnection(
+            &root,
+            device.origin(),
+            device.issuer(),
+            device.subject(),
+            device.owner_mxid(),
+            kind,
+        )
+        .unwrap();
+    }
+    crate::console::owner_provider::external::record_connection(
+        &root,
+        device.origin(),
+        device.issuer(),
+        device.subject(),
+        device.owner_mxid(),
+        hagency_agent_local::runtime::Kind::Octos,
+    )
+    .unwrap();
+    f.service.manager.retire();
+    let mut p = package(9, true);
+    p.permissions.extend([
+        Permission::ReadProviders,
+        Permission::ConnectProviders,
+        Permission::PublishGrants,
+        Permission::ReadIntents,
+    ]);
+    f.service = OwnerGrantIntents::new(f.owner.management(p).await.unwrap());
+    let access = OwnerGrantIntents::new(f.service.manager.clone())
+        .bind_registry(f.registry.clone())
+        .await
+        .unwrap();
+    (f, access)
+}
+
+#[cfg(all(target_os = "macos", feature = "resource-adoption"))]
+async fn publish_octos_root(access: &OwnerGrantAccess, choices: OwnerGrantChoices) -> String {
+    let review = access
+        .prepare("fixture_contribution".into(), choices)
+        .await
+        .unwrap();
+    assert!(review.native_window.is_some());
+    let id = review.summary().intent_id;
+    let progress = access.confirm(review).await.unwrap();
+    assert!(matches!(progress.state, OwnerGrantState::Recorded));
+    let pub_review = match access.review_publication(id.clone()).await.unwrap() {
+        OwnerGrantPublicationResult::Review(review) => *review,
+        OwnerGrantPublicationResult::Progress(_) => {
+            panic!("expected an explicit root publication review")
+        }
+    };
+    let pub_progress = access.confirm_publication(pub_review).await.unwrap();
+    assert_eq!(
+        pub_progress.state,
+        OwnerGrantPublicationState::ServerObserved
+    );
+    id
+}
+
+#[cfg(all(target_os = "macos", feature = "resource-adoption"))]
+#[test]
+fn native_access_successor_confirms_through_native_window_after_display_proof_expires() {
+    run_octos_access_subprocess(
+        "HAGENCY_OWNER_GRANT_SUCCESSION_WINDOW_CHILD",
+        "native_access_successor_confirms_through_native_window_after_display_proof_expires",
+        "OWNER_GRANT_SUCCESSION_WINDOW_COMPLETE",
+        |home| async move {
+            let (f, access) = octos_access_fixture(home).await;
+            {
+                let mut s = f.publications.lock().unwrap();
+                s.admission_receipts = true;
+                s.succession = true;
+            }
+            publish_octos_root(&access, Fixture::choices()).await;
+            assert_eq!(f.remaining_now().await, Some(300));
+
+            let mut review = access
+                .prepare_successor(
+                    "fixture_contribution".into(),
+                    OwnerGrantSuccessionKind::Amendment,
+                    Fixture::amendment_choices(500, &["@manager:test"]),
+                )
+                .await
+                .unwrap();
+            assert!(review.native_window.is_some());
+            assert!(review.capacity_available());
+            let id = review.summary().intent_id;
+
+            // Expire only the initial display proof while the native review
+            // window and owner session remain valid.
+            let display_proof_live = Arc::new(AtomicBool::new(true));
+            let gate = display_proof_live.clone();
+            review.consent = review
+                .consent
+                .with_native_confirmation_gate(move || gate.load(Ordering::Acquire))
+                .unwrap();
+            display_proof_live.store(false, Ordering::Release);
+            assert!(review.consent.binding().is_err());
+            assert!(!review.expired());
+
+            let progress = access.confirm(review).await.unwrap();
+            assert!(matches!(progress.state, OwnerGrantState::Recorded));
+            assert_eq!(
+                progress.succession_state,
+                Some(OwnerGrantSuccessionState::Pending)
+            );
+
+            let pub_review = match access.review_publication(id.clone()).await.unwrap() {
+                OwnerGrantPublicationResult::Review(review) => *review,
+                OwnerGrantPublicationResult::Progress(_) => {
+                    panic!("expected an explicit successor publication review")
+                }
+            };
+            let pub_progress = access.confirm_publication(pub_review).await.unwrap();
+            assert_eq!(
+                pub_progress.state,
+                OwnerGrantPublicationState::ServerObserved
+            );
+            assert_eq!(f.publications.lock().unwrap().successor_posts, 1);
+
+            let recovered = access.recover(id).await.unwrap();
+            assert_eq!(
+                recovered.succession_state,
+                Some(OwnerGrantSuccessionState::Effective)
+            );
+            assert_eq!(f.remaining_now().await, Some(500));
+            f.stop().await;
+        },
+    );
+}
+
+#[cfg(all(target_os = "macos", feature = "resource-adoption"))]
+#[test]
+fn native_access_successor_window_rejects_drifted_terms_and_mismatched_original_facts() {
+    run_octos_access_subprocess(
+        "HAGENCY_OWNER_GRANT_SUCCESSION_DRIFT_CHILD",
+        "native_access_successor_window_rejects_drifted_terms_and_mismatched_original_facts",
+        "OWNER_GRANT_SUCCESSION_DRIFT_COMPLETE",
+        |home| async move {
+            let (f, access) = octos_access_fixture(home).await;
+            {
+                let mut s = f.publications.lock().unwrap();
+                s.admission_receipts = true;
+                s.succession = true;
+            }
+            publish_octos_root(&access, Fixture::choices()).await;
+
+            let review = access
+                .prepare_successor(
+                    "fixture_contribution".into(),
+                    OwnerGrantSuccessionKind::Amendment,
+                    Fixture::amendment_choices(500, &["@manager:test"]),
+                )
+                .await
+                .unwrap();
+            assert!(review.native_window.is_some());
+            let id = review.summary().intent_id;
+            let displayed_original = review.original.clone();
+            let grant_path = f.history().await.path;
+            let journal_before = std::fs::read(&grant_path).unwrap();
+
+            // Drift the same admission's revisions before confirmation so the
+            // native window re-observation returns different admission terms.
+            {
+                let mut reply = f.admission.lock().unwrap();
+                reply["admission"]["contribution"]["revision"] = json!(3);
+                reply["admission"]["request"]["revision"] = json!(3);
+            }
+            let error = access.confirm(review).await.err().unwrap();
+            assert_eq!(error.status, 409);
+            assert_eq!(error.code, "owner_grant_review_changed");
+            assert_eq!(std::fs::read(&grant_path).unwrap(), journal_before);
+            assert_eq!(f.count("owner_capacity_grants"), 1);
+            assert_eq!(f.publications.lock().unwrap().successor_posts, 0);
+            assert!(matches!(
+                access.recover(id.clone()).await.unwrap().state,
+                OwnerGrantState::ReviewRequired
+            ));
+
+            // Directly exercise the facts.original != original guard inside
+            // review_existing_successor.
+            let proof = f
+                .service
+                .verified_enrollment(&f.registry, "fixture_contribution".into())
+                .await
+                .unwrap();
+            let mut facts = {
+                let cookie = f.service.cookie().await.unwrap();
+                let io = f
+                    .service
+                    .io(&cookie, Permission::ConsentGrants)
+                    .await
+                    .unwrap();
+                f.service
+                    .root_review_facts(&io, displayed_original)
+                    .await
+                    .unwrap()
+            };
+            facts.original.selection.allocated_tokens += 1;
+            let error = f
+                .service
+                .review_existing_with(&f.registry, proof, id, Some(facts))
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(error.status, 409);
+            assert_eq!(error.code, "owner_grant_review_changed");
+            assert_eq!(std::fs::read(&grant_path).unwrap(), journal_before);
+            assert_eq!(f.count("owner_capacity_grants"), 1);
+            assert_eq!(f.publications.lock().unwrap().successor_posts, 0);
+            f.stop().await;
+        },
+    );
+}
+
+struct PostDiscoveryScopeSwitchSource {
+    source: Source,
+    owner: Arc<std::sync::Mutex<Option<NativeOwner>>>,
+    publications: PublicationFixture,
+    target_contribution_reads: Arc<std::sync::atomic::AtomicUsize>,
+    post_discovery_calls: Arc<std::sync::atomic::AtomicUsize>,
+    switched: Arc<AtomicBool>,
+}
+impl MatrixTokenSource for PostDiscoveryScopeSwitchSource {
+    fn access_token(
+        &self,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<MatrixAccessToken, NativeError>> + Send + '_>,
+    > {
+        Box::pin(async {
+            let target = self.target_contribution_reads.load(Ordering::Acquire);
+            let reads = self.publications.lock().unwrap().contribution_reads;
+            if reads >= target {
+                // After check_grant_admission reads the contribution:
+                //   call 0: AllocationTransport::check_scope
+                //   call 1: observe_grant_admission io.check()
+                //   call 2: check_grant_admission final io.check()
+                //   call 3: prepare_successor_scoped self.io(&cookie, ...) -> NativeIo::open
+                //           authorized_device_for_cookie check_matrix_source
+                //   call 4: NativeIo::open final io.check() on the fresh io
+                // Switching only the session's DeviceIdentity on call 3 while
+                // keeping owner.0.cookie identical lets NativeIo::open succeed
+                // cleanly, so the rejection must come from succession.rs:265-268
+                // (`fresh.context != io.context || DeviceIdentity != io.device`)
+                // rather than the earlier cookie check in management.rs:599.
+                let call = self.post_discovery_calls.fetch_add(1, Ordering::AcqRel);
+                if call == 3 {
+                    let owner = self.owner.lock().unwrap().clone().unwrap();
+                    owner
+                        .0
+                        .host
+                        .console
+                        .0
+                        .server_login
+                        .switch_session_device_for_test("device-2", 2)
+                        .await;
+                    self.switched.store(true, Ordering::Release);
+                }
+            }
+            self.source.access_token().await
+        })
+    }
+}
+
+#[tokio::test]
+async fn prepare_successor_scoped_rejects_session_or_device_switch_after_discovery() {
+    let mut f = Fixture::new().await;
+    f.published_root().await;
+    let owner_slot = Arc::new(std::sync::Mutex::new(None));
+    let target_reads = Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
+    let post_discovery_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let switched = Arc::new(AtomicBool::new(false));
+    let source = Arc::new(PostDiscoveryScopeSwitchSource {
+        source: Source(f.source.clone()),
+        owner: owner_slot.clone(),
+        publications: f.publications.clone(),
+        target_contribution_reads: target_reads.clone(),
+        post_discovery_calls: post_discovery_calls.clone(),
+        switched: switched.clone(),
+    });
+    let mut f = f.restart_with_token_source(source).await;
+    f.enable_publication().await;
+
+    let enrollment = f.enrollment().await;
+    let grant_path = f.history().await.path;
+    let journal_before = std::fs::read(&grant_path).unwrap();
+    let cookie_before = f.owner.0.cookie.lock().await.clone();
+    let (next_reads, device_posts_before) = {
+        let s = f.publications.lock().unwrap();
+        (s.contribution_reads + 1, s.device_posts)
+    };
+    *owner_slot.lock().unwrap() = Some(f.owner.clone());
+    target_reads.store(next_reads, Ordering::Release);
+
+    let error = f
+        .service
+        .prepare_successor(
+            &f.registry,
+            enrollment,
+            "fixture_contribution".into(),
+            OwnerGrantSuccessionKind::Amendment,
+            Fixture::amendment_choices(500, &["@manager:test"]),
+        )
+        .await
+        .err()
+        .unwrap();
+    target_reads.store(usize::MAX, Ordering::Release);
+    *owner_slot.lock().unwrap() = None;
+
+    assert!(
+        switched.load(Ordering::Acquire),
+        "device switch must trigger inside post-discovery NativeIo::open"
+    );
+    assert_eq!(post_discovery_calls.load(Ordering::Acquire), 5);
+    assert_eq!(f.owner.0.cookie.lock().await.as_str(), cookie_before.as_str());
+    assert_eq!(
+        f.publications.lock().unwrap().device_posts,
+        device_posts_before
+    );
+    assert_eq!(error.status, 401);
+    assert_eq!(error.code, "management_scope_changed");
+    let device = f.owner.0.host.console.authorized_device().await.unwrap();
+    assert_eq!(device.device_id(), "device-2");
+    assert_eq!(device.generation(), 2);
+    assert_eq!(std::fs::read(&grant_path).unwrap(), journal_before);
+    assert_eq!(f.count("owner_capacity_grants"), 1);
+    f.stop().await;
+}

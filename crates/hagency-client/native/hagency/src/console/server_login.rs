@@ -858,6 +858,20 @@ impl ServerLogin {
         device.stopped = self.stopped.clone();
         Ok(device)
     }
+    #[cfg(test)]
+    pub(in crate::console) async fn switch_session_device_for_test(
+        &self,
+        device_id: &str,
+        generation: u64,
+    ) {
+        for session in self.sessions.lock().await.values_mut() {
+            if let Some(device) = session.device.as_mut() {
+                device.device_id = device_id.into();
+                device.generation = generation;
+                session.checked = Instant::now();
+            }
+        }
+    }
     async fn queue_revocation(&self, session: &mut RemoteSession) {
         if session.invalidated {
             return;
