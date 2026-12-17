@@ -9,11 +9,19 @@ struct FakeRoom {
     /// Decrypted `io.hagency.memory` timeline events, oldest first.
     timeline: Mutex<Vec<Value>>,
     unreadable: Mutex<usize>,
+    truncated: Mutex<bool>,
     posted: Mutex<Vec<(String, Value)>>,
 }
 impl FakeRoom {
     fn new(encrypted: bool) -> Self {
-        Self { encrypted, states: Default::default(), timeline: Default::default(), unreadable: Default::default(), posted: Default::default() }
+        Self {
+            encrypted,
+            states: Default::default(),
+            timeline: Default::default(),
+            unreadable: Default::default(),
+            truncated: Default::default(),
+            posted: Default::default(),
+        }
     }
     fn set(&self, id: &str, content: Value) {
         self.states.lock().unwrap().push(json!({"state_key": id, "content": content}));
@@ -34,6 +42,7 @@ impl MemoryIo for FakeRoom {
         let scan = TimelineScan {
             events: if self.encrypted { self.timeline.lock().unwrap().clone() } else { vec![] },
             unreadable: *self.unreadable.lock().unwrap(),
+            truncated: *self.truncated.lock().unwrap(),
             ..Default::default()
         };
         Ok(MemoryRoom { encrypted: self.encrypted, events, scan, levels: room_levels() })
@@ -232,4 +241,15 @@ async fn state_tombstone_removes_entry_from_prompt_and_list() {
     assert!(block(&room).await.is_none());
     let listed: Value = serde_json::from_str(&handle(&room, &MemoryOperation::List).await).unwrap();
     assert!(listed["entries"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn truncated_encrypted_scan_reports_scan_truncated_explicitly() {
+    let room = FakeRoom::new(true);
+    room.send_memory("@amy:x", json!({"id":"recent","text":"In scan window","rev":1}));
+    *room.truncated.lock().unwrap() = true;
+    let listed: Value = serde_json::from_str(&handle(&room, &MemoryOperation::List).await).unwrap();
+    assert_eq!(listed["scan_truncated"], true);
+    assert_eq!(listed["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["entries"][0]["text"], "In scan window");
 }

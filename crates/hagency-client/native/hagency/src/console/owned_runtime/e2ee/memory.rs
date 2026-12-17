@@ -2,7 +2,7 @@
 //! never writes memory: a person's client does, on Accept. A plaintext room
 //! keeps entries as `io.hagency.memory` state; an encrypted room keeps them as
 //! encrypted `io.hagency.memory` timeline events, rebuilt here by a bounded
-//! backward scan (ADR 0013). Nothing is ever read from state in an encrypted room.
+//! backward scan (ADR 0018). Nothing is ever read from state in an encrypted room.
 use super::{history::unavailable_reason, *};
 use hagency_runtime::room_memory::{MEMORY_STATE_TYPE, PowerLevels};
 use hagency_runtime::room_memory_timeline::{ScanKind, ScanPage, ScanState, ScanStep, TimelineScan, SCAN_PAGE_EVENTS};
