@@ -170,7 +170,9 @@ let pick_search_result=fn(){A.who_pick_hit(0)}
         widget.children(&mut |_, child| find_text(&child, text, matches));
     }
     let (mut cx, card) = fixture_with_open(source, open);
-    let viewport = dvec2(458., 520.);
+    // A narrow window: the selected account must fit its width. The height only
+    // has to hold the whole page, which grew after this test was written.
+    let viewport = dvec2(458., 800.);
     draw_card_in_viewport(&mut cx, &card, viewport);
     assert!(card.call_script_fn(&mut cx, id!(show_search_result), &[]));
     cx.handle_script_tasks();
