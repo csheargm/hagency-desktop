@@ -13,6 +13,7 @@ struct Handles {
     blocked: bool,
     requests: Vec<String>,
     mutation_error: Option<String>,
+    policy_requests: Vec<(String, Value, bool)>,
 }
 
 struct Fixture {
@@ -78,6 +79,14 @@ impl Fixture {
                                             (Ok(Value::Null), behavior == 100)
                                         }
                                     }
+                                    Call::Execute {command,..} => {
+                                        state.policy_requests.push((request.request_id.clone(),command,false));
+                                        (Err(Failure::from(error(503,"daemon_command_pending"))),false)
+                                    }
+                                    Call::RecoverAgentPolicy {command,..} => {
+                                        state.policy_requests.push((request.request_id.clone(),command,true));
+                                        (Err(Failure {status:409,code:"agent_policy_not_applied".into(),terminal:true}),false)
+                                    }
                                     _ => panic!("unexpected lifecycle call"),
                                 }
                             };
@@ -130,6 +139,54 @@ impl Fixture {
         .await
         .expect("remote handle cleanup did not arrive");
     }
+}
+
+#[tokio::test]
+async fn expired_agent_policy_save_recovers_original_payload_without_replaying() {
+    let fixture = Fixture::start();
+    let original = Command::AgentConfiguration {agent_id:"agent".into(),expected_generation:1,idempotency_key:"original-key".into(),
+        command:Box::new(Command::Local {agent_id:"agent".into(),action:LocalAction::SaveAgentPolicy,
+            binding_id:None,requester:None,input:Some(serde_json::json!({"expectedRevision":3,"policy":{"fixture":true}}))})};
+    assert_eq!(fixture.controller.execute(original.clone()).await.unwrap_err().code,"daemon_command_pending");
+    let id = fixture.controller.pending_commands().unwrap()[0].request_id.clone();
+    let reopened = ControllerClient::new(fixture._home.path().into(),"@owner:test".into(),"https://test/".into(),1);
+    let foreign = ControllerClient::new(fixture._home.path().into(),"@owner:test".into(),"https://other/".into(),1);
+    assert!(foreign.pending_agent_policy_saves().unwrap().is_empty());
+    let pending = reopened.pending_agent_policy_saves().unwrap();
+    assert_eq!(pending.len(),1);
+    assert_eq!(pending[0],serde_json::json!({"id":id,"agentId":"agent","operation":"agent.policy","state":"unknown"}));
+    let db = rusqlite::Connection::open(fixture._home.path().join("controllers/pending.sqlite3")).unwrap();
+    db.execute("UPDATE pending SET retry_until_ms=1", []).unwrap();
+    let mut changed = original.clone();
+    if let Command::AgentConfiguration {idempotency_key,..} = &mut changed { *idempotency_key = "fresh-key".into(); }
+    assert_eq!(reopened.execute(changed.clone()).await.unwrap_err().code,"agent_policy_recovery_required");
+    let result = reopened.execute(Command::RecoverAgentPolicySave {id:id.clone()}).await.unwrap();
+    assert_eq!(result["policyRecovery"],"not_applied");
+    assert_eq!(result["configurationKey"],"original-key");
+    assert!(reopened.pending_commands().unwrap().is_empty());
+    let payload = encode(&original).unwrap();
+    assert_eq!(fixture.handles.lock().unwrap().policy_requests,
+        vec![(id.clone(),payload.clone(),false),(id.clone(),payload,true)]);
+    assert_eq!(reopened.execute(changed).await.unwrap_err().code,"daemon_command_pending");
+    assert_ne!(reopened.pending_commands().unwrap()[0].request_id,id);
+}
+
+#[tokio::test]
+async fn expired_legacy_agent_policy_save_accepts_only_original_fingerprint_for_recovery() {
+    let fixture = Fixture::start();
+    let original = Command::Local {agent_id:"agent".into(),action:LocalAction::SaveAgentPolicy,
+        binding_id:None,requester:None,input:Some(serde_json::json!({"expectedRevision":3,"policy":{"fixture":true}}))};
+    let payload = encode(&original).unwrap();
+    let call = Call::Execute {controller:String::new(),command:payload.clone()};
+    let key = fingerprint("@owner:test","owner",&call).unwrap();
+    let journal = fixture.controller.journal().unwrap();
+    let id = journal.pending_for("@owner:test",&key).unwrap();
+    let db = rusqlite::Connection::open(fixture._home.path().join("controllers/pending.sqlite3")).unwrap();
+    db.execute("UPDATE pending SET retry_until_ms=1", []).unwrap();
+    assert!(fixture.controller.pending_agent_policy_saves().unwrap().is_empty());
+    assert_eq!(fixture.controller.execute(original).await.unwrap_err().code,"agent_policy_not_applied");
+    assert_eq!(fixture.handles.lock().unwrap().policy_requests,vec![(id,payload,true)]);
+    assert!(fixture.controller.pending_commands().unwrap().is_empty());
 }
 
 impl Drop for Fixture {

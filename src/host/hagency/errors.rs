@@ -31,6 +31,11 @@ pub(crate) fn known_code(code: &str) -> Option<&'static str> {
         "daemon_bridge_journal_unavailable",
         "daemon_command_recovery_required",
         "daemon_command_receipt_expired",
+        "agent_policy_not_applied",
+        "agent_policy_superseded",
+        "agent_policy_recovery_needs_current_settings",
+        "agent_policy_recovery_required",
+        "agent_policy_recovery_device_changed",
         "shared_claude_sandbox_unsupported",
         "shared_claude_container_unavailable",
         "shared_execution_launch_unavailable",
@@ -101,6 +106,26 @@ pub(crate) fn message(code: &str) -> Option<&'static str> {
         "daemon_bridge_result_too_large" | "daemon_bridge_journal_unavailable" | "daemon_command_recovery_required" | "daemon_command_receipt_expired" => (
             "The service cannot confirm the original operation from its saved receipt. Keep this request and its identity; check the current resource state before attempting recovery.",
             "服务无法根据已保存的回执确认原操作。请保留此请求及其标识，先检查当前资源状态，再尝试恢复。",
+        ),
+        "agent_policy_not_applied" => (
+            "The original Agent permission save did not take effect. Reopen the permissions and save again.",
+            "原 Agent 权限保存未生效。请重新打开权限并保存。",
+        ),
+        "agent_policy_superseded" => (
+            "A later save superseded the original permission request. Review the current settings.",
+            "原权限请求已被后续保存取代，请核对当前设置。",
+        ),
+        "agent_policy_recovery_needs_current_settings" => (
+            "The original save is unconfirmed. To replace it, review and save the desired permissions on the original execution device, then check the unfinished request again.",
+            "原保存尚未确认。如需替换，请在原执行设备核对并保存所需权限，再检查未完成请求。",
+        ),
+        "agent_policy_recovery_required" => (
+            "An earlier permission save is still unconfirmed. Check the unfinished request in Agents. If it is missing from the list, reopen and save the exact original draft to check it.",
+            "先前的权限保存尚未确认。请在 Agent 的未完成请求中检查原保存。若列表里没有记录，请重新打开并保存完全相同的原设置以检查结果。",
+        ),
+        "agent_policy_recovery_device_changed" => (
+            "The Agent's execution device or assignment changed. Return to the original device and check the unfinished request again.",
+            "Agent 的执行设备或分配已变化。请返回原设备，再检查未完成请求。",
         ),
         "shared_claude_sandbox_unsupported" => (
             "This computer cannot run pool Agents in the built-in sandbox, which exists only on macOS. In Agent → Hosting, turn on \"Run this resource's Agents in containers\" and make sure Docker is running.",

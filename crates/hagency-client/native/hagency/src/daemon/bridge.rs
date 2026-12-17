@@ -179,6 +179,10 @@ pub enum Call {
         controller: String,
         command: Value,
     },
+    RecoverAgentPolicy {
+        controller: String,
+        command: Value,
+    },
     SignOut {
         controller: String,
     },
@@ -268,6 +272,7 @@ fn owner_mutation(command: &crate::native_owner::Command) -> bool {
             | Command::ScopeServiceState { .. }
             | Command::LoginStatus
             | Command::AgentCommands
+            | Command::RecoverAgentPolicySave { .. }
             | Command::Creations
             | Command::Creation { .. }
             | Command::Binding {

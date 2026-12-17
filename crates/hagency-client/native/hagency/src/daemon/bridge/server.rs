@@ -35,6 +35,17 @@ where
 const LEASE_TTL: Duration = Duration::from_secs(120);
 const MAX_CONTROLLERS: usize = 16;
 const MAX_MANAGERS: usize = 64;
+
+fn owner_execute_failure(error: NativeError, policy_save: bool) -> Failure {
+    let mut receipt = Failure::from(error);
+    if policy_save && matches!((receipt.status, receipt.code.as_str()),
+        (409, "agent_policy_not_applied" | "agent_policy_superseded" | "local_policy_conflict" | "local_revision_conflict" | "invalid_local_policy")
+        | (400, "invalid_arguments" | "invalid_local_policy"))
+    {
+        receipt.terminal = true;
+    }
+    receipt
+}
 struct Controller {
     epoch: u64,
     generation: u64,
@@ -466,17 +477,58 @@ impl Bridge {
                     return Err(error(401, "management_scope_changed"));
                 }
                 let until = Instant::now() + LEASE_TTL;
-                let result = owner_handle
-                    .execute_guarded(
-                        command,
-                        Arc::new(move || live.load(Ordering::Acquire) && Instant::now() < until),
-                    )
-                    .await
-                    .map_err(Failure::from);
+                let admitted = Arc::new(move || live.load(Ordering::Acquire) && Instant::now() < until);
+                let policy_save = NativeOwner::agent_policy_save_target(&command).is_some();
+                let result = if policy_save {
+                    owner_handle.execute_agent_policy_save(command, admitted,
+                        |previous,scope| self.journal.advance_native_pin(request_id, previous, scope)).await
+                } else {
+                    owner_handle.execute_guarded(command, admitted).await
+                }.map_err(|error| owner_execute_failure(error, policy_save));
                 if mutation {
                     self.journal.finish(request_id, &result)?;
                     receipt_recorded.store(super::terminal_receipt(&result),Ordering::Release);
                 }
+                result.map_err(Failure::native)
+            }
+            Call::RecoverAgentPolicy {controller, command} => {
+                let live = self.validate(&controller, generation)?;
+                let command: Command = decode(command)?;
+                if NativeOwner::agent_policy_save_target(&command).is_none() {
+                    return Err(error(400, "invalid_management_arguments"));
+                }
+                let native = native.ok_or_else(|| error(503, "owner_daemon_hosting_required"))?;
+                let original = Call::Execute {controller, command:encode(&command)?};
+                let fingerprint = super::client::fingerprint(owner, "owner", &original)?;
+                match self.journal.admit(request_id, &fingerprint)? {
+                    Admission::Pending => return Err(error(503, "daemon_command_pending")),
+                    Admission::Result(result) => {
+                        receipt_recorded.store(true, Ordering::Release);
+                        return result.map_err(Failure::native);
+                    }
+                    Admission::RecoveryRequired => {
+                        if !self.journal.reenter(request_id)? {
+                            return Err(error(503, "daemon_command_pending"));
+                        }
+                    }
+                    Admission::New => {
+                        let result = Err(owner_execute_failure(error(409, "agent_policy_not_applied"), true));
+                        self.journal.finish(request_id, &result)?;
+                        receipt_recorded.store(true, Ordering::Release);
+                        return result.map_err(Failure::native);
+                    }
+                }
+                let until = Instant::now() + LEASE_TTL;
+                let result = match self.journal.native_pin(request_id) {
+                    Ok(scope) => native.recover_agent_policy_save(command, scope.as_deref(),
+                        Arc::new(move || live.load(Ordering::Acquire) && Instant::now() < until),
+                        |previous,scope| self.journal.advance_native_pin(request_id, previous, scope)).await,
+                    Err(error) => Err(error),
+                }.map_err(|error| owner_execute_failure(error, true));
+                // A confirmed non-application settles this original ID too.
+                // A delayed original frame can only read the tombstone.
+                self.journal.finish(request_id, &result)?;
+                receipt_recorded.store(super::terminal_receipt(&result), Ordering::Release);
                 result.map_err(Failure::native)
             }
             #[cfg(feature = "resource-adoption")]
@@ -1267,6 +1319,15 @@ async fn matching_native_receipt(manager: &Arc<NativeManagement>, operation: Ope
 #[cfg(test)]
 mod receipt_matching_tests {
     use super::*;
+    #[test]
+    fn first_policy_save_refusals_keep_their_codes_and_settle_receipts() {
+        for code in ["local_revision_conflict", "invalid_local_policy"] {
+            let refusal = owner_execute_failure(error(409, code), true);
+            assert_eq!((refusal.status, refusal.code.as_str()), (409, code));
+            assert!(super::super::terminal_receipt(&Err(refusal)));
+            assert!(!owner_execute_failure(error(409, code), false).terminal);
+        }
+    }
     #[test]
     fn native_refusal_settles_only_matching_original_payload_and_releases_bridge_id() {
         let args=serde_json::json!([{"commandId":"rename-1","resourceId":"resource-1","name":"new","expectedRevision":3}]);

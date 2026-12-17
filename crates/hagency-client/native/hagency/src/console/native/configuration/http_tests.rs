@@ -24,6 +24,10 @@ struct State {
     completions: Vec<Value>,
     lost: bool,
     old_server: bool,
+    policy_posts: Vec<Value>,
+    conflict_readback: Option<Value>,
+    conflict_returns_http_409: bool,
+    policy_reads: usize,
 }
 async fn fixture() -> (String, Arc<StdMutex<State>>, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -77,6 +81,7 @@ async fn fixture() -> (String, Arc<StdMutex<State>>, tokio::task::JoinHandle<()>
                 }
                 let input: Value =
                     serde_json::from_slice(&raw[split..split + len]).unwrap_or(Value::Null);
+                let mut status = "200 OK";
                 let value = {
                     let mut s = state.lock().unwrap();
                     let until = now() + 30000;
@@ -132,6 +137,36 @@ async fn fixture() -> (String, Arc<StdMutex<State>>, tokio::task::JoinHandle<()>
                                 json!({"request":null})
                             }
                         }
+                        "/hagency/api/v1/agents/agent_a/configuration/requests" if input["operation"] == "agent_policy" => {
+                            assert_eq!(input["input"],json!({}));
+                            assert_ne!(input["idempotencyKey"],"original-key");
+                            s.policy_reads+=1;
+                            json!({"request":{"id":"cfg_read","agentId":"agent_a","agentGeneration":1,"executionDeviceId":"dev_a",
+                                "deviceGeneration":1,"operation":"agent_policy","input":{},"state":"succeeded",
+                                "createdAtMs":0,"expiresAtMs":1,"claimedAtMs":0,"completedAtMs":0,
+                                "result":s.conflict_readback,"errorCode":null}})
+                        }
+                        "/hagency/api/v1/agents/agent_a/configuration/requests" => {
+                            if let Some(original) = s.policy_posts.first() { assert_eq!(original,&input); }
+                            s.policy_posts.push(input.clone());
+                            if s.policy_posts.len() == 1 { return; }
+                            if s.conflict_readback.is_some() && s.conflict_returns_http_409 {
+                                status = "409 Conflict";
+                                json!({"code":"local_revision_conflict"})
+                            } else {
+                                let mut work = json!({"id":"cfg_a","agentId":"agent_a","agentGeneration":1,"executionDeviceId":"dev_a",
+                                    "deviceGeneration":1,"operation":input["operation"],"input":input["input"],"state":"expired",
+                                    "createdAtMs":0,"expiresAtMs":1,"claimedAtMs":null,"completedAtMs":null,"result":null,"errorCode":null});
+                                if s.conflict_readback.is_some() {
+                                    work["state"]="failed".into();
+                                    work["claimedAtMs"]=0.into();
+                                    work["completedAtMs"]=0.into();
+                                    work["errorCode"]="local_revision_conflict".into();
+                                    s.work=Some(work.clone());
+                                }
+                                json!({"request":work})
+                            }
+                        }
                         "/hagency/api/v1/agents/agent_a/configuration/requests/cfg_a" => {
                             json!({"request":s.work})
                         }
@@ -154,7 +189,7 @@ async fn fixture() -> (String, Arc<StdMutex<State>>, tokio::task::JoinHandle<()>
                 };
                 let body = serde_json::to_vec(&value).unwrap();
                 let header = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
                     body.len()
                 );
                 let _ = stream.write_all(header.as_bytes()).await;
@@ -174,6 +209,79 @@ async fn open(root: &Path, base: &str) -> NativeOwner {
         let _ = task.await;
     }
     native
+}
+fn original_policy_command() -> Command {
+    Command::AgentConfiguration {agent_id:"agent_a".into(),expected_generation:1,idempotency_key:"original-key".into(),
+        command:Box::new(Command::Local {agent_id:"agent_a".into(),action:LocalAction::SaveAgentPolicy,binding_id:None,requester:None,
+            input:Some(json!({"expectedRevision":3,"policy":{"budget":{"limit":"Unlimited","period":"Lifetime"},"requests":"Allow","high_risk":"Deny"}}))})}
+}
+#[tokio::test]
+async fn lost_policy_post_receipt_reuses_the_exact_key_and_input() {
+    let (base,state,server) = fixture().await;
+    let root = hagency_platform::legacy_writer::test_support::initialized_tempdir().unwrap();
+    let native = open(&root.path().join("state"), &base).await;
+    let command = original_policy_command();
+    let stored = StdMutex::new(None::<String>);
+    let save = |previous:Option<&str>, next:&str| {
+        let mut stored = stored.lock().unwrap();
+        assert_eq!(stored.as_deref(),previous);
+        *stored=Some(next.into());
+        Ok(())
+    };
+    assert_eq!(native.execute_agent_policy_save(command.clone(),Arc::new(||true),&save).await.unwrap_err().code,"server_unavailable");
+    let original = stored.lock().unwrap().clone().unwrap();
+    assert!(serde_json::from_str::<PolicyRequestReceipt>(&original).unwrap().request_id.is_none());
+    assert_eq!(native.recover_agent_policy_save(command,Some(&original),Arc::new(||true),&save).await.unwrap_err().code,"agent_policy_not_applied");
+    let recovered = stored.lock().unwrap().clone().unwrap();
+    assert_eq!(serde_json::from_str::<PolicyRequestReceipt>(&recovered).unwrap().request_id.as_deref(),Some("cfg_a"));
+    assert_eq!(state.lock().unwrap().policy_posts.len(),2);
+    native.shutdown().await;
+    server.abort();
+}
+
+async fn policy_conflict_readback(http_409: bool, current_requests: &str) -> Result<Value,NativeError> {
+    let (base,state,server) = fixture().await;
+    let root = hagency_platform::legacy_writer::test_support::initialized_tempdir().unwrap();
+    let native = open(&root.path().join("state"),&base).await;
+    {
+        let mut state = state.lock().unwrap();
+        state.conflict_returns_http_409=http_409;
+        state.conflict_readback=Some(json!({"agentId":"agent_a","policy":{"revision":4,
+            "policy":{"budget":{"limit":"Unlimited","period":"Lifetime"},"requests":current_requests,"high_risk":"Deny"}},
+            "usage":{"spent":0,"held":0},"modelProfile":null}));
+    }
+    let stored = StdMutex::new(None::<String>);
+    let save = |previous:Option<&str>, next:&str| {
+        let mut stored = stored.lock().unwrap();
+        assert_eq!(stored.as_deref(),previous);
+        *stored=Some(next.into());
+        Ok(())
+    };
+    let command = original_policy_command();
+    assert_eq!(native.execute_agent_policy_save(command.clone(),Arc::new(||true),&save).await.unwrap_err().code,"server_unavailable");
+    let original = stored.lock().unwrap().clone().unwrap();
+    let result = native.recover_agent_policy_save(command.clone(),Some(&original),Arc::new(||true),&save).await;
+    if !http_409 {
+        let receipt = stored.lock().unwrap().clone().unwrap();
+        assert_eq!(serde_json::from_str::<PolicyRequestReceipt>(&receipt).unwrap().request_id.as_deref(),Some("cfg_a"));
+        let rechecked = native.recover_agent_policy_save(command,Some(&receipt),Arc::new(||true),&save).await;
+        assert_eq!(rechecked.unwrap_err().code,"agent_policy_superseded");
+    }
+    assert_eq!(state.lock().unwrap().policy_posts.len(),2);
+    assert_eq!(state.lock().unwrap().policy_reads,if http_409 {1} else {2});
+    native.shutdown().await;
+    server.abort();
+    result
+}
+
+#[tokio::test]
+async fn policy_repost_revision_conflict_confirms_matching_readback() {
+    assert_eq!(policy_conflict_readback(true,"Allow").await.unwrap()["policy"]["revision"],4);
+}
+
+#[tokio::test]
+async fn policy_repost_revision_conflict_reports_superseded_readback() {
+    assert_eq!(policy_conflict_readback(false,"Deny").await.unwrap_err().code,"agent_policy_superseded");
 }
 #[tokio::test]
 async fn idle_configuration_journal_does_not_create_open_or_migrate_personal_database() {

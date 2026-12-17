@@ -775,7 +775,30 @@ impl Service {
         }
         let result = if let Some(remote) = self.remote_client().await? {
             if matches!(command, Command::Logout) { remote.sign_out().await.map(|_| Value::Null) }
-            else { remote.execute(command).await }
+            else if matches!(command, Command::AgentCommands) {
+                let policy_saves = remote.pending_agent_policy_saves();
+                match remote.execute(command).await {
+                    Ok(mut value) => {
+                        if let (Some(commands), Ok(mut pending)) = (value["commands"].as_array_mut(), policy_saves) {
+                            commands.append(&mut pending);
+                        }
+                        Ok(value)
+                    }
+                    Err(_) if policy_saves.as_ref().is_ok_and(|pending| !pending.is_empty()) => {
+                        policy_saves.map(|commands|serde_json::json!({"commands":commands,"policyRecoveryOnly":true}))
+                    }
+                    Err(error) => Err(error),
+                }
+            } else {
+                let save_policy = matches!(&command, Command::Local {action:LocalAction::SaveAgentPolicy,..})
+                    || matches!(&command,Command::AgentConfiguration {command,..}
+                        if matches!(command.as_ref(),Command::Local {action:LocalAction::SaveAgentPolicy,..}));
+                remote.execute(command).await.map_err(|error| {
+                    if save_policy && matches!(error.code.as_str(),"daemon_command_pending"|"daemon_command_recovery_required"|"daemon_command_receipt_expired"|"configuration_outcome_unknown") {
+                        NativeError {status:error.status,code:"agent_policy_recovery_required".into()}
+                    } else {error}
+                })
+            }
         } else {
             self.native_owner().await?.execute(command).await
         }.map_err(|e| e.code);

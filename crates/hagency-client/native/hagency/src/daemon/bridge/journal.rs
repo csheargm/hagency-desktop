@@ -5,7 +5,6 @@ use super::error;
 use super::Failure;
 use crate::native_owner::NativeError;
 use rusqlite::{Connection, params};
-#[cfg(any(unix, test))]
 use rusqlite::OptionalExtension;
 #[cfg(any(unix, test))]
 use serde_json::Value;
@@ -177,6 +176,15 @@ impl Journal {
         Ok(())
     }
     #[cfg(any(unix, test))]
+    pub(super) fn advance_native_pin(&self, id: &str, previous: Option<&str>, native: &str) -> Result<(), NativeError> {
+        let Some(previous) = previous else { return self.pin_native(id,native); };
+        let n = self.0.lock().map_err(|_|error(503,"daemon_bridge_journal_unavailable"))?
+            .execute("UPDATE calls SET native_id=?1 WHERE id=?2 AND recovery_version=1 AND native_id=?3",
+                params![native,id,previous]).map_err(|_|error(503,"daemon_bridge_journal_unavailable"))?;
+        if n != 1 { return Err(error(409,"daemon_command_recovery_required")); }
+        Ok(())
+    }
+    #[cfg(any(unix, test))]
     pub fn finish(&self, id: &str, result: &Result<Value, Failure>) -> Result<(), NativeError> {
         self.2.lock().map_err(|_| error(503, "daemon_bridge_journal_unavailable"))?.insert(id.into(), result.clone());
         let raw = serde_json::to_string(result)
@@ -213,6 +221,30 @@ impl Journal {
             .and_then(|mut s| s.query_map([owner], |r| { let created_at_ms: u64 = r.get(1)?; Ok(PendingCommand { request_id:r.get(0)?, created_at_ms, retry_until_ms:r.get(2)? }) })?.collect())
             .map_err(|_| error(503, "daemon_bridge_journal_unavailable"))
     }
+    pub(super) fn pending_id(&self, owner: &str, fingerprint: &str) -> Result<Option<String>, NativeError> {
+        self.0.lock().map_err(|_| error(503, "daemon_bridge_journal_unavailable"))?
+            .query_row("SELECT id FROM pending WHERE owner=?1 AND fingerprint=?2", params![owner,fingerprint], |row| row.get(0))
+            .optional().map_err(|_| error(503, "daemon_bridge_journal_unavailable"))
+    }
+    // The controller and server have separate journals. A controller's
+    // calls row carries the original payload alongside its pending ID;
+    // the server uses its own row to record admission and the receipt.
+    pub(super) fn retain_pending_payload(&self, owner: &str, id: &str, fingerprint: &str, payload: &str) -> Result<(), NativeError> {
+        let affected = self.0.lock().map_err(|_| error(503,"daemon_bridge_journal_unavailable"))?
+            .execute("INSERT INTO calls(id,fingerprint,recovery_version,native_id)
+                SELECT id,fingerprint,1,?4 FROM pending WHERE owner=?1 AND id=?2 AND fingerprint=?3
+                ON CONFLICT(id) DO UPDATE SET native_id=excluded.native_id
+                WHERE calls.fingerprint=excluded.fingerprint AND calls.native_id=excluded.native_id", params![owner,id,fingerprint,payload])
+            .map_err(|_| error(503,"daemon_bridge_journal_unavailable"))?;
+        if affected != 1 { return Err(error(409,"daemon_command_recovery_required")); }
+        Ok(())
+    }
+    pub(super) fn pending_payload(&self, owner: &str, id: &str) -> Result<Option<String>, NativeError> {
+        self.0.lock().map_err(|_| error(503,"daemon_bridge_journal_unavailable"))?
+            .query_row("SELECT calls.native_id FROM pending JOIN calls USING(id,fingerprint)
+                WHERE pending.owner=?1 AND pending.id=?2 AND calls.recovery_version=1 AND calls.native_id IS NOT NULL", params![owner,id], |row| row.get(0))
+            .optional().map_err(|_| error(503,"daemon_bridge_journal_unavailable"))
+    }
     /// Explicitly reopen recovery of this original command; never mint a new ID.
     pub fn resume_pending(&self, owner: &str, id: &str) -> Result<(), NativeError> {
         let n = self.0.lock().map_err(|_| error(503, "daemon_bridge_journal_unavailable"))?
@@ -231,14 +263,14 @@ impl Journal {
         Ok(())
     }
     pub fn clear(&self, fingerprint: &str, id: &str) -> Result<(), NativeError> {
-        self.0
-            .lock()
-            .map_err(|_| error(503, "daemon_bridge_journal_unavailable"))?
-            .execute(
-                "DELETE FROM pending WHERE fingerprint=?1 AND id=?2",
-                params![fingerprint, id],
-            )
-            .map_err(|_| error(503, "daemon_bridge_journal_unavailable"))?;
+        let mut db = self.0.lock().map_err(|_| error(503, "daemon_bridge_journal_unavailable"))?;
+        let tx = db.transaction().map_err(|_| error(503,"daemon_bridge_journal_unavailable"))?;
+        tx.execute("DELETE FROM calls WHERE fingerprint=?1 AND id=?2 AND EXISTS (
+            SELECT 1 FROM pending WHERE fingerprint=?1 AND id=?2)",params![fingerprint,id])
+            .map_err(|_| error(503,"daemon_bridge_journal_unavailable"))?;
+        tx.execute("DELETE FROM pending WHERE fingerprint=?1 AND id=?2",params![fingerprint,id])
+            .map_err(|_| error(503,"daemon_bridge_journal_unavailable"))?;
+        tx.commit().map_err(|_| error(503,"daemon_bridge_journal_unavailable"))?;
         Ok(())
     }
 }
