@@ -4450,7 +4450,10 @@ A.connect = fn(){
         // In any workspace, and on the chooser: an account that decides admission sees what waits.
         if H.entry_role!="admin" {A.adm_pending_load()}
         if H.entry_role=="owner" && H.page=="overview" && H.command==nil{A.open_accounts()}else{A.refresh()}
-        if first_run {A.save() A.native_open("first_local_agent")}
+        // Not A.native_open: the refresh above holds the shared busy lock, and
+        // A.request drops a call made while it is held. Opening a native dialog
+        // needs no lock and must not wait for the page to load.
+        if first_run {A.save() host.request("hagency.navigation.open", {destination:"first_local_agent"}, fn(r){})}
     })
 }
 A.navigate = fn(page){

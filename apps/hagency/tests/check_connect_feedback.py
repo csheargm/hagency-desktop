@@ -10,6 +10,9 @@ import argparse, json, subprocess
 from pathlib import Path
 from check_full_bundle import APP, fixture
 
+# A first connect saves the onboarding draft (A.save writes it through fs).
+FS = 'let fs_writes = []\nlet fs={exists:fn(path){return false} read:fn(path){return "{}"} write:fn(path,data){fs_writes.push(path) return true}}\n'
+
 SETUP = '''
 let H = mod.hagency let A = mod.connect_feedback_actions let host = mod.connect_feedback_host
 let calls = [] let replies = [] let delays = [] let redraws = 0
@@ -126,6 +129,19 @@ assert(s != nil && s.enabled)
 assert(find(v, "retry") == nil)
 assert(find(v, "notice").visible && find(v, "notice").text == A.t("A fresh sign-in is needed for Hagency.", "Hagency 需要重新登录。"))
 ''',
+    'first_run_opens_the_agent_dialog_while_the_page_loads': '''
+A.open_accounts = fn(){}
+A.adm_pending_load = fn(){}
+H.restored = true
+A.connect()
+replies[0]({is_ok:true data:{protocol:"hagency-management-v1" account:"@owner:example.org" features:[]}})
+// The page refresh is still reading: it holds the shared busy lock.
+assert(H.busy && H.entry_role == "manager" && !H.entry_choosing)
+let opened = []
+for c in calls { if c.service == "hagency.navigation.open" {opened.push(c)} }
+assert(opened.len() == 1 && opened[0].args.destination == "first_local_agent")
+assert(fs_writes.len() == 1 && fs_writes[0] == "onboarding-v1.json")
+''',
     'connect_success_clears_hold_at_0ms_and_timer_is_noop': '''
 A.refresh = fn(){}
 A.open_accounts = fn(){}
@@ -137,6 +153,8 @@ A.connect()
 assert(delays.len() == 1)
 replies[0]({is_ok:true data:{protocol:"hagency-management-v1" account:"@owner:example.org" features:[]}})
 assert(H.ready && !H.busy && !H.connecting && !H.connect_hold && !A.connect_pending())
+// First run: the Agent manager workspace is chosen and saved, no chooser.
+assert(H.entry_role == "manager" && !H.entry_choosing && fs_writes.len() == 1 && fs_writes[0] == "onboarding-v1.json")
 let before_redraws = redraws
 delays[0].done()
 assert(redraws == before_redraws && H.ready && !H.connect_hold)
@@ -160,7 +178,7 @@ def main():
     setup = SETUP.replace('@@WELCOME@@', welcome).replace('@@HEADING@@', heading).replace('@@NOTICE@@', notice)
     results = []
     for language in ['en', 'zh-CN']:
-        prefix = fixture(s + '\nmod.connect_feedback_actions=A\nmod.connect_feedback_host=host\n', language)
+        prefix = fixture(FS + s + '\nmod.connect_feedback_actions=A\nmod.connect_feedback_host=host\n', language)
         for name, case in CASES.items():
             script = a.output / f'{language}-{name}.splash'
             script.write_text(prefix + setup + case + '\ntrue\n')
