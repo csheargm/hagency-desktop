@@ -500,14 +500,28 @@ mod tests {
     #[test]
     fn a_wakeup_opens_the_session_with_a_turns_room_tools() {
         use hagency_runtime::room_memory::{MEMORY_LIST_TOOL, MEMORY_PROPOSE_TOOL};
+        use hagency_runtime::room_skills::{SKILL_PROPOSE_TOOL, SKILL_READ_TOOL};
         use hagency_runtime::room_tools::{
             ROOM_FILE_TOOLS, ROOM_HISTORY_TOOL, ROOM_ROLE_TOOLS, ROOM_TIMER_TOOLS,
         };
         let tools = RoomTools::personal();
-        assert!(tools == RoomTools::history_and_files().with_timers().with_roles().with_memory());
+        assert!(
+            tools
+                == RoomTools::history_and_files()
+                    .with_timers()
+                    .with_roles()
+                    .with_memory()
+                    .with_skills()
+        );
         let definitions = tools.definitions();
         let names: Vec<&str> = definitions.iter().filter_map(|d| d["name"].as_str()).collect();
-        let expected = [ROOM_HISTORY_TOOL, MEMORY_LIST_TOOL, MEMORY_PROPOSE_TOOL];
+        let expected = [
+            ROOM_HISTORY_TOOL,
+            MEMORY_LIST_TOOL,
+            MEMORY_PROPOSE_TOOL,
+            SKILL_READ_TOOL,
+            SKILL_PROPOSE_TOOL,
+        ];
         for tool in ROOM_FILE_TOOLS.iter().chain(&ROOM_TIMER_TOOLS).chain(&ROOM_ROLE_TOOLS).chain(&expected) {
             assert!(names.contains(tool), "{tool} is missing from {names:?}");
         }

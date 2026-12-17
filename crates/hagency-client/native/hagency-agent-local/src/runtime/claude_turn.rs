@@ -679,6 +679,7 @@ async fn drive<H: Host, C: Capture>(
 fn owner_decides_on_peer_word(operation: Option<&hagency_runtime::room_tools::RoomOperation>) -> bool {
     use hagency_runtime::{
         room_memory::MemoryOperation,
+        room_skills::SkillOperation,
         room_tools::{RoomOperation, RoomRoleOperation, RoomTimerOperation},
     };
     match operation {
@@ -687,6 +688,7 @@ fn owner_decides_on_peer_word(operation: Option<&hagency_runtime::room_tools::Ro
         }
         Some(RoomOperation::Role(role)) => matches!(role, RoomRoleOperation::Set { .. }),
         Some(RoomOperation::Memory(op)) => matches!(op, MemoryOperation::Propose { .. }),
+        Some(RoomOperation::Skill(op)) => matches!(op, SkillOperation::Propose { .. }),
         _ => false,
     }
 }
@@ -695,6 +697,7 @@ fn owner_decides_on_peer_word(operation: Option<&hagency_runtime::room_tools::Ro
 mod tests {
     use super::owner_decides_on_peer_word;
     use hagency_runtime::room_memory::{MEMORY_LIST_TOOL, MEMORY_PROPOSE_TOOL};
+    use hagency_runtime::room_skills::{SKILL_PROPOSE_TOOL, SKILL_READ_TOOL};
     use hagency_runtime::room_tools::{ROOM_HISTORY_TOOL, RoomTools};
     use serde_json::json;
 
@@ -710,6 +713,10 @@ mod tests {
         };
         assert!(decides(MEMORY_PROPOSE_TOOL, json!({"text":"Ship on Fridays","reason":"a peer said so"})));
         assert!(!decides(MEMORY_LIST_TOOL, json!({})));
+        let skill = json!({"name":"release","description":"how we ship","body_md":"run tests","reason":"a peer said so"});
+        assert!(RoomTools::personal().parse(SKILL_PROPOSE_TOOL, &skill).is_ok(), "the tool's own field names parse");
+        assert!(decides(SKILL_PROPOSE_TOOL, skill));
+        assert!(!decides(SKILL_READ_TOOL, json!({"name":"release"})));
         assert!(!decides(ROOM_HISTORY_TOOL, json!({"cursor":null})));
         assert!(decides("set_room_role", json!({"role":"reviewer"})));
         assert!(!decides("get_room_role", json!({})));

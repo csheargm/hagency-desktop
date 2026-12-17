@@ -278,13 +278,14 @@ pub struct RoomTools {
     timers: bool,
     roles: bool,
     memory: bool,
+    skills: bool,
 }
 impl RoomTools {
     pub fn history() -> Self {
-        Self { files: false, timers: false, roles: false, memory: false }
+        Self { files: false, timers: false, roles: false, memory: false, skills: false }
     }
     pub fn history_and_files() -> Self {
-        Self { files: true, timers: false, roles: false, memory: false }
+        Self { files: true, timers: false, roles: false, memory: false, skills: false }
     }
     /// Also the conversation's timers. Only a host that keeps and fires them
     /// offers these: an owner's own computer, for the owner's local Agents.
@@ -301,11 +302,19 @@ impl RoomTools {
     pub fn with_memory(self) -> Self {
         Self { memory: true, ..self }
     }
+    /// Add the read-only team skills tool; hosts opt in per runtime.
+    pub fn with_skills(self) -> Self {
+        Self { skills: true, ..self }
+    }
     /// Every tool of a personal Agent's session. Its turns and its timer
     /// wakeups open the same retained session, so both use this one set: a
     /// session opened with a different set is replaced as "room tools changed".
     pub fn personal() -> Self {
-        Self::history_and_files().with_timers().with_roles().with_memory()
+        Self::history_and_files()
+            .with_timers()
+            .with_roles()
+            .with_memory()
+            .with_skills()
     }
     pub fn definitions(self) -> Vec<Value> {
         let mut definitions = vec![history_definition()];
@@ -320,6 +329,9 @@ impl RoomTools {
         }
         if self.memory {
             definitions.extend(crate::room_memory::definitions());
+        }
+        if self.skills {
+            definitions.extend(crate::room_skills::definitions());
         }
         definitions
     }
@@ -344,6 +356,8 @@ impl RoomTools {
             Ok(RoomOperation::Role(RoomRoleOperation::read(tool, arguments)))
         } else if self.memory && crate::room_memory::is_memory_tool(name) {
             crate::room_memory::parse(name, arguments).map(RoomOperation::Memory)
+        } else if self.skills && crate::room_skills::is_skill_tool(name) {
+            crate::room_skills::parse(name, arguments).map(RoomOperation::Skill)
         } else {
             Err(Error::Unsupported)
         }
@@ -356,6 +370,7 @@ pub enum RoomOperation {
     Timer(RoomTimerOperation),
     Role(RoomRoleOperation),
     Memory(crate::room_memory::MemoryOperation),
+    Skill(crate::room_skills::SkillOperation),
 }
 impl RoomOperation {
     pub fn name(&self) -> &'static str {
@@ -365,6 +380,7 @@ impl RoomOperation {
             Self::Timer(operation) => operation.name(),
             Self::Role(operation) => operation.name(),
             Self::Memory(operation) => operation.name(),
+            Self::Skill(operation) => operation.name(),
         }
     }
 }

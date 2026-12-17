@@ -623,3 +623,36 @@ fn control_frames_that_cannot_be_answered_or_classified_still_close_the_stream()
         assert!(matches!(decoder.feed(b"{}\n", 2), Err(Error::Closed)));
     }
 }
+
+#[test]
+fn agent_profile_hides_the_owners_personal_skills_plugins_and_commands() {
+    let args = claude::agent_arguments("sonnet", "medium").unwrap();
+    for flag in ["--safe-mode", "--setting-sources=", "--strict-mcp-config", "--no-chrome"] {
+        assert!(args.iter().any(|arg| arg == flag), "{flag}");
+    }
+    assert!(args.windows(2).any(|p| p == ["--mcp-config", "{\"mcpServers\":{}}"]));
+    // Approval routing stays with the host.
+    assert!(args.windows(2).any(|p| p == ["--permission-prompt-tool", "stdio"]));
+    assert!(!args.iter().any(|arg| arg == "--dangerously-skip-permissions"));
+    let note = &args[args.iter().position(|a| a == "--append-system-prompt").unwrap() + 1];
+    assert_eq!(note, claude::AGENT_TOOLS_NOTE);
+    for tool in ["read_room_history", "memory_list", "skill_read", "skill_propose", "WebSearch"] {
+        assert!(note.contains(tool), "{tool}");
+    }
+    assert!(note.contains("no access to anyone's email, drive, calendar, claude.ai connectors"));
+    assert!(note.contains("configured approval mode and room permissions"));
+    assert!(!note.contains("without waiting for a go-ahead"));
+    assert_eq!(claude::AGENT_ISOLATION_ENV, [("ENABLE_CLAUDEAI_MCP_SERVERS", "false")]);
+
+    let local = claude::local_agent_arguments("sonnet", "medium", "local room note").unwrap();
+    for flag in claude::AGENT_ISOLATION_ARGUMENTS {
+        assert_eq!(local.iter().filter(|a| a.as_str() == flag).count(), 1, "{flag}");
+    }
+    let settings_pos = local.iter().position(|a| a == "--settings").unwrap();
+    let settings: Value = serde_json::from_str(&local[settings_pos + 1]).unwrap();
+    assert_eq!(settings["crossSessionInbound"], "accept");
+    assert_eq!(local.iter().filter(|a| a.as_str() == "--append-system-prompt").count(), 1);
+    let local_note = &local[local.iter().position(|a| a == "--append-system-prompt").unwrap() + 1];
+    assert!(local_note.contains(claude::AGENT_TOOLS_NOTE));
+    assert!(local_note.contains("local room note"));
+}

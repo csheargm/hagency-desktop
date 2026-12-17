@@ -8,6 +8,7 @@ use super::shared_permission_notice::SharedPermissionNoticeWidgetRefExt;
 use crate::theme::Snapshot as ThemeSnapshot;
 use super::agent_runtime_notice::AgentRuntimeNoticeWidgetRefExt;
 use super::room_memory::card::MemoryProposalCardWidgetRefExt;
+use super::room_skills::card::SkillProposalCardWidgetRefExt;
 use crate::miniapps::action_room::ActionRoomBoardWidgetExt;
 use std::{
     borrow::Cow,
@@ -442,6 +443,7 @@ script_mod! {
                 octos_action_card := mod.widgets.OctosActionCard {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
                 gitfab_stage_card := mod.widgets.GitfabStageCard {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
                 memory_proposal_card := mod.widgets.MemoryProposalCard {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
+                skill_proposal_card := mod.widgets.SkillProposalCard {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
                 agent_reply := mod.widgets.AgentReply {width: Fill}
                 agent_usage := mod.widgets.AgentUsage {width: Fill{max: mod.widgets.RINX_READING_WIDTH} show_toggle: false}
                 link_preview_view := mod.widgets.LinkPreview {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
@@ -496,6 +498,7 @@ script_mod! {
                 octos_action_card := mod.widgets.OctosActionCard {}
                 gitfab_stage_card := mod.widgets.GitfabStageCard {}
                 memory_proposal_card := mod.widgets.MemoryProposalCard {}
+                skill_proposal_card := mod.widgets.SkillProposalCard {}
                 agent_reply := mod.widgets.AgentReply {}
                 agent_usage := mod.widgets.AgentUsage {show_toggle: false}
             link_preview_view := mod.widgets.LinkPreview {font_size: mod.widgets.MOBILE_MESSAGE_FONT_SIZE}
@@ -719,6 +722,7 @@ script_mod! {
                 octos_action_card := mod.widgets.OctosActionCard {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
                 gitfab_stage_card := mod.widgets.GitfabStageCard {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
                 memory_proposal_card := mod.widgets.MemoryProposalCard {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
+                skill_proposal_card := mod.widgets.SkillProposalCard {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
                 agent_reply := mod.widgets.AgentReply {width: Fill}
                 agent_usage := mod.widgets.AgentUsage {width: Fill{max: mod.widgets.RINX_READING_WIDTH} show_toggle: false}
                 link_preview_view := mod.widgets.LinkPreview {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
@@ -6824,6 +6828,8 @@ fn populate_message_view(
         // TODO(R4): this file is over budget; split message-card population into its own module.
         item.memory_proposal_card(cx, ids!(content.memory_proposal_card))
             .show(cx, timeline_kind.room_id(), super::room_memory::proposal_of(event_tl_item, timeline_kind.room_id()));
+        item.skill_proposal_card(cx, ids!(content.skill_proposal_card))
+            .show(cx, timeline_kind.room_id(), super::room_skills::proposal_of(event_tl_item, timeline_kind.room_id()));
     }
 
     // If `used_cached_item` is false, we should always redraw the profile, even if profile_drawn is true.
@@ -8426,7 +8432,9 @@ mod proposal_body_tests {
 
 /// The one line that replaces a proposal's body above its card.
 fn proposal_card_intro(event: &EventTimelineItem, room: &matrix_sdk::ruma::RoomId) -> Option<String> {
-    super::room_memory::proposal_intro_of(event, room)
+    super::room_memory::proposal_intro_of(event, room).or_else(|| {
+        super::room_skills::proposal_of(event, room).map(|_| super::room_skills::proposal_intro(&super::room_memory::sender_name(event)))
+    })
 }
 
 /// Returns the display name of the sender of the given `event_tl_item`, if available.
@@ -8966,6 +8974,7 @@ impl Widget for Message {
                 ids!(content.agent_question_card_2).as_slice(),
                 ids!(content.octos_action_card).as_slice(),
                 ids!(content.memory_proposal_card).as_slice(),
+                ids!(content.skill_proposal_card).as_slice(),
                 ids!(content.agent_reply).as_slice(),
                 ids!(content.agent_usage).as_slice(),
                 ids!(content.download_section).as_slice(),
@@ -9057,7 +9066,8 @@ impl Message {
             || self.view.widget(cx, ids!(content.agent_question_card_1)).area().clipped_rect(cx).contains(abs)
             || self.view.widget(cx, ids!(content.agent_question_card_2)).area().clipped_rect(cx).contains(abs)
             || self.view.widget(cx, ids!(content.octos_action_card)).area().clipped_rect(cx).contains(abs)
-            || self.view.widget(cx, ids!(content.memory_proposal_card)).area().clipped_rect(cx).contains(abs);
+            || self.view.widget(cx, ids!(content.memory_proposal_card)).area().clipped_rect(cx).contains(abs)
+            || self.view.widget(cx, ids!(content.skill_proposal_card)).area().clipped_rect(cx).contains(abs);
         #[cfg(not(feature = "agent_chat"))]
         let in_approval_card = false;
         in_approval_card

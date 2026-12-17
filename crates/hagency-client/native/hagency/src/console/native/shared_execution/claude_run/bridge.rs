@@ -403,6 +403,7 @@ fn retry_later(transient: bool, code: &str) -> bool {
 mod room_tests {
     use super::offered_to_shared_run;
     use hagency_runtime::room_memory::{MEMORY_LIST_TOOL, MEMORY_PROPOSE_TOOL};
+    use hagency_runtime::room_skills::{SKILL_PROPOSE_TOOL, SKILL_READ_TOOL};
     use hagency_runtime::room_tools::{ROOM_HISTORY_TOOL, RoomTools};
     use serde_json::json;
 
@@ -414,9 +415,12 @@ mod room_tests {
         for (name, arguments) in [
             (MEMORY_LIST_TOOL, json!({})),
             (MEMORY_PROPOSE_TOOL, json!({"text":"t","reason":"r"})),
+            (SKILL_READ_TOOL, json!({"name":"release"})),
+            (SKILL_PROPOSE_TOOL, json!({"name":"release","description":"how we ship","body_md":"run tests","reason":"r"})),
             ("list_wakeups", json!({})),
             ("get_room_role", json!({})),
         ] {
+            assert!(personal.parse(name, &arguments).is_ok(), "{name}: the personal tool set parses these arguments");
             let operation = personal.parse(name, &arguments).expect(name);
             assert!(!offered_to_shared_run(&operation), "{name}");
             assert!(RoomTools::history_and_files().parse(name, &arguments).is_err(), "{name} is not offered");
@@ -575,8 +579,11 @@ async fn serve_room(
                 let text=match &operation{
                     RoomOperation::History{cursor}=>match history.read(cursor.as_deref()).await{Ok(v)=>v,Err(_)=>return RoomReply::unavailable()},
                     RoomOperation::File(operation)=>match files.as_mut(){Some(files)=>files.handle(operation,history).await,None=>return RoomReply::unavailable()},
-                    // Timers, roles and room memory are kept by an owner's own host for local Agents; a shared run is offered none.
-                    RoomOperation::Timer(_) | RoomOperation::Role(_) | RoomOperation::Memory(_) => {
+                    // Timers, roles, room memory and team skills are kept by an owner's own host for local Agents; a shared run is offered none.
+                    RoomOperation::Timer(_)
+                    | RoomOperation::Role(_)
+                    | RoomOperation::Memory(_)
+                    | RoomOperation::Skill(_) => {
                         return RoomReply::unavailable();
                     }
                 };
