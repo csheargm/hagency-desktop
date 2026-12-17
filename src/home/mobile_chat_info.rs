@@ -1,6 +1,7 @@
 //! Mobile room information backed by the current Matrix room and push rules.
 
 use makepad_widgets::*;
+use crate::home::room_memory::panel::RoomMemoryPanelWidgetExt;
 use std::collections::{HashMap, HashSet};
 use matrix_sdk::{
     notification_settings::RoomNotificationMode,
@@ -118,6 +119,12 @@ script_mod! {
                 configure_service := RobrixNeutralIconButton {text: #(crate::i18n::tr("Open Service")) i18n_text: "Open Service" height: 36 padding: Inset{left: 10 right: 10 top: 0 bottom: 0} width: Fill icon_walk: Walk{width: 0 height: 0}}
                 refresh_services := RobrixNeutralIconButton {text: #(crate::i18n::tr("Refresh")) i18n_text: "Refresh" height: 36 padding: Inset{left: 10 right: 10 top: 0 bottom: 0} icon_walk: Walk{width: 0 height: 0}}
             }
+        }
+        memory_view := View {visible: false width: Fill height: Fill flow: Down
+            View {width: Fill height: Fit padding: Inset{left: 16 right: 16 top: 12 bottom: 4}
+                memory_back := RinxBackButton {}
+            }
+            memory_panel := mod.widgets.RoomMemoryPanel {visible: true}
         }
         information_list := View {width: Fill height: Fill
             list := PortalList {
@@ -240,7 +247,7 @@ enum CellTarget { Member(UserProfile), Add, Remove }
 enum InfoRow {
     /// A row of the member grid, by the position of its first cell.
     Members(usize),
-    AddChoice, Gap, Name, Topic, Notifications, Nickname, Mode(usize), Back, AgentServices, Filler,
+    AddChoice, Gap, Name, Topic, Notifications, Nickname, Memory, Mode(usize), Back, AgentServices, Filler,
 }
 
 /// The one page of room information, top to bottom: the member grid, which ends in the tile
@@ -277,7 +284,7 @@ impl InfoPage {
     }
     fn rows(&self) -> usize {
         self.grid_rows() + usize::from(self.adding) + 2 + usize::from(self.topic)
-            + if self.choosing {5} else {2 + usize::from(self.agents)}
+            + if self.choosing {5} else {3 + usize::from(self.agents)}
     }
     fn row(&self, index: usize) -> InfoRow {
         let grid = self.grid_rows();
@@ -301,7 +308,8 @@ impl InfoPage {
             (4, true) => InfoRow::Back,
             (0, false) => InfoRow::Notifications,
             (1, false) => InfoRow::Nickname,
-            (2, false) if self.agents => InfoRow::AgentServices,
+            (2, false) => InfoRow::Memory,
+            (3, false) if self.agents => InfoRow::AgentServices,
             _ => InfoRow::Filler,
         }
     }
@@ -593,6 +601,7 @@ pub struct MobileChatInfo {
     #[rust] agent_picker_open: bool,
     #[rust] agent_menu_width: f64,
     #[rust] services_open: bool,
+    #[rust] memory_open: bool,
     #[rust] services_busy: bool,
     #[rust] services_request: u64,
     #[rust] services: Vec<serde_json::Value>,
@@ -669,6 +678,7 @@ impl MobileChatInfo {
         self.services_request = request;
         self.services_busy = true;
         self.services_open = true;
+        self.memory_open = false;
         self.services.clear();
         self.view.drop_down(cx, ids!(room_services)).set_labels(cx, vec![crate::i18n::tr("Choose an Agent").into()]);
         self.view.drop_down(cx, ids!(room_services)).set_selected_item(cx, 0);
@@ -694,6 +704,7 @@ impl MobileChatInfo {
         self.rename_busy = false;
         self.nicknaming = false;
         self.services_open = false;
+        self.memory_open = false;
         self.adding = false;
         self.removing = false;
         self.view.text_input(cx, ids!(rename_input)).set_text(cx, &name);
@@ -769,6 +780,7 @@ impl MobileChatInfo {
         self.nick_busy = false;
         self.renaming = false;
         self.services_open = false;
+        self.memory_open = false;
         self.adding = false;
         self.removing = false;
         self.view.text_input(cx, ids!(nick_input)).set_text(cx, &name);
@@ -1188,6 +1200,7 @@ impl MobileChatInfo {
         self.agent_command = None;
         self.agent_picker_open = false;
         self.services_open = false;
+        self.memory_open = false;
         self.services_busy = false;
         self.services_request = 0;
         self.services.clear();
@@ -1323,6 +1336,7 @@ impl Widget for MobileChatInfo {
                 }
             }
             if self.view.button(cx, ids!(services_back)).clicked(actions) {self.services_open=false;self.view.redraw(cx);return;}
+            if self.view.button(cx, ids!(memory_back)).clicked(actions) {self.memory_open=false;self.view.redraw(cx);return;}
             if self.view.button(cx, ids!(rename_back)).clicked(actions) {self.renaming=false;self.view.redraw(cx);return;}
             if self.renaming && (self.view.button(cx, ids!(rename_save)).clicked(actions)
                 || self.view.text_input(cx, ids!(rename_input)).returned(actions).is_some()) {self.save_name(cx);return;}
@@ -1397,6 +1411,11 @@ impl Widget for MobileChatInfo {
                         match row {
                             InfoRow::Name => self.tap_name(cx),
                             InfoRow::Nickname => self.tap_nickname(cx),
+                            InfoRow::Memory => {
+                                self.memory_open = true;
+                                self.services_open = false;
+                                self.view.room_memory_panel(cx, ids!(memory_panel)).show(cx, data.room.room_id());
+                            }
                             InfoRow::Notifications => self.choosing_notifications = true,
                             InfoRow::Mode(mode) => {
                                 if let Some((mode, _))=modes().get(mode) {submit_async_request(MatrixRequest::SetRoomNotificationMode {room_id:data.room.room_id().clone(),mode:*mode});}
@@ -1429,7 +1448,8 @@ impl Widget for MobileChatInfo {
         self.view.button(cx, ids!(nick_save)).set_enabled(cx, !self.nick_busy);
         let editing = self.renaming || self.nicknaming;
         self.view.view(cx, ids!(services_panel)).set_visible(cx, self.services_open && !editing);
-        self.view.view(cx, ids!(information_list)).set_visible(cx, !self.services_open && !editing);
+        self.view.view(cx, ids!(memory_view)).set_visible(cx, self.memory_open && !editing);
+        self.view.view(cx, ids!(information_list)).set_visible(cx, !self.services_open && !self.memory_open && !editing);
         let selected = self.view.drop_down(cx, ids!(room_services)).selected_item().checked_sub(1).and_then(|i| self.services.get(i));
         // The button is there to be pressed once an Agent is picked, and is gone for a picked
         // Agent that has no service to open.
@@ -1554,6 +1574,7 @@ impl Widget for MobileChatInfo {
                                     None => crate::i18n::tr("Default"),
                                 }),
                                 InfoRow::Nickname => (crate::i18n::tr("My nickname in this room"), nick.as_str()),
+                                InfoRow::Memory => (crate::i18n::tr("Memory"), ""),
                                 InfoRow::AgentServices => (crate::i18n::tr("Room Agent services"), ""),
                                 _ => ("", ""),
                             };
@@ -1861,9 +1882,10 @@ mod information_target_tests {
                 } else {
                     assert_eq!(page.row(next), InfoRow::Notifications);
                     assert_eq!(page.row(next + 1), InfoRow::Nickname);
+                    assert_eq!(page.row(next + 2), InfoRow::Memory);
                     // The row of the viewer's own Agents is there only for a viewer who has one in the room.
-                    if agents {assert_eq!(page.row(next + 2), InfoRow::AgentServices);}
-                    assert_eq!(page.rows(), next + 2 + usize::from(agents));
+                    if agents {assert_eq!(page.row(next + 3), InfoRow::AgentServices);}
+                    assert_eq!(page.rows(), next + 3 + usize::from(agents));
                 }
                 assert_eq!(page.row(page.rows()), InfoRow::Filler);
             }
@@ -2019,7 +2041,7 @@ mod information_target_tests {
         assert_eq!(rows,[InfoRow::Members(0),InfoRow::Gap,InfoRow::Name,InfoRow::Topic,InfoRow::Notifications]);
         let mut drawn:Vec<_>=info.rendered_rows.values().copied().collect();
         drawn.sort_by_key(|row|format!("{row:?}"));
-        assert_eq!(drawn,[InfoRow::Gap,InfoRow::Members(0),InfoRow::Name,InfoRow::Nickname,InfoRow::Notifications,InfoRow::Topic],
+        assert_eq!(drawn,[InfoRow::Gap,InfoRow::Members(0),InfoRow::Memory,InfoRow::Name,InfoRow::Nickname,InfoRow::Notifications,InfoRow::Topic],
             "nobody's Agent is in the room: no row for the viewer's own Agents");
 
         // The tile that adds opens the choice between a person and an Agent, right under the grid.
@@ -2088,6 +2110,13 @@ mod information_target_tests {
         info.services.clear();
         info.services_open=false;draw_information(&mut info,&mut cx);
         assert!(!info.view.view(&mut cx,ids!(services_panel)).visible());
+        assert!(info.view.view(&mut cx,ids!(information_list)).visible());
+        info.memory_open=true;draw_information(&mut info,&mut cx);
+        assert!(info.view.view(&mut cx,ids!(memory_view)).visible());
+        assert!(!info.view.view(&mut cx,ids!(information_list)).visible());
+        assert_eq!(info.view.button(&mut cx,ids!(memory_back)).text(),crate::i18n::tr("Back"));
+        info.memory_open=false;draw_information(&mut info,&mut cx);
+        assert!(!info.view.view(&mut cx,ids!(memory_view)).visible());
         assert!(info.view.view(&mut cx,ids!(information_list)).visible());
         info.removing=true;
         info.clear();

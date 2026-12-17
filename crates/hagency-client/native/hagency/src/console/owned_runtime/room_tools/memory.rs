@@ -78,7 +78,7 @@ fn with_gaps(block: Option<String>, gaps: Option<Gaps>) -> Option<String> {
         ));
     }
     note.push_str(" call memory_list for the counts.)");
-    Some(block.unwrap_or_else(|| memory::BLOCK_HEADER.to_owned()) + &note)
+    Some(block.unwrap_or_else(|| memory::BLOCK_HEADER.to_owned()) + note.as_str())
 }
 
 pub(super) async fn handle<I: MemoryIo>(io: &I, operation: &MemoryOperation) -> String {
