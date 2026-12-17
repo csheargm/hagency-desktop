@@ -65,11 +65,14 @@ script_mod! {
         text: "",
     }
 
+    // Icon-only buttons name themselves for assistive technology (`a11y_name`).
     mod.widgets.ComposerEmojiPickerButton = mod.widgets.ComposerToolButton {
         draw_icon.svg: ICON_ADD_REACTION
+        a11y_name: #(crate::i18n::tr("Insert emoji")) i18n_a11y_name: "Insert emoji"
     }
     mod.widgets.ComposerMoreButton = mod.widgets.ComposerToolButton {
         draw_icon.svg: ICON_ADD
+        a11y_name: #(crate::i18n::tr("More options")) i18n_a11y_name: "More options"
     }
 
     // Same ghost shell, but renders a text glyph (e.g. "@" / "/") instead of an
@@ -250,11 +253,13 @@ script_mod! {
                     // Opens the native file picker directly.
                     send_attachment_button := mod.widgets.ComposerToolButton {
                         draw_icon +: { svg: (ICON_ADD_ATTACHMENT) }
+                        a11y_name: #(crate::i18n::tr("Attach a file")) i18n_a11y_name: "Attach a file"
                     }
 
                     // Inserts an "@" to start a member mention.
                     at_mention_button := mod.widgets.ComposerGlyphButton {
                         text: "@",
+                        a11y_name: #(crate::i18n::tr("Mention someone")) i18n_a11y_name: "Mention someone"
                     }
 
                     // Toggles the quick emoji row above the input.
@@ -263,6 +268,7 @@ script_mod! {
                     // Inserts a "/" to open the slash-command popup.
                     slash_command_button := mod.widgets.ComposerGlyphButton {
                         text: "/",
+                        a11y_name: #(crate::i18n::tr("Insert a command")) i18n_a11y_name: "Insert a command"
                     }
 
                     // Opens the popup menu with the other things to send (photos, files, location).
@@ -361,6 +367,7 @@ script_mod! {
 
                             // One widget for both states: the icon at rest, a meter while recording.
                             speech_button := RobrixIconButton {
+                                a11y_name: #(crate::i18n::tr("Dictate a message")) i18n_a11y_name: "Dictate a message"
                                 width: 32, height: 32
                                 padding: 7
                                 spacing: 0
@@ -423,6 +430,7 @@ script_mod! {
                         align: Align{x: 0.5, y: 0.5}
                         spacing: 0,
                         text: "",
+                        a11y_name: #(crate::i18n::tr("Send message")) i18n_a11y_name: "Send message"
                         margin: Inset{left: 2, right: 2, top: 2, bottom: 2}
                         padding: 0
                         draw_bg +: {
@@ -2649,6 +2657,67 @@ mod typing_broadcast_tests {
 #[cfg(test)]
 mod composer_send_tests {
     use super::*;
+
+    /// Each composer layout names its own icon-only buttons, in the UI language. The
+    /// desktop `RoomInputBar` and the `MobileRoomInputBar` have different buttons.
+    fn assert_icon_button_names(mobile: bool, buttons: &[(&[LiveId], &str, &str)]) {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let bar = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+            vm.bx.captured_errors = Some(Vec::new());
+            let value = if mobile {
+                script_eval!(vm, { mod.widgets.MobileRoomInputBar {} })
+            } else {
+                script_eval!(vm, { mod.widgets.RoomInputBar {} })
+            };
+            let widget = WidgetRef::script_from_value(vm, value);
+            assert!(vm.take_errors().is_empty());
+            widget
+        });
+        let name = |cx: &mut Cx, path: &[LiveId]| {
+            let button = bar.button(cx, path);
+            let mut node = makepad_widgets::makepad_platform::a11y_tree::Node::default();
+            let Some(inner) = button.borrow() else {
+                panic!("composer button {path:?} missing (mobile: {mobile})");
+            };
+            inner.semantics(cx, &mut node);
+            node.name.as_str().to_owned()
+        };
+        for (path, english, _) in buttons {
+            assert_eq!(name(&mut cx, path), *english, "{path:?} (mobile: {mobile})");
+        }
+        crate::i18n::refresh_ui_in_language(&mut cx, &bar, crate::i18n::Language::Chinese);
+        for (path, _, chinese) in buttons {
+            assert_eq!(name(&mut cx, path), *chinese, "{path:?} (mobile: {mobile})");
+        }
+        crate::i18n::refresh_ui_in_language(&mut cx, &bar, crate::i18n::Language::English);
+        for (path, english, _) in buttons {
+            assert_eq!(name(&mut cx, path), *english, "{path:?} (mobile: {mobile})");
+        }
+    }
+
+    #[test]
+    fn composer_icon_buttons_name_themselves_in_the_ui_language() {
+        assert_icon_button_names(false, &[
+            (ids!(send_message_button), "Send message", "发送消息"),
+            (ids!(send_attachment_button), "Attach a file", "添加附件"),
+            (ids!(emoji_picker_button), "Insert emoji", "插入表情"),
+            (ids!(open_popup_menu_button), "More options", "更多选项"),
+            (ids!(at_mention_button), "Mention someone", "提及成员"),
+            (ids!(slash_command_button), "Insert a command", "插入命令"),
+            (ids!(speech_button), "Dictate a message", "语音输入消息"),
+        ]);
+    }
+
+    #[test]
+    fn mobile_composer_icon_buttons_name_themselves_in_the_ui_language() {
+        assert_icon_button_names(true, &[
+            (ids!(mobile_emoji_button), "Insert emoji", "插入表情"),
+            (ids!(mobile_more_button), "More options", "更多选项"),
+            (ids!(send_message_button), "Send message", "发送消息"),
+        ]);
+    }
 
     #[test]
     fn pending_sends_follow_the_room_and_resolve_independently() {

@@ -661,10 +661,10 @@ impl Widget for InviteScreen {
                 inviter_name.set_text(cx, inviter.user_id.as_str());
                 inviter_user_id.set_visible(cx, false);
             }
-            (true, "has invited you to join:")
+            (true, crate::i18n::tr("has invited you to join:"))
         }
         else {
-            (false, "You have been invited to join:")
+            (false, crate::i18n::tr("You have been invited to join:"))
         };
         inviter_view.set_visible(cx, is_visible);
         self.view.label(cx, ids!(invite_message)).set_text(cx, invite_text);
@@ -721,7 +721,7 @@ impl Widget for InviteScreen {
             cx,
             info.inviter.as_ref().is_some_and(|i| !is_user_blocked(&i.user_id)),
         );
-        let join_text = match self.is_space { true => "Join Space", false => crate::i18n::tr("Join Room") };
+        let join_text = crate::i18n::tr(if self.is_space {"Join Space"} else {"Join Room"});
         match self.invite_state {
             InviteState::WaitingOnUserInput => {
                 cancel_button.set_enabled(cx, true);
@@ -989,6 +989,18 @@ mod tests {
         screen.handle_event(cx, &Event::Actions(actions), &mut Scope::empty());
     }
 
+    #[test]
+    fn invite_page_words_are_in_the_chinese_catalog() {
+        use crate::i18n::{text_for, Language::Chinese};
+        for (english, chinese) in [
+            ("has invited you to join:", "邀请你加入："),
+            ("You have been invited to join:", "你受邀加入："),
+            ("Join Space", "加入空间"),
+            ("Join Room", "加入聊天室"),
+        ] {
+            assert_eq!(text_for(Chinese, english), chinese);
+        }
+    }
     #[test]
     fn invite_detail_tracks_late_room_name_without_resetting_pending_action() {
         let (mut cx, mut screen) = screen();

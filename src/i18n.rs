@@ -144,6 +144,7 @@ pub fn install(vm: &mut makepad_widgets::ScriptVm) {
                 id!(i18n_empty_text),
                 id!(i18n_body),
                 id!(i18n_labels),
+                id!(i18n_a11y_name),
             ] {
                 vm.bx.heap.set_value_vec(object, key.into(), NIL, NoTrap);
             }
@@ -157,7 +158,7 @@ pub fn install(vm: &mut makepad_widgets::ScriptVm) {
 pub fn refresh_ui(cx: &mut makepad_widgets::Cx, root: &makepad_widgets::WidgetRef) {
     refresh_ui_in_language(cx, root, language());
 }
-fn refresh_ui_in_language(
+pub(crate) fn refresh_ui_in_language(
     cx: &mut makepad_widgets::Cx,
     root: &makepad_widgets::WidgetRef,
     language: Language,
@@ -182,7 +183,7 @@ fn refresh_ui_in_language(
             continue;
         }
         let keys = cx.with_vm(|vm| {
-            [id!(i18n_text), id!(i18n_empty_text), id!(i18n_body)].map(|id| {
+            [id!(i18n_text), id!(i18n_empty_text), id!(i18n_body), id!(i18n_a11y_name)].map(|id| {
                 let value = vm.bx.heap.value(source, id.into(), NoTrap);
                 if value.is_string_like() {
                     String::script_from_value(vm, value)
@@ -206,6 +207,12 @@ fn refresh_ui_in_language(
             let text = text_for(language, &keys[1]).to_owned();
             let mut target = widget.clone();
             script_apply_eval!(cx, target, {empty_text: #(text)});
+        }
+        // What assistive technology calls an icon-only button.
+        if !keys[3].is_empty() {
+            let text = text_for(language, &keys[3]).to_owned();
+            let mut target = widget.clone();
+            script_apply_eval!(cx, target, {a11y_name: #(text)});
         }
         let labels = cx.with_vm(|vm| {
             let value = vm.bx.heap.value(source, id!(i18n_labels).into(), NoTrap);
