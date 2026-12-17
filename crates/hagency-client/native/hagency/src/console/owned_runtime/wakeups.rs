@@ -313,7 +313,7 @@ async fn session<T: Transport>(
                     provider.session.require_local_account().await?;
                     provider
                         .session
-                        .enable_room_tools(RoomTools::history_and_files().with_timers().with_roles())
+                        .enable_room_tools(RoomTools::personal())
                         .await?;
                     provider.session.open_context(ledger, &scope, &profile).await
                 } => Some(result),
@@ -492,6 +492,36 @@ pub(super) async fn pump<T: Transport>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A wakeup and a turn open the same retained session. A wakeup that asked
+    /// for fewer tools (memory was missing) made the next turn replace the
+    /// session as "room tools changed". Both ask for `RoomTools::personal()`,
+    /// and no production call opens a personal session with a copy of it.
+    #[test]
+    fn a_wakeup_opens_the_session_with_a_turns_room_tools() {
+        use hagency_runtime::room_memory::{MEMORY_LIST_TOOL, MEMORY_PROPOSE_TOOL};
+        use hagency_runtime::room_tools::{
+            ROOM_FILE_TOOLS, ROOM_HISTORY_TOOL, ROOM_ROLE_TOOLS, ROOM_TIMER_TOOLS,
+        };
+        let tools = RoomTools::personal();
+        assert!(tools == RoomTools::history_and_files().with_timers().with_roles().with_memory());
+        let definitions = tools.definitions();
+        let names: Vec<&str> = definitions.iter().filter_map(|d| d["name"].as_str()).collect();
+        let expected = [ROOM_HISTORY_TOOL, MEMORY_LIST_TOOL, MEMORY_PROPOSE_TOOL];
+        for tool in ROOM_FILE_TOOLS.iter().chain(&ROOM_TIMER_TOOLS).chain(&ROOM_ROLE_TOOLS).chain(&expected) {
+            assert!(names.contains(tool), "{tool} is missing from {names:?}");
+        }
+        let production = |source: &'static str| source.split("\nmod tests {").next().unwrap();
+        for (file, source) in [
+            ("wakeups.rs", production(include_str!("wakeups.rs"))),
+            ("owned_runtime.rs", production(include_str!("../owned_runtime.rs"))),
+        ] {
+            let calls: Vec<&str> = source.split("enable_room_tools(").skip(1).collect();
+            assert_eq!(calls.len(), 1, "{file} opens one personal session");
+            let argument = calls[0].split(')').next().unwrap_or_default().trim();
+            assert!(argument.ends_with("RoomTools::personal("), "{file} opens it with {argument})");
+        }
+    }
     fn dispatch(room: &str, thread: &str) -> inbox::Dispatch {
         serde_json::from_value(json!({
             "id":"dsp_one","bindingId":"bnd_one","agentId":"agt_one","eventId":"$event:example.test",

@@ -27,8 +27,10 @@ mod history;
 mod documents;
 mod files;
 mod earlier_devices;
+mod memory;
 pub(in crate::console) use documents::RoomFile;
 pub(in crate::console) use history::{HistoryBatch, ReportScan};
+pub(in crate::console) use memory::MemoryRoom;
 #[cfg(test)]
 pub(in crate::console) use history::{ReportContent, ReportTrace};
 use std::{
