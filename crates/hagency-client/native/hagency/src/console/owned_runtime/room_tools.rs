@@ -14,6 +14,21 @@ use serde_json::{Value, json};
 mod memory;
 /// Leave the provider's 64 KiB turn bound room for the bounded context block.
 const ENCRYPTED_CONTEXT_INPUT_LIMIT: usize = 40 * 1024;
+
+pub(super) async fn prepend_encrypted_context<S: encrypted_context::RecentSource>(
+    source: &S,
+    encrypted: bool,
+    dispatch: &inbox::Dispatch,
+    prompt: String,
+) -> String {
+    if !encrypted || prompt.len() > ENCRYPTED_CONTEXT_INPUT_LIMIT {
+        return prompt;
+    }
+    // Encrypted rooms: the server cannot attach history, so the Agent
+    // device reads what the requester is likely referring to.
+    let context = encrypted_context::read(source, dispatch).await;
+    format!("{}\n\n{prompt}", encrypted_context::preamble(&context))
+}
 fn failure(status: u16, code: &str) -> NativeError {
     NativeError {
         status,
@@ -253,13 +268,14 @@ impl Host {
             // Leave earlier room pages for explicit reads instead of appending
             // the same recent transcript to every new user turn.
             let oversized = request.len() >= 48 * 1024;
-            let mut prompt = state.history.followup_prompt(request);
-            if state.source.encrypted && prompt.len() <= ENCRYPTED_CONTEXT_INPUT_LIMIT {
-                // Encrypted rooms: the server cannot attach history, so the Agent
-                // device reads what the requester is likely referring to.
-                let context = encrypted_context::read(state.source.device.as_ref(), dispatch).await;
-                prompt = format!("{}\n\n{prompt}", encrypted_context::preamble(&context));
-            }
+            let prompt = state.history.followup_prompt(request);
+            let prompt = prepend_encrypted_context(
+                state.source.device.as_ref(),
+                state.source.encrypted,
+                dispatch,
+                prompt,
+            )
+            .await;
             Ok::<_, &'static str>(match memory_block {
                 Some(block) if !oversized => format!("{block}\n\n{prompt}"),
                 _ => prompt,

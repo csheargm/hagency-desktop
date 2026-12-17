@@ -187,3 +187,45 @@ fn select_is_bounded_by_count_and_bytes_and_honours_threads() {
     let bodies: Vec<_> = context.messages.iter().map(|m| m.body.as_str()).collect();
     assert_eq!(bodies, ["root", "in thread"]);
 }
+
+#[tokio::test]
+async fn prepend_encrypted_context_gates_on_encryption_and_input_budget() {
+    let fixture = Fixture {
+        joined: Some(AGENT_JOIN),
+        pages: vec![vec![
+            msg("$report", "@ben2:localhost:8452", 2_000, REPORT),
+            join_event(1_000),
+        ]],
+        fail: false,
+        lookups: Default::default(),
+    };
+    let req = "@ann1-agy triage the report above".to_owned();
+    let encrypted = crate::console::owned_runtime::room_tools::prepend_encrypted_context(
+        &fixture,
+        true,
+        &dispatch("$ask"),
+        req.clone(),
+    )
+    .await;
+    assert!(encrypted.contains(REPORT), "{encrypted}");
+    assert!(encrypted.ends_with(&req), "{encrypted}");
+
+    let plaintext = crate::console::owned_runtime::room_tools::prepend_encrypted_context(
+        &fixture,
+        false,
+        &dispatch("$ask"),
+        req.clone(),
+    )
+    .await;
+    assert_eq!(plaintext, req);
+
+    let oversized = "x".repeat(40 * 1024 + 1);
+    let skipped = crate::console::owned_runtime::room_tools::prepend_encrypted_context(
+        &fixture,
+        true,
+        &dispatch("$ask"),
+        oversized.clone(),
+    )
+    .await;
+    assert_eq!(skipped, oversized);
+}

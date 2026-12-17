@@ -3187,12 +3187,10 @@ async fn run_turn<T: Transport>(
             Some((host, receiver))
     } else { None };
     let room_tools = room_bridge.is_some();
-    // The owner's slash command to their own Claude Agent reaches the CLI as
-    // written. Wrapped in room context it would be an ordinary prompt.
-    let owner_command = runtime::kind(&config.credential_ref) == runtime::Kind::Claude
-        && hagency_agent_local::runtime::owner_command(owner, &scope, &input);
     let input = match room_bridge.as_mut() {
-        Some((host, _)) if !owner_command => host.prompt(input).await,
+        Some((host, _)) if uses_room_prompt(&config.credential_ref, owner, &scope, &input) => {
+            host.prompt(input).await
+        }
         _ => input,
     };
     // Native extensions may execute during startup. Admit the request before
@@ -3633,6 +3631,14 @@ async fn send_reply<T: Transport>(
         local(ledger.confirm_matrix_delivery(owner, &record.dispatch.id, &execution))?;
     }
     Ok(())
+}
+
+/// Personal Codex, Claude, Octos and Antigravity turns all share the room
+/// prompt path; only the owner's slash command to their own Claude Agent
+/// bypasses room context wrapping so it reaches the CLI as written.
+fn uses_room_prompt(credential_ref: &str, owner: &str, scope: &Scope, input: &str) -> bool {
+    !(runtime::kind(credential_ref) == runtime::Kind::Claude
+        && hagency_agent_local::runtime::owner_command(owner, scope, input))
 }
 
 #[cfg(test)]
@@ -7366,5 +7372,45 @@ mod device_assignment_tests {
             verify_execution_device(&invalid, "a", "d"),
             Err(RuntimeError::ExecutionDevice)
         ));
+    }
+
+    #[test]
+    fn personal_antigravity_uses_room_prompt_like_codex_octos_and_claude() {
+        let scope = Scope {
+            agent: "agt_1".into(),
+            binding: "bnd_1".into(),
+            room: "!room:example.org".into(),
+            requester: "@owner:example.org".into(),
+            thread: "$ask".into(),
+        };
+        let agy = runtime::local_reference(
+            runtime::Kind::Antigravity,
+            std::path::Path::new("/tmp/agy"),
+            None,
+        );
+        let claude = runtime::local_reference(
+            runtime::Kind::Claude,
+            std::path::Path::new("/tmp/claude"),
+            None,
+        );
+        let octos = runtime::local_reference(
+            runtime::Kind::Octos,
+            std::path::Path::new("/tmp/octos"),
+            Some((
+                "coding",
+                &hagency_runtime::octos::ProfileModel {
+                    family: "openai".into(),
+                    model: "gpt-5".into(),
+                },
+            )),
+        );
+        let mention = "@agent triage the report above";
+        assert_eq!(runtime::kind(&agy), runtime::Kind::Antigravity);
+        assert!(uses_room_prompt(&agy, "@owner:example.org", &scope, mention));
+        assert!(uses_room_prompt("codex:default", "@owner:example.org", &scope, mention));
+        assert!(uses_room_prompt(&octos, "@owner:example.org", &scope, mention));
+        assert!(uses_room_prompt(&claude, "@owner:example.org", &scope, mention));
+        assert!(uses_room_prompt(&agy, "@owner:example.org", &scope, "/status"));
+        assert!(!uses_room_prompt(&claude, "@owner:example.org", &scope, "/status"));
     }
 }
