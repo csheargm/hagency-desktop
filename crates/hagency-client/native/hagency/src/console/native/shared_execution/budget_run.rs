@@ -227,11 +227,14 @@ async fn prepare_while_active<T>(
     preparation: impl std::future::Future<Output = Result<T, NativeError>>,
 ) -> Result<T, NativeError> {
     tokio::pin!(preparation);
+    let mut look = Instant::now();
     loop {
         let wake = a.renew_at;
         tokio::select! { biased;
             _ = cancel.changed() => return Err(failure(409, "shared_execution_closed")),
             _ = tokio::time::sleep_until(a.until.into()) => return Err(failure(409, "shared_execution_expired")),
+            // The wall clock counts a sleep of the computer (`io::wall_look`).
+            _ = tokio::time::sleep_until(look.into()) => io::wall_look(&mut look, a.until, a.lease.expires_at_ms)?,
             // Poll once under the proof that admitted this operation before
             // renewing its epoch. The provider acknowledgement may then wait
             // across later renewals without rechecking that superseded proof.
@@ -269,11 +272,16 @@ async fn start_while_active(
         return Err(failure(409, "shared_execution_closed"));
     }
     tokio::pin!(start);
+    let mut look = Instant::now();
     loop {
         let wake = a.renew_at;
         let error = tokio::select! { biased;
             _ = cancel.changed() => failure(409, "shared_execution_closed"),
             _ = tokio::time::sleep_until(a.until.into()) => failure(409, "shared_execution_expired"),
+            _ = tokio::time::sleep_until(look.into()) => match io::wall_look(&mut look, a.until, a.lease.expires_at_ms) {
+                Ok(()) => continue,
+                Err(error) => error,
+            },
             // Begin under the exact admitted proof before advancing its epoch.
             result = &mut start => return result.map(|()| None),
             _ = tokio::time::sleep_until(wake.into()) => {
@@ -848,13 +856,17 @@ async fn work_loop(
             // future. A requested stop yields cooperatively for final usage.
             let read = process.next_shared_event_or_tick();
             tokio::pin!(read);
+            let mut look = Instant::now();
             loop {
                 // Anchor renewal to the lease, not to the latest stream event.
-                // A ready event must not starve an already-due renewal.
+                // A ready event must not starve an already-due renewal, nor a
+                // look at the wall clock (`io::wall_look`), which ends the
+                // turn as a failed renewal does.
                 let wake = a.renew_at;
                 let event = tokio::select! {biased;
                     _ = cancel.changed()=>break read.as_mut().await.map_err(|_|failure(409,"shared_execution_event_unknown")),
                     _ = tokio::time::sleep_until(a.until.into())=>break Err(failure(409,"shared_execution_expired")),
+                    _ = tokio::time::sleep_until(look.into())=>io::wall_look(&mut look,a.until,a.lease.expires_at_ms),
                     _ = tokio::time::sleep_until(wake.into())=>{guarded(cancel,a.until,|| maybe_renew(io,r,sink,control,a)).await}
                     event=&mut read=>break event.map_err(|error|{tracing::warn!(?error,"Shared Agent event stream ended before completion");failure(409,"shared_execution_event_unknown")}),
                 };

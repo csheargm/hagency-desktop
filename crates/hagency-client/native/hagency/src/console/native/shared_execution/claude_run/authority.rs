@@ -824,6 +824,8 @@ mod tests {
         blocked: Option<Arc<tokio::sync::Notify>>,
         /// The lease's epoch, which each renewal moves, as the server does.
         epoch: Arc<std::sync::atomic::AtomicU64>,
+        /// The lease's end on the wall clock; none unless a test sets one.
+        wall_end_ms: Option<u64>,
     }
     impl Driver {
         fn new() -> Self {
@@ -834,12 +836,16 @@ mod tests {
                 fail_once: false,
                 blocked: None,
                 epoch: Arc::default(),
+                wall_end_ms: None,
             }
         }
     }
     impl LeaseDriver for Driver {
         fn times(&self) -> (Instant, Instant) {
             (self.until, self.renew_at)
+        }
+        fn wall_end_ms(&self) -> Option<u64> {
+            self.wall_end_ms
         }
         fn transient(&self, error: &NativeError) -> bool {
             error.code == "management_scope_changed"
@@ -858,6 +864,37 @@ mod tests {
             self.epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(())
         }
+    }
+    /// After a sleep through a lease's end, the counted clock still leaves
+    /// most of the lease, and the renewal moment lies ahead. The wait looks
+    /// at the wall clock when it begins and once a second after, and ends the
+    /// turn on it: not at that moment, and without asking for a renewal.
+    #[tokio::test]
+    async fn a_wait_ends_within_a_second_of_the_lease_s_end_on_the_wall_clock() {
+        let wall_now = || hagency_store::owner_resources::wall_clock_ms().unwrap();
+        let (_send, mut cancel) = watch::channel(false);
+        let mut driver = Driver::new();
+        driver.until = Instant::now() + Duration::from_secs(60);
+        driver.renew_at = Instant::now() + Duration::from_secs(30);
+        let turn = || std::future::pending::<Result<(), NativeError>>();
+        // Ended before the wait began, as after a sleep through it.
+        driver.wall_end_ms = Some(wall_now() - 1);
+        let ended = tokio::time::timeout(Duration::from_secs(5), wait(&mut driver, &mut cancel, turn()))
+            .await
+            .expect("the wait's first look ends it")
+            .unwrap_err();
+        assert_eq!((ended.status, ended.code.as_str()), (409, "shared_execution_expired"));
+        // Ending during the wait: the next look ends it.
+        driver.wall_end_ms = Some(wall_now() + 1_500);
+        let began = Instant::now();
+        let ended = tokio::time::timeout(Duration::from_secs(10), wait(&mut driver, &mut cancel, turn()))
+            .await
+            .expect("a look ends the wait before the renewal moment")
+            .unwrap_err();
+        let took = began.elapsed();
+        assert_eq!(ended.code, "shared_execution_expired");
+        assert!(took >= Duration::from_millis(1_400) && took < Duration::from_secs(5), "{took:?}");
+        assert_eq!(driver.calls, 0, "no renewal was asked for");
     }
     #[tokio::test]
     async fn canceled_admission_does_not_poll_or_start_native_work() {
@@ -1194,6 +1231,7 @@ async fn wait<T>(
 ) -> Result<T, NativeError> {
     tokio::pin!(future);
     let mut retry_at = Instant::now();
+    let mut look = Instant::now();
     loop {
         if super::super::stop_capture::requested(cancel) {
             return Err(failure(409, "shared_execution_closed"));
@@ -1204,6 +1242,13 @@ async fn wait<T>(
             result = &mut future => return result,
             _ = cancel.changed() => return Err(failure(409, "shared_execution_closed")),
             _ = tokio::time::sleep_until(until.into()) => return Err(lapsed(wall_end_ms)),
+            // The wall clock counts a sleep of the computer (`io::wall_look`).
+            _ = tokio::time::sleep_until(look.into()), if wall_end_ms.is_some() => {
+                if let Some(end) = wall_end_ms {
+                    io::wall_look(&mut look, until, end)?;
+                }
+                continue;
+            }
             _ = tokio::time::sleep_until(wake.max(retry_at).into()) => {}
         }
         // Renewal IO can take most of a lease. Continue polling the SAME
