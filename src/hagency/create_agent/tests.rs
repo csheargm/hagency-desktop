@@ -107,3 +107,17 @@ fn an_unconfirmed_policy_save_says_where_to_check_it() {
     assert!(!message.contains("Try again; the Agent may already exist"), "{message}");
     assert!(message.contains(crate::host::hagency::errors::message("agent_policy_recovery_required").unwrap()), "{message}");
 }
+
+/// Creation cannot be called back, and each run uses a fresh idempotency key:
+/// closing or reopening the dialog while it runs must keep that run's request
+/// (so its result lands and opens the Agent) and must not offer a fresh form
+/// that would create the same Agent and its private Space a second time.
+#[test]
+fn closing_or_reopening_while_creating_keeps_the_running_creation() {
+    assert_eq!(dialog::request_after_close(true, 7), 7, "a running creation keeps its request");
+    assert!(!dialog::open_resets(true), "reopening shows the running creation");
+    let fresh = dialog::request_after_close(false, 7);
+    assert_ne!(fresh, 7, "an idle Close ignores late probe results");
+    assert_ne!(dialog::request_after_close(false, 7), fresh, "every Close takes a new request");
+    assert!(dialog::open_resets(false));
+}

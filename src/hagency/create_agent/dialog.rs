@@ -59,7 +59,13 @@ script_mod! {
 #[derive(Clone, Debug)]
 pub enum CreateAgentAction {
     Open,
+    /// Cancel, Escape or Back. A creation already running is not stopped and
+    /// keeps its request: its result still lands here (on success the
+    /// Agent's chat opens), and a later Open shows it instead of a fresh form
+    /// that could create the same Agent again.
     Close,
+    /// The session ended: forget the opening, a late result included.
+    Discard,
 }
 #[derive(Debug)]
 struct Probed { request: u64, index: usize, result: Result<Value, String> }
@@ -67,6 +73,11 @@ struct Probed { request: u64, index: usize, result: Result<Value, String> }
 struct Created { request: u64, identity: String, result: Result<Value, String> }
 static REQUEST: AtomicU64 = AtomicU64::new(1);
 fn next_request() -> u64 { REQUEST.fetch_add(1, Ordering::Relaxed) }
+/// The opening's request after a Close: a running creation keeps its own, so
+/// its result is still taken; otherwise late probe results are ignored.
+pub(super) fn request_after_close(busy: bool, request: u64) -> u64 { if busy { request } else { next_request() } }
+/// Whether an Open starts a fresh form: not while a creation still runs.
+pub(super) fn open_resets(busy: bool) -> bool { !busy }
 
 #[derive(Script, ScriptHook, Widget)]
 pub struct CreateAgentDialog {
@@ -117,6 +128,10 @@ impl CreateAgentDialog {
     }
 
     fn open(&mut self, cx: &mut Cx) {
+        if !open_resets(self.busy) {
+            self.render(cx);
+            return;
+        }
         self.request = next_request();
         self.busy = false;
         self.state = DialogState::new(|runtime| default_name(&localpart(), runtime));
@@ -245,6 +260,11 @@ impl CreateAgentDialogRef {
                 modal.open(cx);
             }
             CreateAgentAction::Close => {
+                inner.request = request_after_close(inner.busy, inner.request);
+                if !inner.busy { cx.stop_timer(inner.timer); }
+                modal.close(cx);
+            }
+            CreateAgentAction::Discard => {
                 // A late probe or creation result for this opening is ignored.
                 inner.request = next_request();
                 inner.busy = false;

@@ -1428,7 +1428,7 @@ impl App {
         {
             use crate::hagency::create_agent::{CreateAgentAction, CreateAgentDialogWidgetRefExt};
             let modal = self.ui.modal(cx, ids!(create_agent_modal));
-            self.ui.create_agent_dialog(cx, ids!(create_agent_modal.content)).action(cx, modal, &CreateAgentAction::Close);
+            self.ui.create_agent_dialog(cx, ids!(create_agent_modal.content)).action(cx, modal, &CreateAgentAction::Discard);
         }
         let modal = self.ui.modal(cx, ids!(agent_access_modal));
         self.ui.agent_access_panel(cx, ids!(agent_access_modal.content)).action(cx, modal, &AgentAccessAction::Close, &self.app_state.agent_access);
@@ -1738,7 +1738,7 @@ impl AppMain for App {
         }
         if back_unhandled || matches!(event, Event::KeyDown(k) if k.key_code == KeyCode::Escape) {
             if self.ui.modal(cx, ids!(create_agent_modal)).is_open() {
-                // Back and Escape close the Create agent dialog like Cancel (a late result is ignored).
+                // Back and Escape close the Create agent dialog like Cancel (a running creation goes on).
                 event.back_pressed();
                 cx.action(crate::hagency::create_agent::CreateAgentAction::Close);
                 return;
