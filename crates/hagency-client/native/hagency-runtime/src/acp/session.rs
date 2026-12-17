@@ -707,9 +707,13 @@ where
         if self.phase != Phase::Running {
             return Err(Error::State);
         }
-        let deadline = self.effective_deadline(self.limits.turn_timeout);
+        let deadline = self
+            .limits
+            .turn_timeout
+            .map(Deadline::after)
+            .unwrap_or(Deadline::UNBOUNDED);
         loop {
-            let msg = self.read_json(deadline).await?;
+            let msg = self.read_turn_event(deadline).await?;
             if let Some(event) = self.handle_incoming(msg, None).await? {
                 return Ok(event);
             }
@@ -734,18 +738,45 @@ where
         if self.phase != Phase::Running {
             return Err(Error::State);
         }
-        let deadline = self.effective_deadline(self.limits.turn_timeout);
+        let deadline = self
+            .limits
+            .turn_timeout
+            .map(Deadline::after)
+            .unwrap_or(Deadline::UNBOUNDED);
         loop {
             let msg = tokio::select! {
                 biased;
                 res = &mut control => return Ok(ControlUpdate::Control(res)),
-                line = self.read_json(deadline) => line?,
+                line = self.read_turn_event(deadline) => line?,
             };
             if let Some(event) = self.handle_incoming(msg, None).await? {
                 return Ok(ControlUpdate::Event(event));
             }
             if let Some(ev) = self.queued_events.pop_front() {
                 return Ok(ControlUpdate::Event(ev));
+            }
+        }
+    }
+
+    // Keep the frame read and its partial-frame timer alive across owner renewals.
+    async fn read_turn_event(&mut self, deadline: Deadline) -> Result<Value, Error> {
+        let Some(activity) = self.activity.clone() else {
+            return self.read_json(deadline).await;
+        };
+        let read = self.read_json(deadline);
+        tokio::pin!(read);
+        loop {
+            let until = activity()
+                .filter(|t| *t > Instant::now())
+                .ok_or(Error::Timeout)?;
+            tokio::select! { biased;
+                _ = tokio::time::sleep_until(until) => continue,
+                frame = &mut read => {
+                    if activity().is_none_or(|t| t <= Instant::now()) {
+                        return Err(Error::Timeout);
+                    }
+                    return frame;
+                }
             }
         }
     }
@@ -1250,5 +1281,38 @@ where
             let excess = self.stderr_buf.len() - STDERR_CAP;
             self.stderr_buf.drain(..excess);
         }
+    }
+}
+
+#[cfg(test)]
+mod activity_tests {
+    use super::*;
+    use std::sync::Mutex;
+    use tokio::io::{AsyncWriteExt, duplex, empty, sink};
+
+    #[tokio::test(start_paused = true)]
+    async fn acp_turn_read_follows_renewal_and_refuses_expiry() {
+        let (out, mut provider) = duplex(1024);
+        let mut driver =
+            SessionDriver::new(out, sink(), empty(), Limits::default(), Default::default())
+                .unwrap();
+        let start = Instant::now();
+        let lease = Arc::new(Mutex::new(start + Duration::from_secs(2)));
+        let clock = lease.clone();
+        driver
+            .restrict_activity(Arc::new(move || Some(*clock.lock().unwrap())))
+            .unwrap();
+        let progress = async {
+            tokio::time::sleep_until(start + Duration::from_secs(1)).await;
+            *lease.lock().unwrap() = start + Duration::from_secs(5);
+            tokio::time::sleep_until(start + Duration::from_secs(3)).await;
+            provider.write_all(b"{}\n").await.unwrap();
+        };
+        let (frame, ()) = tokio::join!(driver.read_turn_event(Deadline::UNBOUNDED), progress);
+        assert_eq!(frame.unwrap(), json!({}));
+        assert_eq!(
+            driver.read_turn_event(Deadline::UNBOUNDED).await,
+            Err(Error::Timeout)
+        );
     }
 }
