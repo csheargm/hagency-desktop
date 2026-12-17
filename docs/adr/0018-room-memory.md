@@ -1,4 +1,4 @@
-# ADR 0013: Room memory for Agents
+# ADR 0018: Room memory for Agents
 
 Status: proposed, first slice (storage rules, Agent tools, prompt injection) in
 `hagency-runtime::room_memory` and `owned_runtime/room_tools/memory.rs`. The

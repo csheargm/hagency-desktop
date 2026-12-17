@@ -110,3 +110,25 @@ async fn budgets_hold_and_replays_share_a_transaction() {
     let posted = room.posted.lock().unwrap();
     assert_eq!(posted[0].0, posted[1].0);
 }
+
+#[tokio::test]
+async fn state_tombstone_removes_entry_from_prompt_and_list() {
+    let room = FakeRoom::new(false);
+    room.set("keep", json!({"text":"Use metric units","author":"@amy:x","pinned":false,"rev":1}));
+    room.set("drop", json!({"text":"Outdated rule","author":"@amy:x","pinned":true,"rev":2}));
+    assert!(block(&room).await.unwrap().contains("Outdated rule"));
+
+    // Empty state content (and whitespace-only text) act as deletion tombstones.
+    room.set("drop", json!({}));
+    let injected = block(&room).await.unwrap();
+    assert!(injected.contains("Use metric units"));
+    assert!(!injected.contains("Outdated rule"));
+    let listed: Value = serde_json::from_str(&handle(&room, &MemoryOperation::List).await).unwrap();
+    assert_eq!(listed["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["entries"][0]["id"], "keep");
+
+    room.set("keep", json!({"text":"   ","rev":2}));
+    assert!(block(&room).await.is_none());
+    let listed: Value = serde_json::from_str(&handle(&room, &MemoryOperation::List).await).unwrap();
+    assert!(listed["entries"].as_array().unwrap().is_empty());
+}

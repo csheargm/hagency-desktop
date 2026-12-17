@@ -766,6 +766,57 @@ async fn agy_missing_send_id_reports_the_advertised_contract_before_dispatch() {
     assert_eq!(hidden["content"][0]["text"], RoomReply::unavailable().text());
 }
 
+#[cfg(test)]
+#[tokio::test]
+async fn agy_room_bridge_exposes_and_validates_memory_tools_only_when_enabled() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let personal = RoomTools::history_and_files()
+        .with_timers()
+        .with_roles()
+        .with_memory();
+    let bridge = RoomMcpBridge::new(personal).await.unwrap();
+    let authority = bridge
+        .url
+        .trim_start_matches("http://")
+        .trim_end_matches("/matrix");
+    let mut socket = tokio::net::TcpStream::connect(authority).await.unwrap();
+    let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+    let request = format!(
+        "POST /matrix HTTP/1.1\r\nHost: {authority}\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\n\r\n{body}",
+        bridge.token,
+        body.len()
+    );
+    socket.write_all(request.as_bytes()).await.unwrap();
+    let mut response = String::new();
+    tokio::time::timeout(Duration::from_secs(3), socket.read_to_string(&mut response))
+        .await
+        .expect("discovery response")
+        .unwrap();
+    assert!(response.starts_with("HTTP/1.1 200"));
+    assert!(response.contains("memory_list"));
+    assert!(response.contains("memory_propose"));
+
+    let state = Arc::new(Mutex::new(None));
+    let malformed = json!({"name":"memory_propose","arguments":{"text":"private-note"}});
+    let result = call_room_tool(&state, personal, &malformed).await;
+    assert_eq!(result["isError"], true);
+    let text = result["content"][0]["text"].as_str().unwrap();
+    let error: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(error["error"], "invalid_room_tool_arguments");
+    assert_eq!(error["executed"], false);
+    assert_eq!(error["tool"], "memory_propose");
+    assert!(!text.contains("private-note"));
+
+    for call in [
+        json!({"name":"memory_list","arguments":{}}),
+        json!({"name":"memory_propose","arguments":{"text":"use metric","reason":"team rule"}}),
+    ] {
+        let hidden = call_room_tool(&state, RoomTools::history_and_files(), &call).await;
+        assert_eq!(hidden["content"][0]["text"], RoomReply::unavailable().text());
+    }
+}
+
 async fn call_room_tool(
     state: &Arc<Mutex<Option<ActiveRoomTurn>>>,
     tools: RoomTools,

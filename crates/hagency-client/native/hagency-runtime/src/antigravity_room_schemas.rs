@@ -140,4 +140,33 @@ mod tests {
             assert!(!schemas.is_descriptor_read(&read));
         }
     }
+
+    #[test]
+    fn antigravity_room_schemas_publish_memory_tools_only_when_enabled() {
+        let temp = tempfile::tempdir().unwrap();
+        let enabled = RoomSchemas::new(
+            temp.path(),
+            RoomTools::history_and_files().with_timers().with_roles().with_memory(),
+        );
+        let disabled = RoomSchemas::new(temp.path(), RoomTools::history_and_files());
+        for tool in ["memory_list", "memory_propose"] {
+            let path = temp
+                .path()
+                .join(format!("hagency-run/mcp/hagency_matrix/{tool}.json"));
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let body = enabled.content(&path).expect("memory schema advertised");
+            assert!(disabled.content(&path).is_none());
+            std::fs::write(&path, body).unwrap();
+            let read: ToolCallInfo = serde_json::from_value(json!({
+                "toolCallId": format!("r_{tool}"),
+                "name": "read_file",
+                "kind": "read",
+                "rawInput": {"Path": path},
+                "locations": [{"path": path}]
+            }))
+            .unwrap();
+            assert!(enabled.is_descriptor_read(&read));
+            assert!(!disabled.is_descriptor_read(&read));
+        }
+    }
 }
