@@ -101,6 +101,28 @@ impl IsolateSettings {
             self.capabilities.push("net".into());
         }
     }
+
+    /// Expose the host clipboard-copy service when the app's resolved policy
+    /// includes the standard `clipboard` capability.
+    pub fn grant_clipboard_copy(&mut self) {
+        if !self.capabilities.iter().any(|s| s == super::space_pulse::CLIPBOARD_COPY_SERVICE) {
+            self.capabilities
+                .push(super::space_pulse::CLIPBOARD_COPY_SERVICE.into());
+        }
+    }
+
+    /// Expose read-only Hagency telemetry and joined-room refresh exclusively
+    /// to the compiled built-in Space Pulse mini-app.
+    pub fn grant_space_pulse_host(&mut self) {
+        for service in [
+            super::space_pulse::HAGENCY_SERVICE,
+            super::space_pulse::REFRESH_ROOMS_SERVICE,
+        ] {
+            if !self.capabilities.iter().any(|s| s == service) {
+                self.capabilities.push(service.into());
+            }
+        }
+    }
 }
 
 /// Seat `settings` on `splash` before its body is evaluated.

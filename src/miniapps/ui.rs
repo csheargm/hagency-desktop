@@ -399,19 +399,24 @@ script_mod! {
         catalog := View {width: Fill height: Fill flow: Down spacing: 12
             catalog_title := RinxLabel {text: #(crate::i18n::tr("Built-in apps")) i18n_text: "Built-in apps"}
             catalog_list := PortalList {width: Fill height: Fill
-                App := RoundedView {width: Fill height: 104 padding: 16 spacing: 12 flow: Right align: Align{y: 0.5}
-                    draw_bg +: {color: RINX_SURFACE border_color: RINX_BORDER border_size: 1 border_radius: theme.corner_radius}
-                    article_icon := View {width: Fit height: Fit
-                        Icon {width: 28 height: 28 draw_icon +: {svg: ICON_FILE color: RINX_ACCENT}}
+                App := View {width: Fill height: Fit flow: Down padding: Inset{bottom: 8}
+                    card := RoundedView {width: Fill height: Fit padding: 16 spacing: 12 flow: Right align: Align{y: 0.5}
+                        draw_bg +: {color: RINX_SURFACE border_color: RINX_BORDER border_size: 1 border_radius: theme.corner_radius}
+                        article_icon := View {width: Fit height: Fit
+                            Icon {width: 28 height: 28 draw_icon +: {svg: ICON_FILE color: RINX_ACCENT}}
+                        }
+                        operations_icon := View {visible: false width: Fit height: Fit
+                            Icon {width: 28 height: 28 draw_icon +: {svg: ICON_SQUARES color: RINX_ACCENT}}
+                        }
+                        pulse_icon := View {visible: false width: Fit height: Fit
+                            Icon {width: 28 height: 28 icon_walk: Walk{width: 28 height: 28} draw_icon +: {svg: crate_resource("self://resources/icons/gauge.svg") color: RINX_ACCENT}}
+                        }
+                        copy := View {width: Fill height: Fit flow: Down spacing: 4
+                            name := RinxLabel {width: Fill max_lines: 1 text_overflow: Ellipsis draw_text.text_style: theme.font_bold{font_size: (13 * mod.widgets.RINX_TEXT_SCALE)}}
+                            subtitle := RinxHint {width: Fill flow: Flow.Right{wrap: true} max_lines: 2 text_overflow: Ellipsis text: ""}
+                        }
+                        launch := RinxPrimaryButton {text: #(crate::i18n::tr("Open")) i18n_text: "Open"}
                     }
-                    operations_icon := View {visible: false width: Fit height: Fit
-                        Icon {width: 28 height: 28 draw_icon +: {svg: ICON_SQUARES color: RINX_ACCENT}}
-                    }
-                    copy := View {width: Fill height: Fit flow: Down spacing: 6
-                        name := RinxLabel {width: Fill draw_text.text_style: theme.font_bold{font_size: (13 * mod.widgets.RINX_TEXT_SCALE)}}
-                        subtitle := RinxHint {width: Fill text: ""}
-                    }
-                    launch := RinxPrimaryButton {text: #(crate::i18n::tr("Open")) i18n_text: "Open"}
                 }
                 SectionHeader := View {width: Fill height: Fit padding: Inset{top: 8 bottom: 4}
                     title := RinxLabel {text: #(crate::i18n::tr("Imported apps")) i18n_text: "Imported apps"}
@@ -1006,12 +1011,12 @@ impl MiniAppsPanel {
             self.view.text_input(cx, ids!(import_form.room)).set_text(cx, "");
             self.sync_import_room_picker(cx);
             self.review_package(cx, package)?;
-            if app.manifest.id == super::palpo::APP_ID {
-                // The panel is part of this app, packed into it and checked
-                // against its sealed digest. It starts as the signed-in account
-                // with nothing to review: the person could only press Run.
-                // What it may do is decided where it matters, by the server's
-                // roles and by the native confirmations of each action.
+            if app.manifest.id == super::palpo::APP_ID
+                || app.manifest.id == crate::system_apps::SPACE_PULSE_ID
+            {
+                // Built-in apps are packed into this build and verified against
+                // their sealed digest; they start immediately without a manual
+                // Review/Run step.
                 if let Err(error) = self.run(cx) {
                     self.stop(cx);
                     self.notice(cx, &error);
@@ -1042,7 +1047,14 @@ impl MiniAppsPanel {
         self.view.label(cx, ids!(notice)).set_text(cx, message);
         self.view.label(cx, ids!(hagency_review.reason)).set_text(cx, message);
         let recovering = self.view.view(cx, ids!(hagency_review)).visible();
-        self.view.widget(cx, ids!(notice)).set_visible(cx, !recovering && ((self.board.is_none() && self.hagency.is_none()) || !message.is_empty()));
+        let builtin_space_pulse = self.package.as_ref().and_then(Package::builtin_id)
+            == Some(crate::system_apps::SPACE_PULSE_ID);
+        self.view.widget(cx, ids!(notice)).set_visible(
+            cx,
+            !recovering
+                && ((self.board.is_none() && self.hagency.is_none() && !builtin_space_pulse)
+                    || !message.is_empty()),
+        );
     }
     fn stop(&mut self, cx: &mut Cx) {
         self.finish_pending_owner_approvals(cx, false);
@@ -1489,9 +1501,11 @@ impl MiniAppsPanel {
             allowed_room,
             room_warning,
         );
-        if package.builtin_id() == Some(super::palpo::APP_ID) {
-            // Nothing to review: the panel starts at once, and its recovery
-            // page shows only why it is not running.
+        if matches!(
+            package.builtin_id(),
+            Some(super::palpo::APP_ID) | Some(crate::system_apps::SPACE_PULSE_ID)
+        ) {
+            // Nothing to review: built-in apps start immediately.
             self.review_notice.clear();
         }
         let notice = self.review_notice.clone();
@@ -1529,15 +1543,22 @@ impl MiniAppsPanel {
         let saved_room = room.clone();
         static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let generation = GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let is_builtin_space_pulse =
+            package.builtin_id() == Some(crate::system_apps::SPACE_PULSE_ID);
+        let allowed_rooms = Self::resolve_allowed_rooms(
+            package.builtin_id(),
+            room.as_deref(),
+            || Self::joined_space_and_group_room_ids(cx),
+        );
         let lease = super::AUTHORITY.issue(
             InstanceId {
                 app: package.manifest.id.clone(),
                 account: account.clone(),
-                room: room.clone(),
+                room,
                 generation,
             },
             package.manifest.capabilities.iter().cloned().collect(),
-            room.into_iter().collect(),
+            allowed_rooms,
             Instant::now() + Duration::from_secs(3600),
         );
         self.hagency = if package.manifest.capabilities.iter().any(|c| octosense_app_contract::hagency::SERVICES.contains(&c.as_str())) {
@@ -1579,6 +1600,12 @@ impl MiniAppsPanel {
         let mut settings = super::sandbox::IsolateSettings::for_app(&package.policy, &root);
         if package.builtin_id().is_some() {
             settings.system_app();
+        }
+        if package.builtin_id().is_some() && package.policy.allows("clipboard") {
+            settings.grant_clipboard_copy();
+        }
+        if is_builtin_space_pulse {
+            settings.grant_space_pulse_host();
         }
         std::fs::create_dir_all(&settings.jail_root).map_err(|e| e.to_string())?;
         let wants_octos = package
@@ -1631,9 +1658,16 @@ impl MiniAppsPanel {
         self.view.view(cx, ids!(app_content)).set_visible(cx, true);
         self.view.view(cx, ids!(import_form)).set_visible(cx, false);
         self.view.view(cx, ids!(hagency_review)).set_visible(cx, false);
-        self.notice(cx, if self.hagency.is_some() { "" } else {
-            "Running · Back closes this app and revokes its services."
-        });
+        let is_space_pulse = self.package.as_ref().and_then(Package::builtin_id)
+            == Some(crate::system_apps::SPACE_PULSE_ID);
+        self.notice(
+            cx,
+            if self.hagency.is_some() || is_space_pulse {
+                ""
+            } else {
+                "Running · Back closes this app and revokes its services."
+            },
+        );
         if self.board.is_some() {
             self.view.view(cx, ids!(header)).set_visible(cx, false);
             self.notice(cx, "");
@@ -2098,6 +2132,20 @@ impl MiniAppsPanel {
                     self.begin_room_picker(cx, args, (req.heap_key, req.req_id))
                 } else if req.service == "rinx.event" {
                     self.event(cx, args)
+                } else if req.service == super::space_pulse::CLIPBOARD_COPY_SERVICE {
+                    let payload = self.handle_clipboard_copy(cx, args)?;
+                    let text = payload.to_string();
+                    splash_host_respond(cx, req.heap_key, req.req_id, Ok(&text));
+                    replied_inline = true;
+                    Ok(())
+                } else if req.service == super::space_pulse::REFRESH_ROOMS_SERVICE {
+                    let payload = self.handle_space_pulse_refresh_rooms(cx)?;
+                    let text = payload.to_string();
+                    splash_host_respond(cx, req.heap_key, req.req_id, Ok(&text));
+                    replied_inline = true;
+                    Ok(())
+                } else if req.service == super::space_pulse::HAGENCY_SERVICE {
+                    self.dispatch_space_pulse_hagency(Some((req.heap_key, req.req_id)))
                 } else if HostNavigation::for_service(&req.service).is_none()
                     && let Some(cached) = self
                         .hagency
@@ -2124,7 +2172,9 @@ impl MiniAppsPanel {
                     result.as_ref().map(|_| "{}").map_err(String::as_str),
                 );
                 replied_inline = true;
-                if let Err(e) = result && self.hagency.is_none() {
+                let is_space_pulse = self.package.as_ref().and_then(Package::builtin_id)
+                    == Some(crate::system_apps::SPACE_PULSE_ID);
+                if let Err(e) = result && self.hagency.is_none() && !is_space_pulse {
                     self.notice(cx, &e);
                 }
             }
@@ -2133,11 +2183,160 @@ impl MiniAppsPanel {
     }
 }
 impl MiniAppsPanel {
+    /// Pure eligibility predicate for built-in Space Pulse multi-room access:
+    /// only joined Spaces and non-DM, non-Moments group/project rooms are allowed.
+    fn space_pulse_room_allowed(
+        joined: bool,
+        is_moments: bool,
+        direct_targets_len: usize,
+        rooms_list_is_direct: Option<bool>,
+    ) -> bool {
+        joined
+            && !is_moments
+            && direct_targets_len == 0
+            && rooms_list_is_direct != Some(true)
+    }
+
+    /// Resolve initial Lease room allowlist. External packages always receive
+    /// only their explicit room (empty when `None`); built-in Space Pulse bound
+    /// to an explicit single room stays scoped to that single room.
+    fn resolve_allowed_rooms(
+        builtin_id: Option<&str>,
+        room: Option<&str>,
+        joined_non_dm_rooms: impl FnOnce() -> std::collections::BTreeSet<String>,
+    ) -> std::collections::BTreeSet<String> {
+        if builtin_id == Some(crate::system_apps::SPACE_PULSE_ID) && room.is_none() {
+            joined_non_dm_rooms()
+        } else {
+            room.map(ToOwned::to_owned).into_iter().collect()
+        }
+    }
+
+    fn joined_space_and_group_room_ids(cx: &mut Cx) -> std::collections::BTreeSet<String> {
+        let rooms_list = cx
+            .has_global::<crate::home::rooms_list::RoomsListRef>()
+            .then(|| cx.get_global::<crate::home::rooms_list::RoomsListRef>().clone());
+        crate::sliding_sync::get_client()
+            .map(|client| {
+                client
+                    .joined_rooms()
+                    .into_iter()
+                    .filter(|room| {
+                        let is_direct = rooms_list
+                            .as_ref()
+                            .and_then(|list| list.is_direct_room(&room.room_id().to_owned()));
+                        Self::space_pulse_room_allowed(
+                            room.state() == matrix_sdk::RoomState::Joined,
+                            crate::moments::is_moments(room),
+                            room.direct_targets_length(),
+                            is_direct,
+                        )
+                    })
+                    .map(|room| room.room_id().to_string())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn handle_clipboard_copy(&self, cx: &mut Cx, args: Value) -> Result<Value, String> {
+        let package = self.package.as_ref().ok_or("No package")?;
+        if package.builtin_id().is_none() {
+            return Err("Built-in app required".into());
+        }
+        if !package.policy.allows("clipboard") {
+            return Err("Mini app was not granted clipboard".into());
+        }
+        let lease = self.lease.as_ref().ok_or("Mini app is closed")?;
+        let account = crate::sliding_sync::current_user_id().ok_or("Not logged in")?;
+        lease.check(account.as_str())?;
+        let text = args
+            .get("text")
+            .and_then(Value::as_str)
+            .ok_or("Missing clipboard text")?;
+        if text.len() > super::space_pulse::MAX_CLIPBOARD_BYTES {
+            return Err("Clipboard text exceeds 64 KiB limit".into());
+        }
+        cx.copy_to_clipboard(text);
+        Ok(json!({ "copied": true }))
+    }
+
+    /// Refresh a Space Pulse lease's room set without ever widening a lease
+    /// that was explicitly bound to a single room.
+    fn refresh_space_pulse_lease(
+        lease: &Lease,
+        joined_non_dm_rooms: impl FnOnce() -> std::collections::BTreeSet<String>,
+    ) -> (Lease, usize) {
+        if lease.identity().room.is_some() {
+            return (lease.clone(), 1);
+        }
+        let rooms = joined_non_dm_rooms();
+        let count = rooms.len();
+        (lease.with_rooms(rooms), count)
+    }
+
+    fn handle_space_pulse_refresh_rooms(&mut self, cx: &mut Cx) -> Result<Value, String> {
+        if self.package.as_ref().and_then(Package::builtin_id)
+            != Some(crate::system_apps::SPACE_PULSE_ID)
+        {
+            return Err("space_pulse_builtin_required".into());
+        }
+        let lease = self.lease.as_ref().ok_or("Mini app is closed")?;
+        let account = crate::sliding_sync::current_user_id().ok_or("Not logged in")?;
+        lease.check(account.as_str())?;
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let (updated, count) = Self::refresh_space_pulse_lease(lease, || {
+            Self::joined_space_and_group_room_ids(cx)
+        });
+        self.lease = Some(updated);
+        Ok(json!({ "roomCount": count, "nowMs": now_ms }))
+    }
+
+    fn dispatch_space_pulse_hagency(
+        &mut self,
+        reply: Option<(usize, u64)>,
+    ) -> Result<(), String> {
+        if self.package.as_ref().and_then(Package::builtin_id)
+            != Some(crate::system_apps::SPACE_PULSE_ID)
+        {
+            return Err("space_pulse_builtin_required".into());
+        }
+        if self.pending.len() >= 16 {
+            return Err("Mini app already has 16 pending requests".into());
+        }
+        let lease = self.lease.clone().ok_or("Mini app is closed")?;
+        let account = crate::sliding_sync::current_user_id().ok_or("Not logged in")?;
+        lease.check(account.as_str())?;
+        let (tx, rx) = mpsc::sync_channel(4);
+        crate::sliding_sync::spawn_async_task(async move {
+            let result = super::space_pulse::fetch_hagency_snapshot(lease).await;
+            let _ = tx.try_send(ServiceEvent::Complete(result));
+            SignalToUI::set_ui_signal();
+        });
+        self.pending.push(Pending {
+            reply,
+            target: None,
+            receiver: rx,
+            started: Instant::now(),
+            turn: false,
+            navigation: None,
+        });
+        Ok(())
+    }
+
     fn notify_script_visibility(&mut self, cx: &mut Cx, visible: bool) {
-        if !self.open || self.lease.is_none()
-            || self.package.as_ref().and_then(Package::builtin_id)
-                != Some(octosense_app_contract::hagency::APP_ID)
-        { return; }
+        if !self.open
+            || self.lease.is_none()
+            || !matches!(
+                self.package.as_ref().and_then(Package::builtin_id),
+                Some(octosense_app_contract::hagency::APP_ID)
+                    | Some(crate::system_apps::SPACE_PULSE_ID)
+            )
+        {
+            return;
+        }
         let state = if visible { "visible" } else { "hidden" };
         if self.view.splash(cx, ids!(card)).call_script_fn_with_strings(
             cx, id!(on_app_visibility_changed), &[state],
@@ -2304,6 +2503,18 @@ impl Widget for MiniAppsPanel {
                         LibraryAction::Article => {
                             cx.action(MiniAppsAction::Close);
                             crate::system_apps::open_article(cx);
+                        }
+                        LibraryAction::SpacePulse => {
+                            self.return_to_hub = true;
+                            let result = crate::system_apps::apps()
+                                .iter()
+                                .position(|app| app.manifest.id == crate::system_apps::SPACE_PULSE_ID)
+                                .ok_or_else(|| "Unknown built-in app".to_string())
+                                .and_then(|index| self.open_builtin(cx, index));
+                            if let Err(error) = result {
+                                self.show_hub(cx);
+                                self.notice(cx, &error);
+                            }
                         }
                         LibraryAction::Launch(bundle, room, account) => {
                             if crate::sliding_sync::current_user_id().is_none_or(|user| user.as_str() != account) { continue; }
@@ -2472,10 +2683,26 @@ impl Widget for MiniAppsPanel {
                             if let Some(app) = apps.get(*builtin_index) {
                                 let row = list.item(cx, index, id!(App));
                                 let operations = app.manifest.id == super::palpo::APP_ID;
-                                row.widget(cx, ids!(article_icon)).set_visible(cx, !operations);
-                                row.widget(cx, ids!(operations_icon)).set_visible(cx, operations);
-                                row.label(cx, ids!(copy.name)).set_text(cx, crate::i18n::tr(&app.manifest.name));
-                                row.label(cx, ids!(copy.subtitle)).set_text(cx, if app.manifest.id == super::palpo::APP_ID {crate::i18n::tr("Agents, resource pools and pending actions.")} else {crate::i18n::tr("Your article, your style.")});
+                                let space_pulse =
+                                    app.manifest.id == crate::system_apps::SPACE_PULSE_ID;
+                                row.widget(cx, ids!(article_icon))
+                                    .set_visible(cx, !operations && !space_pulse);
+                                row.widget(cx, ids!(operations_icon))
+                                    .set_visible(cx, operations);
+                                row.widget(cx, ids!(pulse_icon))
+                                    .set_visible(cx, space_pulse);
+                                row.label(cx, ids!(copy.name))
+                                    .set_text(cx, crate::i18n::tr(&app.manifest.name));
+                                let subtitle = if operations {
+                                    crate::i18n::tr("Agents, resource pools and pending actions.")
+                                } else if space_pulse {
+                                    crate::i18n::tr(
+                                        "Real-time Space, project and compute pool pulse.",
+                                    )
+                                } else {
+                                    crate::i18n::tr("Your article, your style.")
+                                };
+                                row.label(cx, ids!(copy.subtitle)).set_text(cx, subtitle);
                                 row.draw_all(cx, &mut Scope::empty());
                             }
                         }

@@ -16,6 +16,7 @@ use std::{
 pub const HUB_URL: &str = "https://raw.githubusercontent.com/OctoSense-org/OctoSense-App-Hub/main/";
 pub const HUB_ANCHOR: &str = "6000284a069ba7cada2925094074e8e0baae07e25d1b7fc31f396c993f363e11";
 pub const ARTICLE_ID: &str = "rinx.article-editor";
+pub const SPACE_PULSE_ID: &str = "space-pulse-dashboard";
 const MAX_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -183,7 +184,7 @@ pub fn compatible(
 ) -> Result<(), String> {
     AppManifest::parse(&serde_json::to_string(manifest).map_err(err)?)?;
     admit_application(manifest)?;
-    if manifest.id.starts_with("os.") || manifest.id == ARTICLE_ID {
+    if manifest.id.starts_with("os.") || manifest.id == ARTICLE_ID || manifest.id == SPACE_PULSE_ID {
         return Err("This app ships with its host and cannot be installed from the Hub".into());
     }
     if manifest.agent.is_some() {
@@ -429,7 +430,11 @@ impl Client {
             .history
             .recent
             .iter()
-            .filter(|id| *id == ARTICLE_ID || apps.iter().any(|app| &app.id == *id))
+            .filter(|id| {
+                *id == ARTICLE_ID
+                    || *id == SPACE_PULSE_ID
+                    || apps.iter().any(|app| &app.id == *id)
+            })
             .cloned()
             .collect();
         Snapshot {
@@ -515,7 +520,7 @@ impl Client {
     /// retained; the UI says so, and a reinstall can recover the user's work.
     pub fn remove(&mut self, id: &str) -> Result<Snapshot, String> {
         valid_id(id)?;
-        if id == ARTICLE_ID || id.starts_with("os.") {
+        if id == ARTICLE_ID || id == SPACE_PULSE_ID || id.starts_with("os.") {
             return Err("Built-in apps cannot be removed here".into());
         }
         self.store.remove(id)?;
