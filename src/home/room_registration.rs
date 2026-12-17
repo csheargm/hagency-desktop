@@ -2,8 +2,13 @@
 //! add their Agents to it, including a Room hosted on another homeserver
 //! (ADR 0001 of hagency-server: any joined member registers a Room under their
 //! own Project). The link is an `m.space.child` in the owner's own Space, so it
-//! needs no power in the Room itself; the binding is then created on the
-//! owner's own Hagency server.
+//! needs no power in the Room itself (an owner who may edit the Room's state
+//! also gets an `m.space.parent` backlink there, which its members see); the
+//! binding is then created on the owner's own Hagency server.
+//!
+//! Only adding an Agent registers a Room. The Add agent picker lists read only
+//! ([`agents_to_add`]) and registers when the owner confirms the chosen Agent
+//! ([`bind_registering`]); a direct chat is never registered.
 use std::future::Future;
 
 use serde_json::Value;
@@ -15,6 +20,9 @@ pub const REGISTRATION_REQUIRED: &str = "room_project_registration_required";
 /// The one error code for "the Room could not be linked under the Space"; the
 /// Matrix detail is logged, never shown (the picker translates this code).
 pub const SPACE_LINK_FAILED: &str = "room_space_link_failed";
+
+/// A direct chat is not registered under a Space: Agents join group Rooms.
+pub const DIRECT_CHAT: &str = "room_direct_chat_not_registrable";
 
 /// The owner's Project to register a Room under: the first active one with a
 /// Space, in the server's order. `None` when the owner has none yet.
@@ -101,6 +109,67 @@ pub async fn agents_for_room(service: &Service, room: &str) -> Result<Value, Str
         },
         |command| service.execute(command),
     ).await
+}
+
+/// What the Add agent picker lists, without writing anything: the Room's Agent
+/// context when a Project of the owner lists the Room, otherwise the owner's
+/// Agents with an empty `projectId`, which means "registered when an Agent is
+/// added". A direct chat that no Project lists is refused. The closures keep
+/// this testable without a Matrix client or a server.
+pub async fn listing<Lk, LkF, Ro, RoF>(room: &str, direct: bool, lookup: Lk, roster: Ro) -> Result<Value, String>
+where
+    Lk: FnOnce() -> LkF, LkF: Future<Output = Result<Value, String>>,
+    Ro: FnOnce() -> RoF, RoF: Future<Output = Result<Value, String>>,
+{
+    match lookup().await {
+        Err(error) if error == REGISTRATION_REQUIRED => {}
+        other => return other,
+    }
+    if direct { return Err(DIRECT_CHAT.to_owned()); }
+    let roster = roster().await?;
+    Ok(serde_json::json!({"roomId": room, "projectId": "", "agents": roster["agents"]}))
+}
+
+/// The Project a just-registered Room is in, provided the chosen Agent is still
+/// one this owner may add to it.
+pub fn registered_project(context: &Value, room: &str, agent: &str) -> Result<String, String> {
+    if context["roomId"] != room { return Err("invalid_server_response".into()); }
+    let project = context["projectId"].as_str().filter(|id| !id.is_empty()).ok_or("invalid_server_response")?;
+    let rows = context["agents"].as_array().ok_or("invalid_server_response")?;
+    if !rows.iter().any(|row| row["id"] == agent && row["state"] == "active") {
+        return Err("agent_owner_binding_required".into());
+    }
+    Ok(project.to_owned())
+}
+
+async fn is_direct(room: &str) -> Result<bool, String> {
+    let client = crate::sliding_sync::get_client().ok_or("matrix_sign_in_required")?;
+    let id = matrix_sdk::ruma::OwnedRoomId::try_from(room).map_err(|_| "invalid_room_id")?;
+    let room = client.get_room(&id).ok_or("room_join_required")?;
+    // Unknown counts as direct: a Room is registered only when known to be a group.
+    Ok(room.is_direct().await.unwrap_or(true))
+}
+
+/// [`listing`] for the signed-in owner.
+pub async fn agents_to_add(service: &Service, room: &str) -> Result<Value, String> {
+    let direct = is_direct(room).await?;
+    listing(room, direct, || service.agents_for_registered_room(room), || service.execute(Command::RoomAgents)).await
+}
+
+/// Adds `agent` to the Room after the owner confirmed it. `project` is the
+/// Project the picker listed; empty when no Project listed the Room, which is
+/// then registered first (never a direct chat).
+pub async fn bind_registering(service: &Service, room: &str, agent: &str, project: &str, key: &str) -> Result<Value, String> {
+    let project = if project.is_empty() {
+        if is_direct(room).await? { return Err(DIRECT_CHAT.to_owned()); }
+        registered_project(&agents_for_room(service, room).await?, room, agent)?
+    } else {
+        project.to_owned()
+    };
+    service.bind_agent_to_room(Command::BindAgent {
+        agent_id: agent.to_owned(),
+        input: serde_json::json!({"projectId": project, "roomId": room, "idempotencyKey": key}),
+    }).await
 }
 
 #[cfg(test)]
@@ -228,5 +297,35 @@ mod tests {
             if listed { assert_eq!(result.unwrap()["roomId"], ROOM); } else { assert_eq!(result.unwrap_err(), "native_request_timeout"); }
             assert_eq!(*calls.borrow(), vec!["link !ben:localhost:8452".to_owned()], "no unlink when the adoption may have landed");
         }
+    }
+
+    /// Regression (#121 S1): opening Add agent in a Room no Project lists
+    /// linked it under the owner's Space and adopted it, even when the owner
+    /// only looked. Listing now reads only; registration waits for Add.
+    #[tokio::test]
+    async fn listing_reads_only_and_never_registers_a_direct_chat() {
+        let unlisted = || async { Err(REGISTRATION_REQUIRED.to_owned()) };
+        let roster = || async { Ok(json!({"agents":[{"id":"a1","state":"active"}]})) };
+        let listed = listing(ROOM, false, unlisted, roster).await.unwrap();
+        assert_eq!(listed, json!({"roomId":ROOM,"projectId":"","agents":[{"id":"a1","state":"active"}]}));
+        assert_eq!(listing(ROOM, true, unlisted, roster).await.unwrap_err(), DIRECT_CHAT);
+
+        let context = json!({"roomId":ROOM,"projectId":"prj_ben","agents":[]});
+        let registered = || async { Ok(json!({"roomId":ROOM,"projectId":"prj_ben","agents":[]})) };
+        let unread = || async { Err::<Value, String>("roster read".into()) };
+        assert_eq!(listing(ROOM, true, registered, unread).await.unwrap(), context, "a listed Room needs no roster");
+        let down = || async { Err("room_discovery_unavailable".to_owned()) };
+        assert_eq!(listing(ROOM, false, down, roster).await.unwrap_err(), "room_discovery_unavailable");
+    }
+
+    #[test]
+    fn a_registered_room_binds_only_an_active_agent_of_the_owner() {
+        let context = json!({"roomId":ROOM,"projectId":"prj_ben","agents":[
+            {"id":"a1","state":"active"},{"id":"a2","state":"retired"}]});
+        assert_eq!(registered_project(&context, ROOM, "a1").unwrap(), "prj_ben");
+        assert_eq!(registered_project(&context, ROOM, "a2").unwrap_err(), "agent_owner_binding_required");
+        assert_eq!(registered_project(&context, ROOM, "zz").unwrap_err(), "agent_owner_binding_required");
+        assert_eq!(registered_project(&context, "!other:x", "a1").unwrap_err(), "invalid_server_response");
+        assert_eq!(registered_project(&json!({"roomId":ROOM,"agents":[]}), ROOM, "a1").unwrap_err(), "invalid_server_response");
     }
 }

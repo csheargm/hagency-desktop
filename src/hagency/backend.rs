@@ -26,14 +26,20 @@ pub(crate) fn is_agent_invitation(user: &matrix_sdk::ruma::UserId) -> bool {
     user.localpart().starts_with("_hagency_agt_")
 }
 
-fn invited_agent_command(context: &Value, room: &str, user: &str) -> Result<Command, String> {
-    if context["roomId"] != room {return Err("invalid_server_response".into());}
-    let project = context["projectId"].as_str().filter(|id| !id.is_empty()).ok_or("invalid_server_response")?;
-    let agents = context["agents"].as_array().ok_or("invalid_server_response")?;
+/// The owner's own Agent whose account is `user`, from a roster of the Agents
+/// the owner may place in rooms (`RoomAgents`, or a Room's Agent context).
+fn invited_agent<'a>(roster: &'a Value, user: &str) -> Result<&'a Value, String> {
+    let agents = roster["agents"].as_array().ok_or("invalid_server_response")?;
     let agent = agents.iter().find(|a| a["puppetMxid"] == user).ok_or("agent_owner_binding_required")?;
     if !matches!(agent["state"].as_str(), Some("active" | "creating" | "suspended")) {
         return Err("agent_retired".into());
     }
+    Ok(agent)
+}
+fn invited_agent_command(context: &Value, room: &str, user: &str) -> Result<Command, String> {
+    if context["roomId"] != room {return Err("invalid_server_response".into());}
+    let project = context["projectId"].as_str().filter(|id| !id.is_empty()).ok_or("invalid_server_response")?;
+    let agent = invited_agent(context, user)?;
     let id = agent["id"].as_str().filter(|id| !id.is_empty()).ok_or("invalid_server_response")?;
     Ok(Command::BindAgent {agent_id:id.into(), input:serde_json::json!({
         "projectId":project,"roomId":room,"idempotencyKey":uuid::Uuid::new_v4().to_string()
@@ -840,6 +846,9 @@ impl Service {
     /// Human-invitation entry points use the same durable Agent binding as the
     /// dedicated picker. A Matrix puppet invite alone cannot authorize service.
     pub(crate) async fn invite_agent_to_room(&self, room: &str, user: &str) -> Result<bool, String> {
+        // Only the owner's own Agent: checked before the Room is registered for
+        // it, so inviting someone else's `_hagency_agt_*` account changes nothing.
+        invited_agent(&self.execute(Command::RoomAgents).await?, user)?;
         let context = crate::home::room_registration::agents_for_room(self, room).await?;
         let command = invited_agent_command(&context, room, user)?;
         let Command::BindAgent {agent_id, ..} = &command else {unreachable!()};
@@ -1438,6 +1447,18 @@ mod binding_recovery_tests {
         assert_eq!(invited_agent_command(&json!({"roomId":"!r:s","agents":[]}),"!r:s",puppet.as_str()).unwrap_err(),"invalid_server_response");
         let mut retired=context;retired["agents"][0]["state"]=json!("retired");
         assert_eq!(invited_agent_command(&retired,"!r:s",puppet.as_str()).unwrap_err(),"agent_retired");
+    }
+    /// Regression (#121 S2): inviting another owner's `_hagency_agt_*` account
+    /// registered the Room before the roster check refused it. The roster read
+    /// that runs before registration refuses it now.
+    #[test]
+    fn only_an_agent_in_the_owners_roster_may_be_invited() {
+        let roster=json!({"agents":[{"id":"a","puppetMxid":"@_hagency_agt_a:s","state":"active"},
+            {"id":"b","puppetMxid":"@_hagency_agt_b:s","state":"retired"}]});
+        assert_eq!(invited_agent(&roster,"@_hagency_agt_a:s").unwrap()["id"],"a");
+        assert_eq!(invited_agent(&roster,"@_hagency_agt_a:evil").unwrap_err(),"agent_owner_binding_required");
+        assert_eq!(invited_agent(&roster,"@_hagency_agt_b:s").unwrap_err(),"agent_retired");
+        assert_eq!(invited_agent(&json!({}),"@_hagency_agt_a:s").unwrap_err(),"invalid_server_response");
     }
     #[test]
     fn a_pool_agent_is_in_a_room_when_its_account_is_a_member() {

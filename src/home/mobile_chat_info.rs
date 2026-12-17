@@ -481,6 +481,7 @@ pub(crate) fn agent_binding_error(code: &str) -> &'static str {
     match code {
         "room_project_registration_required" => "This room could not be registered for your Agents: create an Agent first (Agent → Create agent), then add it here again.",
         crate::home::room_registration::SPACE_LINK_FAILED => "This room could not be linked under your Agent space. Make sure you are joined and retry Add agent.",
+        crate::home::room_registration::DIRECT_CHAT => "Agents join group rooms, not direct chats. To work with your Agent privately, open its chat from My Agents.",
         "room_join_required" | "room_membership_required" => "Join this room and its Agent space before adding an Agent.",
         "service_invitation_denied" | "agent_service_invite_permission_required" => "The Hagency service needs permission to invite Agents. Ask a room administrator to allow it to invite members, then retry.",
         "agent_service_banned" => "The Hagency service is banned from this room. Ask a room administrator to unban it, then retry.",
@@ -1133,6 +1134,7 @@ impl MobileChatInfo {
                 self.view.drop_down(cx,ids!(my_agents)).set_selected_item(cx,0);
                 if self.agents.is_empty() && already_here > 0 {"All of your active Agents are already in this Room."}
                 else if self.agents.is_empty() {"No active Agents owned by you are available."}
+                else if self.agent_project.is_empty() {"Choose an Agent you own to bind to this Room. Adding it also links this Room under your Agent space. Members of this Room can then @ it; it does not contribute its resources to a pool."}
                 else {"Choose an Agent you own to bind to this Room. Adding it lets members of this Room @ it; it does not contribute its resources to a pool."}
             },
             Err(code) => {error=Some(code.as_str());agent_binding_error(code)},
@@ -1159,10 +1161,12 @@ impl MobileChatInfo {
             let Some(index) = self.view.drop_down(cx,ids!(my_agents)).selected_item().checked_sub(1) else {return;};
             if self.selected_agent_in_room(cx) {return;}
             let Some(agent) = self.agents.get(index).and_then(|a| a["id"].as_str()) else {return;};
-            if self.agent_project.is_empty() {return;}
-            let fingerprint = serde_json::to_string(&(agent,&self.agent_project,room.room_id())).unwrap_or_default();
+            // One key per Agent and Room: a retry after registering the Room
+            // (the Project is then known) repeats the same request.
+            let fingerprint = serde_json::to_string(&(agent,room.room_id())).unwrap_or_default();
             if self.agent_command.as_ref().is_none_or(|(old,_)|old != &fingerprint) {self.agent_command=Some((fingerprint,uuid::Uuid::new_v4().to_string()));}
-            Some(crate::hagency::model::Command::BindAgent {agent_id:agent.into(),input:serde_json::json!({"projectId":self.agent_project,"roomId":room.room_id(),"idempotencyKey":self.agent_command.as_ref().unwrap().1})})
+            let key = self.agent_command.as_ref().map(|(_,key)|key.clone()).unwrap_or_default();
+            Some((agent.to_owned(), self.agent_project.clone(), key))
         } else {None};
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         self.agent_request=NEXT.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
@@ -1184,8 +1188,9 @@ impl MobileChatInfo {
         if !binding {self.view.button(cx, ids!(resume_agent_requests)).set_visible(cx, false);self.agents.clear(); self.agent_project.clear(); self.view.drop_down(cx,ids!(my_agents)).set_labels(cx,vec![crate::i18n::tr("Choose my Agent").into()]);}
         if let Some(service) = service {spawn_async_task(async move {
             let future = async {
-                if let Some(command)=command {service.bind_agent_to_room(command).await}
-                else {crate::home::room_registration::agents_for_room(&service, room_id.as_str()).await}
+                // Listing writes nothing; only Add registers a Room no Project lists.
+                if let Some((agent,project,key))=command {crate::home::room_registration::bind_registering(&service, room_id.as_str(), &agent, &project, &key).await}
+                else {crate::home::room_registration::agents_to_add(&service, room_id.as_str()).await}
             };
             tokio::pin!(future);
             let result = tokio::select! {
@@ -1509,7 +1514,7 @@ impl Widget for MobileChatInfo {
         summary_count.set_text(cx, &count);
         summary_count.set_visible(cx, self.data.is_some() || (self.request != 0 && !self.failed));
         let selected=self.view.drop_down(cx,ids!(my_agents)).selected_item().checked_sub(1).is_some_and(|i|i<self.agents.len()) && !self.selected_agent_in_room(cx);
-        self.view.button(cx,ids!(invite_selected_agent)).set_enabled(cx,selected && !self.agent_project.is_empty() && !self.agent_busy && !self.agent_added);
+        self.view.button(cx,ids!(invite_selected_agent)).set_enabled(cx,selected && !self.agent_busy && !self.agent_added);
         self.view.drop_down(cx,ids!(my_agents)).set_disabled(cx,self.agent_busy);
         self.view.button(cx,ids!(invite_selected_agent)).set_text(cx,crate::i18n::tr(if self.agent_added {"Added"} else if self.agent_pending {"Check status"} else {"Add agent"}));
         self.view.button(cx,ids!(close_agent_picker)).set_text(cx,crate::i18n::tr(if self.agent_added {"Done"} else {"Close"}));
