@@ -1525,4 +1525,211 @@ host.request("fixture.pending",{},fn(result){ui.content.reply.set_text("original
         );
         card.set_text(&mut cx, "");
     }
+
+    #[test]
+    fn shipped_hagency_welcome_connect_feedback_and_error_copy() {
+        makepad_widgets::widget_async::register_splash_isolate_mod(crate::theme::script_mod);
+        makepad_widgets::widget_async::register_splash_isolate_mod(crate::i18n::script_mod);
+        makepad_widgets::widget_async::register_splash_isolate_mod(|vm| {
+            crate::shared::paced_spinner::script_mod(vm);
+        });
+        makepad_widgets::widget_async::register_splash_isolate_mod(|vm| {
+            crate::miniapps::design::script_mod(vm);
+        });
+
+        let directory = Directory::new();
+        // Verify the shipped bundle manifest digest matches apps/hagency/bundle/.
+        let _pkg = Package::load_builtin(octosense_app_contract::hagency::APP_ID, directory.path())
+            .expect("shipped Hagency bundle manifest digest must match");
+        let manifest = octosense_app_contract::parse(include_str!(
+            "../../apps/hagency/bundle/manifest.json"
+        ))
+        .unwrap();
+        let raw_source = include_str!("../../apps/hagency/bundle/main.splash");
+
+        for cn in [false, true] {
+            let localized = if cn {
+                raw_source.replace("if mod.rinx_i18n.language() == \"zh-CN\"", "if true")
+            } else {
+                raw_source.replace("if mod.rinx_i18n.language() == \"zh-CN\"", "if false")
+            };
+            let instrumented = localized.replacen(
+                "if !mod.rinx_theme.reloading() {",
+                "let _connect_timers = []\nlet start_timeout = fn(delay, cb){ _connect_timers.push({delay: delay cb: cb}) }\nif !mod.rinx_theme.reloading() {",
+                1,
+            );
+            assert!(instrumented.contains("let _connect_timers = []"));
+            let harness = format!(
+                r#"{instrumented}
+let cf_redraw = fn(){{ A.redraw() }}
+let cf_connect = fn(){{ A.connect() }}
+let cf_fire_last_timer = fn(){{
+    let n = _connect_timers.len()
+    assert(n > 0)
+    let t = _connect_timers[n - 1]
+    assert(t.delay == 0.3)
+    t.cb()
+}}
+let cf_reset_welcome = fn(){{
+    H.ready = false H.busy = false H.needs_signin = false H.notice = "" H.page = "overview"
+    H.connecting = false H.connect_hold = false
+    A.redraw()
+}}
+let cf_check_errors = fn(){{
+    let fallback = A.error_text("unknown_connect_code_xyz")
+    let cases = [
+        ["owner_daemon_unavailable", A.t("The Hagency hosting service on this computer isn’t running. Click Hosting at the top right to start it, then try again.", "这台电脑上的 Hagency 托管服务未运行。请点击右上角「资源托管」启动服务后重试。")],
+        ["owner_daemon_management_required", A.t("The Hagency hosting service on this computer isn’t running. Click Hosting at the top right to start it, then try again.", "这台电脑上的 Hagency 托管服务未运行。请点击右上角「资源托管」启动服务后重试。")],
+        ["matrix_authorization_unavailable", A.t("Couldn’t verify your current Matrix session with the server. Check your network connection and try again.", "暂时无法向 Matrix 服务器验证当前登录会话。请检查网络连接后重试。")],
+        ["matrix_authorization_required", A.t("Your Matrix sign-in needs to be refreshed. Sign in again, then reconnect Hagency.", "当前 Matrix 登录状态已失效，请重新登录账号后再连接 Hagency。")],
+        ["matrix_oauth_sign_in_required", A.t("Your Matrix sign-in needs to be refreshed. Sign in again, then reconnect Hagency.", "当前 Matrix 登录状态已失效，请重新登录账号后再连接 Hagency。")],
+        ["matrix_sign_in_required", A.t("Your Matrix sign-in needs to be refreshed. Sign in again, then reconnect Hagency.", "当前 Matrix 登录状态已失效，请重新登录账号后再连接 Hagency。")],
+        ["unsupported_hagency_issuer", A.t("This Matrix server’s authentication service is not configured for Hagency.", "当前 Matrix 服务器的认证服务尚未适配 Hagency。")],
+    ]
+    for pair in cases {{
+        let got = A.error_text(pair[0])
+        assert(got == pair[1] && got != fallback)
+    }}
+}}
+let cf_assert_ready_and_noop_timer = fn(){{
+    assert(H.ready && !H.connecting && !H.connect_hold && !A.connect_pending())
+    let seq_before = H.redraw_seq
+    let t = _connect_timers[_connect_timers.len() - 1]
+    assert(t.delay == 0.3)
+    t.cb()
+    assert(H.redraw_seq == seq_before && H.ready && !H.connect_hold)
+}}
+"#
+            );
+
+            let (mut cx, mut panel, _dir) = fixture();
+            panel.lease = Some(lease());
+            let card = cx.with_vm(|vm| {
+                vm.bx.captured_errors = Some(Vec::new());
+                let value = vm.eval(script! {use mod.prelude.widgets.* use mod.widgets.* Splash{width:Fill height:Fill}});
+                let widget = WidgetRef::script_from_value(vm, value);
+                widget.register_as_ui_root(vm);
+                assert!(vm.take_errors().is_empty());
+                widget.as_splash()
+            });
+            card.set_sandbox_dir(&mut cx, Some(directory.path().join(format!("sb-{cn}"))));
+            card.set_storage_quota(&mut cx, Some(1024 * 1024));
+            card.set_host_caps(&mut cx, manifest.capabilities.clone());
+            card.set_policy(&mut cx, Some(vec![]), Some(50_000_000));
+            card.set_time_budget(&mut cx, Some(SYSTEM_APP_TIME_BUDGET));
+            card.set_text(&mut cx, &harness);
+            assert!(hagency_root_installed(&card));
+            assert!(
+                !cx.widget_tree()
+                    .find_within(card.widget_uid(), ids!(heading))
+                    .is_empty(),
+                "cn={cn}: widget tree must materialize heading before calling script helpers"
+            );
+            assert!(card.last_errors().is_empty(), "cn={cn}: {:?}", card.last_errors());
+            let heap = card.isolate_heap_key(&mut cx).unwrap();
+
+            let connect_label = if cn { "使用当前账号连接" } else { "Connect with my account" };
+            let connecting_label = if cn { "正在连接…" } else { "Connecting…" };
+            let daemon_msg = if cn {
+                "这台电脑上的 Hagency 托管服务未运行。请点击右上角「资源托管」启动服务后重试。"
+            } else {
+                "The Hagency hosting service on this computer isn’t running. Click Hosting at the top right to start it, then try again."
+            };
+            let reauth_notice = if cn {
+                "Hagency 需要重新登录。"
+            } else {
+                "A fresh sign-in is needed for Hagency."
+            };
+
+            // 1. Initial !H.ready state: retry button enabled with connect label; notice hidden.
+            assert!(card.call_script_fn(&mut cx, id!(cf_redraw), &[]));
+            cx.handle_script_tasks();
+            let retry = cx.widget_tree().find_within(card.widget_uid(), ids!(retry));
+            assert!(!retry.is_empty(), "cn={cn}: retry button missing");
+            assert!(retry.borrow::<crate::miniapps::design::MiniAppButton>().unwrap().enabled());
+            assert_eq!(retry.text(), connect_label);
+            let notice = cx.widget_tree().find_within(card.widget_uid(), ids!(notice));
+            assert!(!notice.visible(), "cn={cn}: notice should start hidden");
+
+            // 2. Start connecting: retry disabled + "Connecting…", notice visible + "Connecting…", duplicate call ignored.
+            assert!(card.call_script_fn(&mut cx, id!(cf_connect), &[]));
+            cx.handle_script_tasks();
+            let reqs = take_splash_host_requests_for(&[heap]);
+            assert_eq!(reqs.len(), 1);
+            assert_eq!(reqs[0].service, "hagency.session");
+            let retry = cx.widget_tree().find_within(card.widget_uid(), ids!(retry));
+            assert!(!retry.borrow::<crate::miniapps::design::MiniAppButton>().unwrap().enabled());
+            assert_eq!(retry.text(), connecting_label);
+            let notice = cx.widget_tree().find_within(card.widget_uid(), ids!(notice));
+            assert!(notice.visible());
+            assert_eq!(notice.text(), connecting_label);
+            assert!(card.call_script_fn(&mut cx, id!(cf_connect), &[]));
+            cx.handle_script_tasks();
+            assert!(take_splash_host_requests_for(&[heap]).is_empty(), "duplicate A.connect must not send another RPC");
+
+            // 3. Fast <1ms failure with owner_daemon_unavailable holds connecting UI until 0.3s timer fires.
+            splash_host_respond(&mut cx, heap, reqs[0].req_id, Err("owner_daemon_unavailable"));
+            cx.handle_script_tasks();
+            let retry = cx.widget_tree().find_within(card.widget_uid(), ids!(retry));
+            assert!(!retry.borrow::<crate::miniapps::design::MiniAppButton>().unwrap().enabled());
+            assert_eq!(retry.text(), connecting_label);
+            let notice = cx.widget_tree().find_within(card.widget_uid(), ids!(notice));
+            assert!(notice.visible());
+            assert_eq!(notice.text(), connecting_label);
+
+            // Firing 0.3s timer releases hold and reveals dedicated hosting-service error.
+            assert!(card.call_script_fn(&mut cx, id!(cf_fire_last_timer), &[]));
+            cx.handle_script_tasks();
+            let retry = cx.widget_tree().find_within(card.widget_uid(), ids!(retry));
+            assert!(retry.borrow::<crate::miniapps::design::MiniAppButton>().unwrap().enabled());
+            assert_eq!(retry.text(), connect_label);
+            let notice = cx.widget_tree().find_within(card.widget_uid(), ids!(notice));
+            assert!(notice.visible());
+            assert_eq!(notice.text(), daemon_msg);
+
+            // 4. Dedicated mappings for hosting, Matrix auth, and unsupported issuer.
+            assert!(card.call_script_fn(&mut cx, id!(cf_check_errors), &[]));
+            cx.handle_script_tasks();
+            assert!(card.last_errors().is_empty(), "cn={cn}: {:?}", card.last_errors());
+
+            // 5. native_resume_missing immediately clears connect_hold and shows enabled signin_again.
+            assert!(card.call_script_fn(&mut cx, id!(cf_connect), &[]));
+            cx.handle_script_tasks();
+            let reqs = take_splash_host_requests_for(&[heap]);
+            assert_eq!(reqs.len(), 1);
+            splash_host_respond(&mut cx, heap, reqs[0].req_id, Err("native_resume_missing"));
+            cx.handle_script_tasks();
+            let signin = cx.widget_tree().find_within(card.widget_uid(), ids!(signin_again));
+            assert!(!signin.is_empty(), "cn={cn}: signin_again button must appear immediately");
+            assert!(signin.borrow::<crate::miniapps::design::MiniAppButton>().unwrap().enabled());
+            let notice = cx.widget_tree().find_within(card.widget_uid(), ids!(notice));
+            assert!(notice.visible());
+            assert_eq!(notice.text(), reauth_notice);
+
+            // 6. Connect success clears hold at 0ms and later 0.3s timer is a no-op.
+            assert!(card.call_script_fn(&mut cx, id!(cf_reset_welcome), &[]));
+            cx.handle_script_tasks();
+            assert!(card.call_script_fn(&mut cx, id!(cf_connect), &[]));
+            cx.handle_script_tasks();
+            let reqs = take_splash_host_requests_for(&[heap]);
+            assert_eq!(reqs.len(), 1);
+            let ok_session = serde_json::json!({
+                "protocol": "hagency-management-v1",
+                "account": "@owner:example.org",
+                "administrator": "@owner:example.org",
+                "device": "device-1",
+                "deviceGeneration": 1,
+                "canAdmitResources": true,
+                "features": []
+            });
+            splash_host_respond(&mut cx, heap, reqs[0].req_id, Ok(&ok_session.to_string()));
+            cx.handle_script_tasks();
+            // Drain any follow-up initial reads if issued, then check ready + no-op timer.
+            let _ = take_splash_host_requests_for(&[heap]);
+            assert!(card.call_script_fn(&mut cx, id!(cf_assert_ready_and_noop_timer), &[]));
+            cx.handle_script_tasks();
+            assert!(card.last_errors().is_empty(), "cn={cn}: {:?}", card.last_errors());
+            card.set_text(&mut cx, "");
+        }
+    }
 }
