@@ -24,6 +24,7 @@ use matrix_sdk::{
 };
 use sha2::{Digest, Sha256};
 mod history;
+mod recent;
 mod documents;
 mod files;
 mod earlier_devices;
@@ -32,7 +33,7 @@ pub(in crate::console) use documents::RoomFile;
 pub(in crate::console) use history::{HistoryBatch, ReportScan};
 pub(in crate::console) use memory::MemoryRoom;
 #[cfg(test)]
-pub(in crate::console) use history::{ReportContent, ReportTrace};
+pub(in crate::console) use history::{ReportContent, ReportTrace, history_record};
 use std::{
     collections::HashMap,
     path::Path,

@@ -12,6 +12,23 @@ use hagency_agent_local::room_tools::{PendingRoomCall, RoomReply};
 use hagency_runtime::room_tools::RoomOperation;
 use serde_json::{Value, json};
 mod memory;
+/// Leave the provider's 64 KiB turn bound room for the bounded context block.
+const ENCRYPTED_CONTEXT_INPUT_LIMIT: usize = 40 * 1024;
+
+pub(super) async fn prepend_encrypted_context<S: encrypted_context::RecentSource>(
+    source: &S,
+    encrypted: bool,
+    dispatch: &inbox::Dispatch,
+    prompt: String,
+) -> String {
+    if !encrypted || prompt.len() > ENCRYPTED_CONTEXT_INPUT_LIMIT {
+        return prompt;
+    }
+    // Encrypted rooms: the server cannot attach history, so the Agent
+    // device reads what the requester is likely referring to.
+    let context = encrypted_context::read(source, dispatch).await;
+    format!("{}\n\n{prompt}", encrypted_context::preamble(&context))
+}
 fn failure(status: u16, code: &str) -> NativeError {
     NativeError {
         status,
@@ -226,9 +243,11 @@ impl Host {
         if role.is_empty() { prompt } else { format!("{role}{prompt}") }
     }
     async fn request_prompt(&mut self, text: String) -> String {
-        // Losing the device preview does not discard a new plaintext request.
-        // Tools retry device acquisition under their own bounded operation.
-        let prepared = tokio::time::timeout(Duration::from_secs(20), async {
+        // One 20 s bound for the whole preparation. Losing the device preview
+        // does not discard a new plaintext request. Tools retry device
+        // acquisition under their own bounded operation.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let framed = tokio::time::timeout_at(deadline, async {
             let state = self.ensure().await?;
             let dispatch = &state.source.gate.expected;
             let attachment = match state
@@ -246,21 +265,41 @@ impl Host {
                 ),
                 _ => text.clone(),
             };
-            let memory_block = memory::block(&*state.source).await;
-            // Native warm and cold sessions own their conversation history.
-            // Leave earlier room pages for explicit reads instead of appending
-            // the same recent transcript to every new user turn.
             let oversized = request.len() >= 48 * 1024;
-            let prompt = state.history.followup_prompt(request);
-            Ok::<_, &'static str>(match memory_block {
-                Some(block) if !oversized => format!("{block}\n\n{prompt}"),
-                _ => prompt,
-            })
+            Ok::<_, &'static str>((state.history.followup_prompt(request), oversized))
         })
         .await;
-        match prepared {
-            Ok(Ok(prompt)) => prompt,
-            _ => text,
+        let Ok(Ok((prompt, oversized))) = framed else { return text };
+        // From here on everything is an addition. If reading it runs out of
+        // time the framed request (its attachment and follow-up frame) is still
+        // sent, never the bare text.
+        let Some(state) = self.state.as_ref() else { return prompt };
+        let source = state.source.as_ref();
+        let dispatch = &source.gate.expected;
+        let memory_block = if oversized {
+            None
+        } else {
+            tokio::time::timeout_at(deadline, memory::block(source)).await.ok().flatten()
+        };
+        // Native warm and cold sessions own their conversation history, so a
+        // plaintext room leaves earlier pages to explicit read_room_history
+        // calls instead of appending the same recent transcript to every turn.
+        // An encrypted room is the exception: the server cannot attach its
+        // history and the tool cannot read its ciphertext server-side, so a
+        // turn that @mentions the Agent gets a bounded excerpt of recent
+        // messages its own device decrypted (`encrypted_context`).
+        let prompt = match tokio::time::timeout_at(
+            deadline,
+            prepend_encrypted_context(source.device.as_ref(), source.encrypted, dispatch, prompt.clone()),
+        )
+        .await
+        {
+            Ok(with_context) => with_context,
+            Err(_) => prompt,
+        };
+        match memory_block {
+            Some(block) => format!("{block}\n\n{prompt}"),
+            None => prompt,
         }
     }
     async fn execute(
