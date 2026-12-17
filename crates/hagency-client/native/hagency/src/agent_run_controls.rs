@@ -8,6 +8,11 @@ use sha2::{Digest, Sha256};
 pub const MSGTYPE: &str = "im.hagency.agent_run";
 pub const ACTION_EVENT: &str = "im.hagency.agent_run.action";
 pub const VERSION: u64 = 1;
+/// Where a run card's live step and summary travel: beside the card, not in
+/// it. The card is a closed schema (`deny_unknown_fields`), so a field inside
+/// it would make every earlier desktop drop the card; a sibling content key is
+/// ignored by them and keeps the card at version 1.
+pub const PROGRESS_KEY: &str = "im.hagency.agent_run.progress";
 pub const MAX_INPUT_BYTES: usize = 32 * 1024;
 pub const MAX_ACTION_RECEIPTS: usize = 64;
 // Edits carry both the outer card and m.new_content. Keep enough room for
@@ -28,6 +33,28 @@ impl State {
     pub fn active(self) -> bool {
         matches!(self, Self::Running | Self::Stopping)
     }
+    /// The English status line; also the key of the desktop's i18n catalog.
+    pub fn english_status(self) -> &'static str {
+        match self {
+            Self::Running => "Running. Added instructions join the current run.",
+            Self::Stopping => "Stopping; waiting for the run to end and settle.",
+            Self::Completed => "Completed",
+            Self::Interrupted => "Stopped",
+            Self::Failed => "Run failed",
+            Self::Unknown => "Run outcome unknown. Review the original message and task records.",
+        }
+    }
+}
+
+/// How a run card's room `body` is worded. English unless the host (the
+/// desktop) installs its UI-language translation with `set_status_text`.
+static STATUS_TEXT: std::sync::OnceLock<fn(State) -> &'static str> = std::sync::OnceLock::new();
+/// Install the host's localized status text once; later calls are ignored.
+pub fn set_status_text(text: fn(State) -> &'static str) {
+    let _ = STATUS_TEXT.set(text);
+}
+fn status_text(state: State) -> &'static str {
+    STATUS_TEXT.get().map_or_else(|| state.english_status(), |text| text(state))
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "kind", deny_unknown_fields)]
@@ -65,7 +92,25 @@ pub struct Card {
     pub last_action: Option<Receipt>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub action_receipts: Vec<Receipt>,
+    /// Live step and, once finished, how long the run took (presentation
+    /// only). Sent under [`PROGRESS_KEY`], never inside the card object.
+    #[serde(skip)]
+    pub progress: Option<Progress>,
 }
+/// What the run card shows beside its state: "Working… <step>" while it runs,
+/// "Done in 41 s · 9 steps" once it completes.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Progress {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub step: String,
+    #[serde(default)]
+    pub steps: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_secs: Option<u64>,
+}
+/// Longest step text a card carries.
+pub const MAX_STEP_BYTES: usize = 256;
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Envelope {
@@ -100,6 +145,7 @@ impl Card {
         original.preview = other.preview.clone();
         original.last_action = other.last_action.clone();
         original.action_receipts = other.action_receipts.clone();
+        original.progress = other.progress.clone();
         original == *other
     }
     /// Shared-resource executors are not automatically the Agent's owner.
@@ -131,6 +177,7 @@ impl Card {
             preview: String::new(),
             last_action: None,
             action_receipts: Vec::new(),
+            progress: None,
         };
         card.validate()?;
         Ok(card)
@@ -159,6 +206,7 @@ impl Card {
             preview: String::new(),
             last_action: None,
             action_receipts: Vec::new(),
+            progress: None,
         };
         card.validate()?;
         Ok(card)
@@ -180,6 +228,9 @@ impl Card {
                 .preview
                 .chars()
                 .any(|c| c.is_control() && !matches!(c, '\n' | '\t' | '\r'))
+            || self.progress.as_ref().is_some_and(|p| {
+                p.step.len() > MAX_STEP_BYTES || p.step.chars().any(char::is_control)
+            })
             || self.action_receipts.len() > MAX_ACTION_RECEIPTS
             || serde_json::to_vec(self).map_or(true, |bytes| bytes.len() > MAX_CARD_BYTES)
             || self
@@ -230,34 +281,35 @@ impl Card {
         if content["msgtype"] != MSGTYPE {
             return None;
         }
-        let card: Self = serde_json::from_value(content[MSGTYPE].clone()).ok()?;
+        let mut card: Self = serde_json::from_value(content[MSGTYPE].clone()).ok()?;
+        // Presentation only: a malformed progress is dropped, not the card.
+        card.progress = content.get(PROGRESS_KEY).and_then(|p| serde_json::from_value(p.clone()).ok());
         card.validate().ok()?;
         Some(card)
     }
     pub fn content(&self) -> Value {
-        let body = match self.state {
-            State::Running => "Agent 正在处理，可追加指令或停止本次任务。",
-            State::Stopping => "已请求停止，正在等待原生运行结束。",
-            State::Completed => "本次任务已完成。",
-            State::Interrupted => "本次任务已停止。",
-            State::Failed => "本次任务执行失败。",
-            State::Unknown => "本次任务已离线，运行结果需要核对。",
-        };
+        let body = status_text(self.state);
         let root = if event(&self.thread_root) {
             &self.thread_root
         } else {
             &self.event_id
         };
-        json!({"msgtype":MSGTYPE,"body":body,MSGTYPE:self,"m.relates_to":{"rel_type":"m.thread","event_id":root,"is_falling_back":true,"m.in_reply_to":{"event_id":self.event_id}}})
+        let mut content = json!({"msgtype":MSGTYPE,"body":body,MSGTYPE:self,"m.relates_to":{"rel_type":"m.thread","event_id":root,"is_falling_back":true,"m.in_reply_to":{"event_id":self.event_id}}});
+        if let Some(progress) = &self.progress {
+            content[PROGRESS_KEY] = json!(progress);
+        }
+        content
     }
     pub fn edit_content(&self, card_event: &str) -> Result<Value, &'static str> {
         if !event(card_event) {
             return Err("invalid_run_event");
         }
         let content = self.content();
-        Ok(
-            json!({"msgtype":MSGTYPE,"body":content["body"],MSGTYPE:self,"m.new_content":content,"m.relates_to":{"rel_type":"m.replace","event_id":card_event}}),
-        )
+        let mut edit = json!({"msgtype":MSGTYPE,"body":content["body"],MSGTYPE:self,"m.new_content":content,"m.relates_to":{"rel_type":"m.replace","event_id":card_event}});
+        if let Some(progress) = &self.progress {
+            edit[PROGRESS_KEY] = json!(progress);
+        }
+        Ok(edit)
     }
     pub fn permits(&self, sender: &str, action: &Action) -> bool {
         self.state == State::Running
@@ -341,6 +393,33 @@ fn valid_text(text: &str) -> bool {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    /// The room body a client without run-card support shows is English by
+    /// default (no host language installed in this test binary), never Chinese.
+    #[test]
+    fn run_card_body_defaults_to_english() {
+        let mut card = card();
+        card.state = State::Running;
+        assert_eq!(card.content()["body"], State::Running.english_status());
+        card.state = State::Completed;
+        assert_eq!(card.content()["body"], State::Completed.english_status());
+    }
+    /// Regression: progress inside the closed card made earlier desktops
+    /// (deny_unknown_fields, version 1) reject every live card update.
+    #[test]
+    fn progress_rides_beside_the_card_so_earlier_desktops_still_parse_it() {
+        let mut card = card();
+        card.progress = Some(Progress { step: "running gh pr create".into(), steps: 3, elapsed_secs: None });
+        let content = card.content();
+        assert!(content[MSGTYPE].get("progress").is_none(), "{content}");
+        assert_eq!(content[PROGRESS_KEY]["step"], "running gh pr create");
+        // The card object alone still parses: the schema an earlier desktop has.
+        let alone = json!({"msgtype":MSGTYPE,MSGTYPE:content[MSGTYPE].clone()});
+        assert_eq!(Card::from_content(&alone).unwrap().progress, None);
+        assert_eq!(Card::from_content(&content).unwrap(), card);
+        let edit = card.edit_content("$card:x").unwrap();
+        assert_eq!(edit[PROGRESS_KEY]["steps"], 3);
+        assert_eq!(edit["m.new_content"][PROGRESS_KEY]["steps"], 3);
+    }
     #[test]
     fn receipt_history_keeps_card_edits_within_the_wire_budget() {
         let mut card = card();
@@ -387,6 +466,7 @@ pub(crate) mod tests {
             preview: String::new(),
             last_action: None,
             action_receipts: Vec::new(),
+            progress: None,
         }
     }
 
