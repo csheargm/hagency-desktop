@@ -640,5 +640,19 @@ fn agent_profile_hides_the_owners_personal_skills_plugins_and_commands() {
         assert!(note.contains(tool), "{tool}");
     }
     assert!(note.contains("no access to anyone's email, drive, calendar, claude.ai connectors"));
+    assert!(note.contains("configured approval mode and room permissions"));
+    assert!(!note.contains("without waiting for a go-ahead"));
     assert_eq!(claude::AGENT_ISOLATION_ENV, [("ENABLE_CLAUDEAI_MCP_SERVERS", "false")]);
+
+    let local = claude::local_agent_arguments("sonnet", "medium", "local room note").unwrap();
+    for flag in claude::AGENT_ISOLATION_ARGUMENTS {
+        assert_eq!(local.iter().filter(|a| a.as_str() == flag).count(), 1, "{flag}");
+    }
+    let settings_pos = local.iter().position(|a| a == "--settings").unwrap();
+    let settings: Value = serde_json::from_str(&local[settings_pos + 1]).unwrap();
+    assert_eq!(settings["crossSessionInbound"], "accept");
+    assert_eq!(local.iter().filter(|a| a.as_str() == "--append-system-prompt").count(), 1);
+    let local_note = &local[local.iter().position(|a| a == "--append-system-prompt").unwrap() + 1];
+    assert!(local_note.contains(claude::AGENT_TOOLS_NOTE));
+    assert!(local_note.contains("local room note"));
 }

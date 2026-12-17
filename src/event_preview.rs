@@ -260,10 +260,12 @@ pub fn plaintext_body_of_timeline_item(
 }
 
 
-/// The preview line for a message carrying a memory proposal.
+/// The preview line for a message carrying a memory or skill proposal.
 fn proposal_preview(data: &serde_json::Map<String, serde_json::Value>) -> Option<&'static str> {
     if data.contains_key(::hagency::room_memory::MEMORY_PROPOSAL_KEY) {
         Some(crate::i18n::tr("Suggested a note for this room's memory"))
+    } else if data.contains_key(::hagency::room_skills::SKILL_PROPOSAL_KEY) {
+        Some(crate::i18n::tr("Suggested a skill for this room"))
     } else {
         None
     }
@@ -274,6 +276,8 @@ mod proposal_preview_tests {
     fn proposals_preview_as_one_line_never_the_raw_body() {
         let memory = serde_json::json!({"io.hagency.memory_proposal":{"id":"p"}});
         assert_eq!(super::proposal_preview(memory.as_object().unwrap()), Some(crate::i18n::tr("Suggested a note for this room's memory")));
+        let skill = serde_json::json!({"io.hagency.skill_proposal":{"name":"release"}});
+        assert_eq!(super::proposal_preview(skill.as_object().unwrap()), Some(crate::i18n::tr("Suggested a skill for this room")));
         assert!(super::proposal_preview(serde_json::json!({}).as_object().unwrap()).is_none());
     }
 }

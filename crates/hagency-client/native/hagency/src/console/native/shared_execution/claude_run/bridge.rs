@@ -403,6 +403,7 @@ fn retry_later(transient: bool, code: &str) -> bool {
 mod room_tests {
     use super::offered_to_shared_run;
     use hagency_runtime::room_memory::{MEMORY_LIST_TOOL, MEMORY_PROPOSE_TOOL};
+    use hagency_runtime::room_skills::{SKILL_PROPOSE_TOOL, SKILL_READ_TOOL};
     use hagency_runtime::room_tools::{ROOM_HISTORY_TOOL, RoomTools};
     use serde_json::json;
 
@@ -414,6 +415,8 @@ mod room_tests {
         for (name, arguments) in [
             (MEMORY_LIST_TOOL, json!({})),
             (MEMORY_PROPOSE_TOOL, json!({"text":"t","reason":"r"})),
+            (SKILL_READ_TOOL, json!({"name":"release"})),
+            (SKILL_PROPOSE_TOOL, json!({"name":"release","description":"how we ship","body":"run tests","reason":"r"})),
             ("list_wakeups", json!({})),
             ("get_room_role", json!({})),
         ] {

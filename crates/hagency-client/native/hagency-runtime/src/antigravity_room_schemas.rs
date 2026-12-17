@@ -146,10 +146,14 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let enabled = RoomSchemas::new(
             temp.path(),
-            RoomTools::history_and_files().with_timers().with_roles().with_memory(),
+            RoomTools::history_and_files()
+                .with_timers()
+                .with_roles()
+                .with_memory()
+                .with_skills(),
         );
         let disabled = RoomSchemas::new(temp.path(), RoomTools::history_and_files());
-        for tool in ["memory_list", "memory_propose"] {
+        for tool in ["memory_list", "memory_propose", "skill_read", "skill_propose"] {
             let path = temp
                 .path()
                 .join(format!("hagency-run/mcp/hagency_matrix/{tool}.json"));
