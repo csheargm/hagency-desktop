@@ -116,7 +116,7 @@ fn scan_event(event: &matrix_sdk::deserialized_responses::TimelineEvent) -> (Str
     // event in an encrypted room was sent in the clear, so the homeserver could
     // have written it. It is counted as unreadable, never trusted.
     let plaintext = matches!(&event.kind, TimelineEventKind::PlainText { .. });
-    let kind = match (raw["type"].as_str(), unavailable_reason(event, &raw)) {
+    let kind = match (raw["type"].as_str(), memory_trust_issue(event, &raw)) {
         (_, Some(_)) if undecrypted => ScanKind::Unreadable,
         (Some(MEMORY_STATE_TYPE), Some(_)) => ScanKind::Unreadable,
         (Some(MEMORY_STATE_TYPE), None) if plaintext => ScanKind::Unreadable,
@@ -124,6 +124,26 @@ fn scan_event(event: &matrix_sdk::deserialized_responses::TimelineEvent) -> (Str
         _ => ScanKind::Other,
     };
     (id, kind)
+}
+
+/// History's authenticity rule, and one more for memory: an event from a sender
+/// device its owner never signed. Such a device is what a compromised
+/// homeserver can add for one of its users, and memory, unlike a quoted history
+/// page, is injected into every later prompt, so it is not trusted here. The
+/// same rule history uses for plaintext: what the homeserver could have
+/// written is never memory. Not cached either, so a device signed later counts.
+fn memory_trust_issue(event: &matrix_sdk::deserialized_responses::TimelineEvent, raw: &Value) -> Option<&'static str> {
+    unavailable_reason(event, raw).or(match &event.kind {
+        TimelineEventKind::Decrypted(d)
+            if matches!(
+                d.encryption_info.verification_state,
+                VerificationState::Unverified(VerificationLevel::UnsignedDevice)
+            ) =>
+        {
+            Some("unsigned_sender_device")
+        }
+        _ => None,
+    })
 }
 
 #[cfg(test)]
@@ -142,6 +162,46 @@ mod tests {
     fn plaintext_memory_event_in_an_encrypted_room_is_unreadable_not_memory() {
         assert!(matches!(scan_event(&plaintext(MEMORY_STATE_TYPE)).1, ScanKind::Unreadable));
         assert!(matches!(scan_event(&plaintext("m.room.message")).1, ScanKind::Other));
+    }
+
+    fn decrypted(kind: &str, state: VerificationState) -> TimelineEvent {
+        use matrix_sdk::deserialized_responses::{AlgorithmInfo, DecryptedRoomEvent, EncryptionInfo};
+        let json = serde_json::json!({"type":kind,"event_id":"$e","room_id":"!r:example.test",
+            "sender":"@m:example.test","origin_server_ts":1u64,
+            "content":{"id":"a","text":"injected","rev":1}});
+        let info = EncryptionInfo {
+            sender: "@m:example.test".try_into().unwrap(),
+            sender_device: Some("DEVICE".into()),
+            forwarder: None,
+            algorithm_info: AlgorithmInfo::MegolmV1AesSha2 {
+                curve25519_key: "key".into(),
+                sender_claimed_keys: Default::default(),
+                session_id: Some("session".into()),
+            },
+            verification_state: state,
+        };
+        TimelineEvent::from_decrypted(
+            DecryptedRoomEvent {
+                event: Raw::from_json_string(json.to_string()).unwrap(),
+                encryption_info: std::sync::Arc::new(info),
+                unsigned_encryption_info: None,
+            },
+            None,
+        )
+    }
+
+    /// A compromised homeserver can register an unsigned device for a member
+    /// with enough power and send encrypted memory from it. Such an entry would
+    /// be injected into every later prompt, so it is unreadable, never memory;
+    /// the same event as an ordinary message is not memory either way.
+    #[test]
+    fn memory_from_an_unsigned_sender_device_is_unreadable_not_memory() {
+        let unsigned = VerificationState::Unverified(VerificationLevel::UnsignedDevice);
+        assert!(matches!(scan_event(&decrypted(MEMORY_STATE_TYPE, unsigned.clone())).1, ScanKind::Unreadable));
+        assert!(matches!(scan_event(&decrypted("m.room.message", unsigned)).1, ScanKind::Other));
+        assert!(matches!(scan_event(&decrypted(MEMORY_STATE_TYPE, VerificationState::Verified)).1, ScanKind::Memory(_)));
+        let unverified = VerificationState::Unverified(VerificationLevel::UnverifiedIdentity);
+        assert!(matches!(scan_event(&decrypted(MEMORY_STATE_TYPE, unverified)).1, ScanKind::Memory(_)));
     }
 }
 

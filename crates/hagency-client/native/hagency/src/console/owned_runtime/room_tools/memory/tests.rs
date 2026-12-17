@@ -110,7 +110,7 @@ async fn instruction_looking_entry_is_quoted_data_and_triggers_nothing() {
 }
 
 #[tokio::test]
-async fn encrypted_room_never_stores_or_reads_plaintext_memory() {
+async fn encrypted_room_ignores_state_memory_and_proposes_by_encrypted_card() {
     let room = FakeRoom::new(true);
     room.set("leak", json!({"text":"planted","rev":1}));
     assert!(block(&room).await.is_none(), "state in an encrypted room is never read");
@@ -252,4 +252,31 @@ async fn truncated_encrypted_scan_reports_scan_truncated_explicitly() {
     assert_eq!(listed["scan_truncated"], true);
     assert_eq!(listed["entries"].as_array().unwrap().len(), 1);
     assert_eq!(listed["entries"][0]["text"], "In scan window");
+}
+
+/// The prompt itself says when an encrypted scan is incomplete, so the model
+/// does not take what it sees as all of the room's memory; a complete scan
+/// adds nothing, and the note never comes in a plaintext room.
+#[tokio::test]
+async fn an_incomplete_encrypted_scan_is_named_in_the_injected_block() {
+    let room = FakeRoom::new(true);
+    room.send_memory("@amy:x", json!({"id":"recent","text":"In scan window","rev":1}));
+    let complete = block(&room).await.unwrap();
+    assert!(!complete.contains("incomplete"), "{complete}");
+    *room.truncated.lock().unwrap() = true;
+    let truncated = block(&room).await.unwrap();
+    assert!(truncated.starts_with(mem::BLOCK_HEADER) && truncated.contains("In scan window"));
+    assert!(truncated.contains("may be incomplete") && truncated.contains("not scanned"), "{truncated}");
+    assert!(truncated.contains("memory_list"));
+    *room.truncated.lock().unwrap() = false;
+    *room.unreadable.lock().unwrap() = 2;
+    let unreadable = block(&room).await.unwrap();
+    assert!(unreadable.contains("2 room events could not be decrypted") && !unreadable.contains("not scanned"), "{unreadable}");
+    let empty = FakeRoom::new(true);
+    *empty.unreadable.lock().unwrap() = 1;
+    let note = block(&empty).await.expect("an incomplete scan without entries still says so");
+    assert!(note.starts_with(mem::BLOCK_HEADER) && note.contains("may be incomplete"), "{note}");
+    let plain = FakeRoom::new(false);
+    *plain.truncated.lock().unwrap() = true;
+    assert!(block(&plain).await.is_none(), "a plaintext room reads state, never a scan");
 }

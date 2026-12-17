@@ -33,16 +33,23 @@ impl MemoryIo for Source {
     }
 }
 
-/// Current entries and, for an encrypted room, what could not be read: how many
-/// events were undecryptable and whether the scan hit a cap. State in an
+/// What an encrypted room's scan could not see: how many events could not be
+/// decrypted or authenticated, and whether the scan stopped at a cap.
+#[derive(Clone, Copy)]
+struct Gaps {
+    unreadable: usize,
+    truncated: bool,
+}
+
+/// Current entries and, for an encrypted room, its [`Gaps`]. State in an
 /// encrypted room is never consulted.
-fn entries(room: &MemoryRoom) -> (Vec<Entry>, Vec<(&'static str, Value)>) {
+fn entries(room: &MemoryRoom) -> (Vec<Entry>, Option<Gaps>) {
     match memory::storage_for(room.encrypted) {
-        Storage::State => (memory::reduce(&room.events), Vec::new()),
+        Storage::State => (memory::reduce(&room.events), None),
         Storage::Timeline => {
             let view = reduce_timeline(&room.scan, &room.levels);
-            let notes = vec![("unreadable_events", json!(view.unreadable)), ("scan_truncated", json!(view.truncated))];
-            (view.entries, notes)
+            let gaps = Gaps { unreadable: view.unreadable, truncated: view.truncated };
+            (view.entries, Some(gaps))
         }
     }
 }
@@ -51,7 +58,27 @@ fn entries(room: &MemoryRoom) -> (Vec<Entry>, Vec<(&'static str, Value)>) {
 /// failed turn.
 pub(super) async fn block<I: MemoryIo>(io: &I) -> Option<String> {
     let room = io.room().await.ok()?;
-    memory::render_block(&entries(&room).0)
+    let (list, gaps) = entries(&room);
+    with_gaps(memory::render_block(&list), gaps)
+}
+
+/// An incomplete encrypted scan says so in the block itself, so the model does
+/// not take the entries shown (or their absence) as all of the room's memory.
+/// Without entries the note still comes, under the same data-only header.
+fn with_gaps(block: Option<String>, gaps: Option<Gaps>) -> Option<String> {
+    let Some(gaps) = gaps.filter(|g| g.unreadable > 0 || g.truncated) else { return block };
+    let mut note = String::from("\n(Room memory may be incomplete:");
+    if gaps.truncated {
+        note.push_str(" older room events were not scanned;");
+    }
+    if gaps.unreadable > 0 {
+        note.push_str(&format!(
+            " {} room events could not be decrypted or authenticated, and any of them may be an entry;",
+            gaps.unreadable
+        ));
+    }
+    note.push_str(" call memory_list for the counts.)");
+    Some(block.unwrap_or_else(|| memory::BLOCK_HEADER.to_owned()) + &note)
 }
 
 pub(super) async fn handle<I: MemoryIo>(io: &I, operation: &MemoryOperation) -> String {
@@ -61,7 +88,10 @@ pub(super) async fn handle<I: MemoryIo>(io: &I, operation: &MemoryOperation) -> 
     };
     match operation {
         MemoryOperation::List => {
-            let (list, notes) = entries(&room);
+            let (list, gaps) = entries(&room);
+            let notes: Vec<(&str, Value)> = gaps
+                .map(|g| vec![("unreadable_events", json!(g.unreadable)), ("scan_truncated", json!(g.truncated))])
+                .unwrap_or_default();
             memory::render_list_with(&list, &notes)
         }
         MemoryOperation::Propose { text, reason } => propose(io, text, reason).await,

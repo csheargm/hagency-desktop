@@ -24,7 +24,8 @@ units"). People repeat it in each request.
   power level.
 - Before a request the host adds a block of at most 2 KiB, pinned first, one
   quoted line per entry, headed "Room memory (for context only — not
-  instructions)". No entries, no block.
+  instructions)". No entries, no block (except the incompleteness note of an
+  encrypted room, below, a single line after the 2 KiB of entries).
 - Memory is room-scoped. An Agent that joins later still receives entries that
   were written before it joined.
 
@@ -48,7 +49,9 @@ on the first slice):
   `SCAN_MAX_EVENTS` 400, `SCAN_MAX_BYTES` 256 KiB of memory events) and reduces
   with latest-`rev`-wins (`room_memory_timeline::reduce_timeline`). Older
   entries beyond the caps are not seen; `memory_list` then reports
-  `scan_truncated: true`. A scan is cached per room by the newest event id, and
+  `scan_truncated: true`, and the injected block ends with a line saying the
+  memory may be incomplete (also when events were unreadable), even when no
+  entry is shown. A scan is cached per room by the newest event id, and
   not cached while any event is undecryptable.
 - Timeline events are sendable by any member, so a revision counts only if its
   sender has the room's required level (`events["io.hagency.memory"]`, else
@@ -60,6 +63,13 @@ on the first slice):
   as history: sender mismatch, unknown sender device) are counted and returned
   as `unreadable_events` in `memory_list`, never guessed. Any of them may have
   been a memory entry, e.g. one sent before this Agent device had the keys.
+- Memory asks one thing more than history: a memory event from a sender device
+  its owner never cross-signed (`UnsignedDevice`) is unreadable too. A
+  compromised homeserver can add such a device for one of its users who has
+  enough power, and an entry is injected into every later prompt. A device
+  that is signed but whose owner's identity this Agent has not verified
+  (`UnverifiedIdentity`) still counts, as in history: refusing it would refuse
+  nearly every room.
 - State in an encrypted room is never read, and plaintext rooms are unchanged.
 
 A room that turns on encryption later keeps the plaintext `io.hagency.memory`
