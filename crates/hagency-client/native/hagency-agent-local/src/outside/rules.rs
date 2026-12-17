@@ -4,7 +4,8 @@
 //! Git: hooks and fsmonitor are switched off in the runtime's environment
 //! (`agent_env::GIT_HELPERS_OFF_ENV`); here every option that runs a helper or
 //! points git elsewhere (`-c`/`-C` before the subcommand, `--git-dir`,
-//! `--ext-diff`, `--textconv`, ...) asks, and `git branch` may only list.
+//! `--ext-diff`, `--textconv`, `--no-index`, ...) asks, and `git branch` may
+//! only list.
 //!
 //! `gh`: issue/PR reads go to the network with the Agent's own token, for any
 //! repository it can read. That is a read of data the Agent may already see,
@@ -23,24 +24,33 @@ const READ_ONLY_GIT: [&str; 10] =
 const BRANCH_LISTING: [&str; 8] = ["-a", "--all", "-r", "--remotes", "-v", "-vv", "--list", "--show-current"];
 /// Git options that run a helper program or move git to another repository or
 /// config. Global options (`-c`, `-C`, `--git-dir` before the subcommand) never
-/// match a known shape, so they ask too.
-const GIT_DENIED: [&str; 12] = [
+/// match a known shape, so they ask too. `--no-index` compares two arbitrary
+/// files, wherever git finds (or is led to) a configuration for their diff.
+const GIT_DENIED: [&str; 13] = [
     "--ext-diff", "--textconv", "--exec-path", "--git-dir", "--work-tree", "--config-env", "--output", "--upload-pack",
-    "--receive-pack", "--open-files-in-pager", "--namespace", "--super-prefix",
+    "--receive-pack", "--open-files-in-pager", "--namespace", "--super-prefix", "--no-index",
 ];
 /// Per program: short option letters and long options that ask. `rg` runs
-/// another program on the files it reads (`--pre`, `-z`); `rg`, `grep` and
+/// another program on the files it reads (`--pre`, `-z`) or to name the host
+/// in hyperlinks (`--hostname-bin`); `rg`, `grep` and
 /// `ls` follow symlinks out of the checked paths while walking or listing
 /// (`-L`/`--follow`, `-R`/`-S`/`-O`/`--dereference-recursive`, `-L`/`-H`);
 /// `wc --files0-from` reads further, unchecked paths from a file. Short
 /// letters count inside a cluster (`-iL`), and a long option also by any
 /// prefix that GNU tools would expand to it (`--deref`).
 const DENIED_OPTIONS: [(&str, &[char], &[&str]); 4] = [
-    ("rg", &['L', 'z'], &["--follow", "--search-zip", "--pre", "--pre-glob"]),
+    ("rg", &['L', 'z'], &["--follow", "--search-zip", "--pre", "--pre-glob", "--hostname-bin"]),
     ("grep", &['R', 'S', 'O'], &["--dereference-recursive"]),
     ("ls", &['L', 'H'], &["--dereference", "--dereference-command-line", "--dereference-command-line-symlink-to-dir"]),
     ("wc", &[], &["--files0-from"]),
 ];
+/// Per program: short options whose value is a file the program reads
+/// (`rg -f`/`grep -f` patterns, GNU `date -f` dates and `date -r` reference,
+/// `git diff -O` order file). A value given as the next word is path-checked
+/// like any other path word; one attached in the same word (`-flink`, `-iflink`)
+/// is not, so a cluster with such a letter before its last character asks.
+/// Git subcommands add their own: `blame -S` revisions, `ls-files -X` excludes.
+const FILE_VALUE_LETTERS: [(&str, &[char]); 4] = [("rg", &['f']), ("grep", &['f']), ("date", &['f', 'r']), ("git", &['O'])];
 /// `gh` reads: `(area, verb)`. None of these changes anything on GitHub.
 /// `gh run` is left out: Actions logs can carry secrets a job printed.
 const READ_ONLY_GH: [(&str, &str); 12] = [
@@ -52,7 +62,7 @@ const READ_ONLY_GH: [(&str, &str); 12] = [
 /// A known command shape (path words are checked by the caller).
 pub(super) fn segment_allowed(words: &[&str]) -> bool {
     let flags_in = |allowed: &[&str]| words[2..].iter().filter(|w| w.starts_with('-')).all(|w| allowed.contains(w));
-    if !flag_words_safe(words) {
+    if !flag_words_safe(words) || words.split_first().is_some_and(|(program, args)| attached_file_value(program, args)) {
         return false;
     }
     match words {
@@ -64,7 +74,7 @@ pub(super) fn segment_allowed(words: &[&str]) -> bool {
         ["git", "commit", ..] => flags_in(&["-", "-q", "--quiet", "-m", "--message", "-F", "--file", "-s", "--signoff", "-a", "--all"]),
         ["git", sub, ..] => READ_ONLY_GIT.contains(sub),
         ["gh", ..] if !gh_options_safe(words) => false,
-        ["gh", "repo", "clone", repo, _path] => github_repo_name(repo),
+        ["gh", "repo", "clone", repo, path] => github_repo_name(repo) && !path.starts_with('-'),
         ["gh", "auth", "status", rest @ ..] => rest.is_empty(),
         ["gh", area, verb, rest @ ..] => READ_ONLY_GH.contains(&(*area, *verb)) && gh_targets_safe(rest),
         [program, ..] if denied_option(program, &words[1..]) => false,
@@ -86,6 +96,23 @@ fn denied_option(program: &str, args: &[&str]) -> bool {
             long.iter().any(|d| d.strip_prefix("--").is_some_and(|d| d.starts_with(name)))
         }
         None => w.strip_prefix('-').is_some_and(|letters| letters.chars().any(|c| short.contains(&c))),
+    })
+}
+
+/// Whether a short-option cluster in `args` of `program` carries a file value
+/// attached to a letter of [`FILE_VALUE_LETTERS`] (`-fNAME`), which the path
+/// check would not see.
+fn attached_file_value(program: &str, args: &[&str]) -> bool {
+    let letters = FILE_VALUE_LETTERS.iter().find(|(name, _)| *name == program).map_or(&[] as &[char], |(_, letters)| *letters);
+    let subcommand = match (program, args.first()) {
+        ("git", Some(&"blame")) => Some('S'),
+        ("git", Some(&"ls-files")) => Some('X'),
+        _ => None,
+    };
+    args.iter().filter_map(|w| w.strip_prefix('-')).filter(|cluster| !cluster.starts_with('-')).any(|cluster| {
+        cluster
+            .char_indices()
+            .any(|(at, c)| (letters.contains(&c) || subcommand == Some(c)) && at + c.len_utf8() < cluster.len())
     })
 }
 

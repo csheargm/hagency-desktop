@@ -8,7 +8,8 @@
 //! sandbox, reach the network or write elsewhere). The classifier is
 //! deliberately small: Codex file changes whose every path stays in the turn's
 //! folder, Claude's reads and file edits whose path stays in the working
-//! directory (never git metadata), and a short list of plain read-only shell
+//! directory (never git metadata or an Agent runtime's project settings, see
+//! `PROTECTED_NAMES`), and a short list of plain read-only shell
 //! commands (and `gh` issue/PR reads; see `rules` for the git and `gh` limits), plus local-only steps of an issue fix
 //! (`cd`/`mkdir -p` inside, `gh repo clone` into it, a new branch, `git add`,
 //! `git commit`) chained with `&&`/`;`/`|`. Everything else, including git
@@ -53,8 +54,13 @@ pub(crate) fn stays_in_workspace(proposal: &ToolProposal, workspace: Option<&Pat
     if !tool.starts_with("claude.") || !resolves_inside(&proposal.canonical_directory, root) {
         return false;
     }
+    // Every path field a request carries is checked, whichever one the tool
+    // reads: a `path` inside must not vouch for a `file_path` outside.
+    let optional = |key: &str| path_in(args.get(key), root, true);
     match tool {
-        "claude.Read" | "claude.Glob" | "claude.Grep" => path_in(args.get("path").or(args.get("file_path")), root, true),
+        "claude.Read" => path_in(args.get("file_path"), root, false) && optional("path"),
+        "claude.Glob" => relative_pattern(&args["pattern"]) && optional("path") && optional("file_path"),
+        "claude.Grep" => optional("path") && optional("file_path"),
         "claude.Write" | "claude.Edit" | "claude.MultiEdit" => writable_in(args.get("file_path"), root),
         "claude.NotebookEdit" => writable_in(args.get("notebook_path"), root),
         "claude.Bash" => args["command"].as_str().is_some_and(|line| read_only_shell(line, root)),
@@ -81,6 +87,60 @@ fn codex_changes_in(args: &Value, root: &Path) -> bool {
     })
 }
 
+/// A `claude.Glob` pattern that cannot leave its search directory: in every
+/// `{a,b}` expansion, not absolute (`/x`, `\\x`, `C:x`), not from a home
+/// (`~`), and with no `..` part. A pattern with unbalanced braces or more
+/// than [`GLOB_EXPANSIONS`] expansions asks.
+fn relative_pattern(value: &Value) -> bool {
+    let mut expansions = Vec::new();
+    value.as_str().is_some_and(|pattern| expand_braces(pattern, &mut expansions))
+        && expansions.iter().all(|pattern| {
+            !pattern.contains(':')
+                && !pattern.starts_with(['/', '\\', '~'])
+                && !pattern.split(['/', '\\']).any(|part| part == "..")
+        })
+}
+
+const GLOB_EXPANSIONS: usize = 64;
+
+/// Push every brace expansion of `pattern` (`.{.,}/x` gives `../x` and
+/// `./x`) to `out`; false when the braces do not balance or there are too
+/// many expansions to check.
+fn expand_braces(pattern: &str, out: &mut Vec<String>) -> bool {
+    if out.len() >= GLOB_EXPANSIONS {
+        return false;
+    }
+    let Some(open) = pattern.find('{') else {
+        out.push(pattern.to_owned());
+        return true;
+    };
+    let mut depth = 0usize;
+    let mut cuts = Vec::new();
+    let mut close = None;
+    for (at, byte) in pattern.bytes().enumerate().skip(open) {
+        match byte {
+            b'{' => depth += 1,
+            b',' if depth == 1 => cuts.push(at),
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(at);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(close) = close else { return false };
+    let (head, tail) = (&pattern[..open], &pattern[close + 1..]);
+    let mut start = open + 1;
+    cuts.into_iter().chain([close]).all(|end| {
+        let alternative = &pattern[start..end];
+        start = end + 1;
+        expand_braces(&format!("{head}{alternative}{tail}"), out)
+    })
+}
+
 /// A path argument that resolves inside `cwd`; an absent one means `cwd` itself
 /// where `absent_ok` (the search tools default to the working directory).
 fn path_in(value: Option<&Value>, cwd: &Path, absent_ok: bool) -> bool {
@@ -91,21 +151,61 @@ fn path_in(value: Option<&Value>, cwd: &Path, absent_ok: bool) -> bool {
     }
 }
 
-/// A write target inside `cwd` that is not git metadata: a `.git` directory
-/// (config, hooks) or a `.gitattributes`/`.gitmodules`/`.gitconfig` file can make
-/// a later auto-allowed git command run a program, so those writes ask.
+/// A write target inside `cwd` that is not protected metadata (see
+/// [`PROTECTED_NAMES`]), as written or where its existing ancestors' symlinks
+/// lead: such a write would let a later auto-allowed command, or the Agent's
+/// next start, run a program the Agent chose, so it asks.
 fn writable_in(value: Option<&Value>, cwd: &Path) -> bool {
     let Some(path) = value.and_then(Value::as_str) else { return false };
-    let joined = shell::lexical_join(cwd, path);
-    let real = std::fs::canonicalize(&joined).unwrap_or_else(|_| joined.clone());
-    resolves_inside(path, cwd) && !is_git_metadata(&joined) && !is_git_metadata(&real)
+    resolves_inside(path, cwd) && !names_protected(&shell::lexical_join(cwd, path), cwd)
 }
 
-fn is_git_metadata(path: &Path) -> bool {
+/// Path parts (compared without case) under which a write, a clone or a new
+/// directory asks: git metadata (a `.git` directory's config and hooks,
+/// `.gitattributes` drivers, `.gitmodules`, a `.gitconfig`), whose settings a
+/// later auto-allowed git command obeys; and the project settings the Agent
+/// runtimes load at start (Claude's `.claude/` hooks and `env`, `.claude.json`,
+/// `.mcp.json` servers, Codex's `.codex/`), which run outside every sandbox.
+const PROTECTED_NAMES: [&str; 8] =
+    [".git", ".gitattributes", ".gitmodules", ".gitconfig", ".claude", ".claude.json", ".mcp.json", ".codex"];
+
+/// Names are compared as Windows opens them too: without case, trailing dots
+/// and spaces (`.git.`), or a `:stream` suffix (`.mcp.json::$DATA`).
+fn is_protected(path: &Path) -> bool {
     path.components().any(|part| {
         let name = part.as_os_str().to_string_lossy().to_ascii_lowercase();
-        matches!(name.as_str(), ".git" | ".gitattributes" | ".gitmodules" | ".gitconfig")
+        let name = name.split(':').next().unwrap_or("").trim_end_matches(['.', ' ']);
+        PROTECTED_NAMES.contains(&name)
     })
+}
+
+/// A git directory under any name (a bare `project.git` behind worktrees, a
+/// `--separate-git-dir`): `.git` files elsewhere may point git at it.
+fn looks_like_git_dir(dir: &Path) -> bool {
+    dir.join("HEAD").is_file() && dir.join("objects").is_dir() && dir.join("refs").is_dir()
+}
+
+/// Whether `path` (absolute, in `root`) has a protected part below `root`, as
+/// written or through the symlinks of its existing ancestors, or lies in a git
+/// directory of another name inside `root`. Parts of `root` itself do not
+/// count (a project may live under a `.claude` folder); a path whose real
+/// location cannot be read counts as protected.
+fn names_protected(path: &Path, root: &Path) -> bool {
+    let canonical_root = std::fs::canonicalize(root).ok();
+    let below = |path: &Path| {
+        let rest = path
+            .strip_prefix(root)
+            .ok()
+            .or_else(|| canonical_root.as_deref().and_then(|real| path.strip_prefix(real).ok()))
+            .unwrap_or(path);
+        is_protected(rest)
+    };
+    let in_git_dir = |real: &Path| {
+        canonical_root.as_deref().is_none_or(|top| {
+            real.ancestors().take_while(|dir| dir.starts_with(top)).any(looks_like_git_dir)
+        })
+    };
+    below(path) || real_path(path).is_none_or(|real| below(real.as_path()) || in_git_dir(real.as_path()))
 }
 
 /// Resolve `path` from `cwd` and require it to stay in `cwd`.
@@ -114,18 +214,15 @@ fn resolves_inside(path: &str, cwd: &Path) -> bool {
 }
 
 /// Lexically resolve `path` from `base` (no `..` may leave `root`), then
-/// resolve symlinks through the deepest existing ancestor so a link cannot lead out.
+/// resolve symlinks through the deepest existing ancestor so a link cannot lead
+/// out ([`real_path`]; a dangling link fails). A path from a home (`~/x`,
+/// which Claude's file tools expand) is never inside.
 fn resolves_within(path: &str, base: &Path, root: &Path) -> bool {
-    let Ok(root) = std::fs::canonicalize(root) else { return false };
-    let resolved = shell::lexical_join(base, path);
-    let mut existing = resolved.as_path();
-    let mut tail = PathBuf::new();
-    while !existing.exists() {
-        let (Some(parent), Some(name)) = (existing.parent(), existing.file_name()) else { return false };
-        tail = Path::new(name).join(&tail);
-        existing = parent;
+    if path.starts_with('~') {
+        return false;
     }
-    std::fs::canonicalize(existing).is_ok_and(|real| real.join(tail).starts_with(&root))
+    let Ok(root) = std::fs::canonicalize(root) else { return false };
+    real_path(&shell::lexical_join(base, path)).is_some_and(|real| real.starts_with(&root))
 }
 
 /// Every segment of `line` is a known command whose path words stay in `root`.
@@ -161,7 +258,8 @@ fn read_only_shell(line: &str, root: &Path) -> bool {
                 rules::segment_allowed(&words)
                     && rules::paths(&words).all(|w| inside_all(w, &dirs, root))
                     && (!rules::mutates_tree(&words)
-                        || rules::paths(&words).all(|w| !names_git_metadata(w, &dirs)))
+                        || rules::paths(&words).all(|w| !names_protected_from(w, &dirs, root)))
+                    && (!rules::is_gh_clone(&words) || rules::paths(&words).all(|w| !is_root(w, root)))
                     && (!rules::is_git_write(&words)
                         || dirs.iter().all(|d| git_repo_within(d, root)))
             }
@@ -221,22 +319,33 @@ fn inside_all(path: &str, dirs: &[PathBuf], root: &Path) -> bool {
     dirs.iter().all(|dir| resolves_within(path, dir, root))
 }
 
-/// Whether `path`, from any of `dirs`, is or lies in git metadata, read
-/// as written or through the symlinks of its existing ancestors: a clone or a
-/// new directory there could give later auto-allowed git commands a
-/// configuration (`diff.external`, filters) the Agent chose.
-fn names_git_metadata(path: &str, dirs: &[PathBuf]) -> bool {
-    dirs.iter().any(|dir| {
-        let joined = shell::lexical_join(dir, path);
-        is_git_metadata(&joined) || real_path(&joined).is_none_or(|real| is_git_metadata(&real))
-    })
+/// Whether `path`, from any of `dirs`, is or lies in protected metadata (see
+/// [`names_protected`]): a clone or a new directory there could give later
+/// auto-allowed git commands a configuration (`diff.external`, filters), or
+/// the Agent's runtime hooks, that the Agent chose.
+fn names_protected_from(path: &str, dirs: &[PathBuf], root: &Path) -> bool {
+    dirs.iter().any(|dir| names_protected(&shell::lexical_join(dir, path), root))
 }
 
-/// `path` with the symlinks of its deepest existing ancestor resolved.
+/// Whether `path` is the workspace `root` itself: a clone there would put the
+/// cloned repository's `.claude/` and `.mcp.json` where the Agent's own
+/// runtime reads its project settings.
+fn is_root(path: &str, root: &Path) -> bool {
+    let canonical_root = std::fs::canonicalize(root).ok();
+    real_path(&shell::lexical_join(root, path)).is_none_or(|real| Some(real) == canonical_root)
+}
+
+/// `path` with the symlinks of its deepest existing ancestor resolved, or
+/// `None` when that cannot be read. A symlink whose target does not exist
+/// (`stat` fails but `lstat` succeeds) is `None` too: writing through it would
+/// create its target, wherever that is.
 fn real_path(path: &Path) -> Option<PathBuf> {
     let mut existing = path;
     let mut tail = PathBuf::new();
     while !existing.exists() {
+        if existing.symlink_metadata().is_ok() {
+            return None;
+        }
         let (Some(parent), Some(name)) = (existing.parent(), existing.file_name()) else { return None };
         tail = Path::new(name).join(&tail);
         existing = parent;
