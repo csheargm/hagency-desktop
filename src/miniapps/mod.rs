@@ -52,6 +52,7 @@ pub mod palpo;
 mod private_export;
 pub mod presentation;
 mod sandbox;
+mod space_pulse;
 pub mod ui;
 pub mod side;
 pub mod surface;
@@ -61,8 +62,10 @@ pub use ui::{MiniAppsAction, MiniAppsPanelWidgetRefExt};
 pub use crate::host::hagency::tool_approvals::ToolApprovalTarget;
 
 pub fn script_mod(vm: &mut makepad_widgets::ScriptVm) {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
+    thread_local! {
+        static REGISTERED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if !REGISTERED.replace(true) {
         // JIT PORT: the fork's script VM ends an evaluation at an uncaught error; upstream's
         // reports it and runs on unless the host asks. Mini-app script is not ours: ask.
         makepad_widgets::widget_async::set_splash_bail_on_uncaught_error(true);
@@ -87,7 +90,7 @@ pub fn script_mod(vm: &mut makepad_widgets::ScriptVm) {
         makepad_widgets::widget_async::register_splash_isolate_mod(
             makepad_widgets::splash::register_agent_module,
         );
-    });
+    }
     // Trusted native confirmations also use the shared number editor. Register
     // its types in the host VM as well as in each contained Splash isolate.
     design::script_mod(vm);

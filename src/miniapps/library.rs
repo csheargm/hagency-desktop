@@ -3,7 +3,7 @@ use super::catalog_worker::{Command, Outcome, Worker};
 use crate::shared::navigation_bar_button::NavigationBarButtonWidgetRefExt;
 use crate::theme::Snapshot as ThemeSnapshot;
 use makepad_widgets::*;
-use rinx_miniapp_catalog::{App, Consent, Snapshot, Status, VerifiedBundle, ARTICLE_ID};
+use rinx_miniapp_catalog::{App, Consent, Snapshot, Status, VerifiedBundle, ARTICLE_ID, SPACE_PULSE_ID};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -13,6 +13,7 @@ pub enum LibraryAction {
     Developer,
     Launch(VerifiedBundle, Option<String>, String),
     Article,
+    SpacePulse,
 }
 #[derive(Default, PartialEq)]
 enum Tab {
@@ -24,6 +25,10 @@ enum Tab {
 
 fn is_builtin_article(id: &str) -> bool {
     id == ARTICLE_ID || id == crate::system_apps::ARTICLE_ID
+}
+
+fn is_builtin_space_pulse(id: &str) -> bool {
+    id == SPACE_PULSE_ID || id == crate::system_apps::SPACE_PULSE_ID
 }
 
 fn account_library_root(account: &str) -> PathBuf {
@@ -205,6 +210,10 @@ script_mod! {
                                 article_icon := Icon {
                                     visible: false width: 26 height: 26
                                     draw_icon +: {svg: crate_resource("self://resources/icons/file.svg") color: mod.widgets.RINX_ACCENT}
+                                }
+                                pulse_icon := Icon {
+                                    visible: false width: 26 height: 26
+                                    draw_icon +: {svg: crate_resource("self://resources/icons/gauge.svg") color: mod.widgets.RINX_ACCENT}
                                 }
                                 app_icon := Icon {
                                     visible: false width: 26 height: 26
@@ -427,6 +436,13 @@ impl MiniAppLibrary {
             cx.action(LibraryAction::Article);
             return;
         }
+        if is_builtin_space_pulse(id) {
+            if let Some(account) = self.owner.clone() {
+                self.record_open_for(&account, SPACE_PULSE_ID);
+            }
+            cx.action(LibraryAction::SpacePulse);
+            return;
+        }
         self.selected = self.snapshot.apps.iter().find(|a| a.id == id).cloned();
         self.rooms.clear();
         self.rooms.push(String::new());
@@ -534,8 +550,21 @@ impl MiniAppLibrary {
         {
             out.push(ARTICLE_ID.into());
         }
+        let pulse_haystack = format!(
+            "space pulse dashboard 态势 状态 看板 {} {}",
+            crate::i18n::tr("Space Pulse"),
+            crate::i18n::tr("Real-time Space, project and compute pool pulse.")
+        )
+        .to_lowercase();
+        if self.tab != Tab::Browse
+            && pulse_haystack.contains(&query)
+            && (self.tab != Tab::Recent
+                || self.snapshot.recent.iter().any(|id| is_builtin_space_pulse(id)))
+        {
+            out.push(SPACE_PULSE_ID.into());
+        }
         for app in &self.snapshot.apps {
-            if is_builtin_article(&app.id) {
+            if is_builtin_article(&app.id) || is_builtin_space_pulse(&app.id) {
                 continue;
             }
             if self.tab != Tab::Browse && !app.installed {
@@ -827,6 +856,13 @@ impl Widget for MiniAppLibrary {
                                 Status::Unavailable(_) => crate::i18n::tr("Unavailable"),
                             },
                         )
+                    } else if is_builtin_space_pulse(id) {
+                        (
+                            crate::i18n::tr("Space Pulse").to_owned(),
+                            crate::i18n::tr("Real-time Space, project and compute pool pulse.")
+                                .to_owned(),
+                            crate::i18n::tr("Built in"),
+                        )
                     } else {
                         (
                             crate::i18n::tr("Article editor").to_owned(),
@@ -841,11 +877,14 @@ impl Widget for MiniAppLibrary {
 
                     let source = app.and_then(|a| a.icon.as_deref()).unwrap_or("");
                     let builtin_article = is_builtin_article(id);
+                    let builtin_pulse = is_builtin_space_pulse(id);
                     let has_image = !source.is_empty();
                     item.widget(cx, ids!(card.row.icon_box.article_icon))
                         .set_visible(cx, builtin_article && !has_image);
+                    item.widget(cx, ids!(card.row.icon_box.pulse_icon))
+                        .set_visible(cx, builtin_pulse && !has_image);
                     item.widget(cx, ids!(card.row.icon_box.app_icon))
-                        .set_visible(cx, !builtin_article);
+                        .set_visible(cx, !builtin_article && !builtin_pulse);
                     let image = item.image(cx, ids!(card.row.icon_box.icon));
                     image.set_visible(cx, has_image);
                     if has_image {
@@ -976,14 +1015,72 @@ mod tests {
     fn native_library_filters_installed_recent_and_catalog_apps() {
         let (_cx, mut panel) = library();
         panel.snapshot.apps = vec![app("counter", true), app("weather", false)];
-        panel.snapshot.recent = vec!["counter".into(), ARTICLE_ID.into()];
-        assert_eq!(panel.filtered(), [ARTICLE_ID, "counter"]);
+        panel.snapshot.recent = vec!["counter".into(), SPACE_PULSE_ID.into(), ARTICLE_ID.into()];
+        assert_eq!(panel.filtered(), [ARTICLE_ID, SPACE_PULSE_ID, "counter"]);
         panel.tab = Tab::Recent;
-        assert_eq!(panel.filtered(), ["counter", ARTICLE_ID]);
+        assert_eq!(panel.filtered(), ["counter", SPACE_PULSE_ID, ARTICLE_ID]);
         panel.tab = Tab::Browse;
         assert_eq!(panel.filtered(), ["counter", "weather"]);
         panel.query = "WEATHER".into();
         assert_eq!(panel.filtered(), ["weather"]);
+    }
+
+    #[test]
+    fn builtin_space_pulse_shows_in_mine_and_recent_with_search_and_pulse_icon() {
+        assert!(is_builtin_space_pulse(SPACE_PULSE_ID));
+        assert!(is_builtin_space_pulse(crate::system_apps::SPACE_PULSE_ID));
+        assert!(!is_builtin_space_pulse("org.example.other"));
+
+        let (mut cx, mut panel) = library();
+        for query in ["space", "pulse", "态势", "状态", "看板"] {
+            panel.tab = Tab::Mine;
+            panel.query = query.into();
+            assert_eq!(
+                panel.filtered(),
+                [SPACE_PULSE_ID],
+                "query {query:?} must match built-in Space Pulse"
+            );
+        }
+        panel.query.clear();
+        panel.tab = Tab::Mine;
+        draw_panel(&mut cx, &mut panel, 360.0, 760.0);
+        let list = panel.view.portal_list(&mut cx, ids!(list));
+        let item = list.item(&mut cx, 1, id!(App));
+        assert!(item.widget(&mut cx, ids!(card.row.icon_box.pulse_icon)).visible());
+        assert!(!item.widget(&mut cx, ids!(card.row.icon_box.article_icon)).visible());
+        assert!(!item.widget(&mut cx, ids!(card.row.icon_box.app_icon)).visible());
+        assert_eq!(
+            item.label(&mut cx, ids!(card.row.copy.name)).text(),
+            crate::i18n::tr("Space Pulse")
+        );
+        assert_eq!(
+            item.label(&mut cx, ids!(card.row.state)).text(),
+            crate::i18n::tr("Built in")
+        );
+
+        MiniAppLibrary::select(&mut panel, &mut cx, SPACE_PULSE_ID);
+        assert!(
+            cx.new_actions
+                .iter()
+                .any(|action| matches!(action.downcast_ref::<LibraryAction>(), Some(LibraryAction::SpacePulse))),
+            "selecting built-in Space Pulse must emit LibraryAction::SpacePulse"
+        );
+
+        // Catalog client retains SPACE_PULSE_ID in recent history and refuses removal.
+        let dir = tempfile::tempdir().unwrap();
+        let hub_dir = dir.path().join("hub");
+        std::fs::create_dir_all(&hub_dir).unwrap();
+        let anchor = rinx_miniapp_catalog::hub::HubKey::generate().public_hex();
+        let mut client = rinx_miniapp_catalog::Client::new(
+            dir.path().join("lib"),
+            rinx_miniapp_catalog::Source::Directory(hub_dir),
+            anchor,
+            "macos",
+        )
+        .unwrap();
+        let snap = client.record_open(SPACE_PULSE_ID).unwrap();
+        assert!(snap.recent.contains(&SPACE_PULSE_ID.to_string()));
+        assert!(client.remove(SPACE_PULSE_ID).is_err());
     }
 
     #[test]

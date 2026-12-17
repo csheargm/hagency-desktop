@@ -127,6 +127,747 @@ mod tests {
         )
     }
 
+
+    #[test]
+    fn system_apps_pack_includes_verified_space_pulse_v2_and_blocks_external_import() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let packed = rinx_system_apps::pack(root).expect("pack system-apps.json");
+        assert_eq!(
+            packed.apps.len(),
+            3,
+            "expected article-editor, hagency, and space-pulse"
+        );
+        let sp = packed
+            .apps
+            .iter()
+            .find(|app| app.manifest.id == crate::system_apps::SPACE_PULSE_ID)
+            .expect("space-pulse packed");
+        assert_eq!(sp.directory, "space-pulse");
+        assert_eq!(sp.manifest.version, "2.0.0");
+        assert!(sp.manifest.capabilities.iter().any(|c| c == "clipboard"));
+        assert!(crate::system_apps::is_reserved(
+            crate::system_apps::SPACE_PULSE_ID
+        ));
+
+        // Built-in loader succeeds and produces a verified script package.
+        let dir = Directory::new();
+        let pkg = Package::load_builtin(crate::system_apps::SPACE_PULSE_ID, dir.path())
+            .expect("load built-in space-pulse");
+        assert_eq!(pkg.builtin_id(), Some(crate::system_apps::SPACE_PULSE_ID));
+        assert!(pkg.script);
+        assert!(
+            !pkg.source.contains("AgentCraft"),
+            "shipped Space Pulse v2 must not contain legacy AgentCraft strings"
+        );
+
+        // External import attempting to claim the built-in ID is refused.
+        let spoof_dir = dir.path().join("spoof-space-pulse");
+        std::fs::create_dir_all(&spoof_dir).unwrap();
+        let bundle_src = root.join("apps/space-pulse/bundle");
+        std::fs::copy(bundle_src.join("main.splash"), spoof_dir.join("main.splash")).unwrap();
+        std::fs::copy(
+            bundle_src.join("manifest.json"),
+            spoof_dir.join("manifest.json"),
+        )
+        .unwrap();
+        let err = Package::load_in(&spoof_dir, dir.path())
+            .err()
+            .expect("external import of reserved Space Pulse ID must be refused");
+        assert!(
+            err.contains("built-in"),
+            "external import of reserved Space Pulse ID must be refused, got: {err}"
+        );
+    }
+
+    #[test]
+    fn non_space_pulse_package_is_refused_space_pulse_host_services() {
+        let (mut cx, mut panel, _directory) = fixture();
+        // fixture() loads Hagency (not Space Pulse)
+        assert_eq!(
+            panel
+                .dispatch_space_pulse_hagency(None)
+                .unwrap_err(),
+            "space_pulse_builtin_required"
+        );
+        assert_eq!(
+            panel.handle_space_pulse_refresh_rooms(&mut cx).unwrap_err(),
+            "space_pulse_builtin_required"
+        );
+        // Hagency manifest does not declare `clipboard`, so clipboard copy is also refused.
+        assert!(
+            panel
+                .handle_clipboard_copy(&mut cx, serde_json::json!({"text": "hello"}))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn space_pulse_lease_scope_excludes_dms_and_external_packages_stay_isolated() {
+        use std::collections::BTreeSet;
+        let (mut cx, mut panel, dir) = fixture();
+
+        // 1. DM & Moments exclusion predicate (H2).
+        assert!(MiniAppsPanel::space_pulse_room_allowed(true, false, 0, None));
+        assert!(MiniAppsPanel::space_pulse_room_allowed(true, false, 0, Some(false)));
+        assert!(!MiniAppsPanel::space_pulse_room_allowed(false, false, 0, Some(false)));
+        assert!(!MiniAppsPanel::space_pulse_room_allowed(true, true, 0, Some(false)));
+        assert!(!MiniAppsPanel::space_pulse_room_allowed(true, false, 1, Some(false)));
+        assert!(!MiniAppsPanel::space_pulse_room_allowed(true, false, 0, Some(true)));
+
+        // 2. Lease room allowlist resolution (Opus55 §1.2).
+        let joined_non_dm = || -> BTreeSet<String> {
+            ["!space:example.org", "!ops:example.org"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+        };
+        // External non-builtin package with room == None gets an empty allowlist.
+        assert!(
+            MiniAppsPanel::resolve_allowed_rooms(None, None, joined_non_dm).is_empty(),
+            "external package with no bound room must receive empty room allowlist"
+        );
+        // External non-builtin package with explicit room stays scoped to that room.
+        assert_eq!(
+            MiniAppsPanel::resolve_allowed_rooms(None, Some("!one:example.org"), joined_non_dm),
+            BTreeSet::from(["!one:example.org".to_owned()])
+        );
+        // Built-in Space Pulse with room == None receives joined non-DM rooms.
+        assert_eq!(
+            MiniAppsPanel::resolve_allowed_rooms(
+                Some(crate::system_apps::SPACE_PULSE_ID),
+                None,
+                joined_non_dm,
+            ),
+            BTreeSet::from(["!space:example.org".to_owned(), "!ops:example.org".to_owned()])
+        );
+        // Built-in Space Pulse bound to a single room stays strictly scoped to that room.
+        assert_eq!(
+            MiniAppsPanel::resolve_allowed_rooms(
+                Some(crate::system_apps::SPACE_PULSE_ID),
+                Some("!one:example.org"),
+                joined_non_dm,
+            ),
+            BTreeSet::from(["!one:example.org".to_owned()])
+        );
+
+        // 3. refresh_space_pulse_lease never widens a single-room Lease.
+        let single_lease = Lease::new(
+            rinx_miniapp_core::InstanceId {
+                app: crate::system_apps::SPACE_PULSE_ID.to_owned(),
+                account: "@alice:example.org".to_owned(),
+                room: Some("!one:example.org".to_owned()),
+                generation: 1,
+            },
+            BTreeSet::from(["matrix.rooms_messages".to_owned()]),
+            BTreeSet::from(["!one:example.org".to_owned()]),
+            std::time::Instant::now() + std::time::Duration::from_secs(60),
+        );
+        let (kept, count) = MiniAppsPanel::refresh_space_pulse_lease(&single_lease, || {
+            panic!("single-room lease refresh must not query all rooms")
+        });
+        assert_eq!(count, 1);
+        assert!(kept.permits_room("!one:example.org"));
+        assert!(!kept.permits_room("!ops:example.org"));
+
+        let multi_lease = Lease::new(
+            rinx_miniapp_core::InstanceId {
+                app: crate::system_apps::SPACE_PULSE_ID.to_owned(),
+                account: "@alice:example.org".to_owned(),
+                room: None,
+                generation: 1,
+            },
+            BTreeSet::from(["matrix.rooms_messages".to_owned()]),
+            BTreeSet::new(),
+            std::time::Instant::now() + std::time::Duration::from_secs(60),
+        );
+        let (refreshed, refreshed_count) =
+            MiniAppsPanel::refresh_space_pulse_lease(&multi_lease, joined_non_dm);
+        assert_eq!(refreshed_count, 2);
+        assert!(refreshed.permits_room("!space:example.org"));
+        assert!(refreshed.permits_room("!ops:example.org"));
+        assert!(!refreshed.permits_room("!dm:example.org"));
+
+        // 4. H3: External (non-builtin) package declaring `clipboard` is refused
+        // both host dispatch (`Built-in app required`) and isolate capability grant.
+        let ext_dir = dir.path().join("ext-clipboard-app");
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        std::fs::write(ext_dir.join("main.splash"), "View{}").unwrap();
+        let placeholder_manifest = serde_json::json!({
+            "schema": 1,
+            "id": "third-party-clipboard-test",
+            "name": "Third Party Clipboard",
+            "version": "1.0.0",
+            "capabilities": ["clipboard"],
+            "integrity": {
+                "bundle_blake3": "0".repeat(64)
+            }
+        });
+        std::fs::write(
+            ext_dir.join("manifest.json"),
+            serde_json::to_string_pretty(&placeholder_manifest).unwrap(),
+        )
+        .unwrap();
+        let digest = octosense_app_contract::bundle::digest_dir(&ext_dir)
+            .expect("digest third-party bundle");
+        let real_manifest = serde_json::json!({
+            "schema": 1,
+            "id": "third-party-clipboard-test",
+            "name": "Third Party Clipboard",
+            "version": "1.0.0",
+            "capabilities": ["clipboard"],
+            "integrity": {
+                "bundle_blake3": digest
+            }
+        });
+        std::fs::write(
+            ext_dir.join("manifest.json"),
+            serde_json::to_string_pretty(&real_manifest).unwrap(),
+        )
+        .unwrap();
+        let ext_pkg = Package::load_in(&ext_dir, dir.path()).expect("load third-party bundle");
+        assert!(ext_pkg.builtin_id().is_none());
+        assert!(ext_pkg.policy.allows("clipboard"));
+        let ext_settings = crate::miniapps::sandbox::IsolateSettings::for_app(&ext_pkg.policy, dir.path());
+        assert!(
+            !ext_settings
+                .capabilities
+                .iter()
+                .any(|c| c == crate::miniapps::space_pulse::CLIPBOARD_COPY_SERVICE),
+            "IsolateSettings::for_app must not grant rinx.clipboard.copy to external packages"
+        );
+        panel.package = Some(ext_pkg);
+        assert_eq!(
+            panel
+                .handle_clipboard_copy(&mut cx, serde_json::json!({"text": "secret"}))
+                .unwrap_err(),
+            "Built-in app required"
+        );
+    }
+
+    #[test]
+    fn space_pulse_v2_validates_bilingually_and_passes_runtime_logic_checks() {
+        let dir = Directory::new();
+        let pkg = Package::load_builtin(crate::system_apps::SPACE_PULSE_ID, dir.path())
+            .expect("load built-in space-pulse");
+
+        for lang in [crate::i18n::Language::English, crate::i18n::Language::Chinese] {
+            let (mut cx, _panel, _tmp) = fixture();
+            crate::i18n::set_language(&mut cx, lang);
+            let diagnostics =
+                makepad_widgets::splash::validate_splash_body_with_host_io(&mut cx, &pkg.source);
+            assert!(
+                diagnostics.is_empty(),
+                "Space Pulse v2 validation failed in {lang:?}: {diagnostics:?}"
+            );
+        }
+
+        // Mount Space Pulse v2 inside a rooted Splash isolate and test pure logic helpers directly.
+        let (mut cx, mut panel, _tmp) = fixture();
+        crate::i18n::set_language(&mut cx, crate::i18n::Language::Chinese);
+        panel.package = Some(pkg);
+        let card = cx.with_vm(|vm| {
+            vm.bx.captured_errors = Some(Vec::new());
+            let value = vm.eval(
+                script! {use mod.prelude.widgets.* use mod.widgets.* Splash{width:Fill height:Fill}},
+            );
+            let widget = WidgetRef::script_from_value(vm, value);
+            widget.register_as_ui_root(vm);
+            assert!(vm.take_errors().is_empty());
+            widget.as_splash()
+        });
+        let mut settings = crate::miniapps::sandbox::IsolateSettings::for_app(
+            &panel.package.as_ref().unwrap().policy,
+            dir.path(),
+        );
+        settings.system_app();
+        settings.grant_clipboard_copy();
+        settings.grant_space_pulse_host();
+        std::fs::create_dir_all(&settings.jail_root).unwrap();
+        crate::miniapps::sandbox::apply(&card, &mut cx, &settings);
+
+        let probe_suffix = r##"
+let test_space_pulse_v2_inner = fn() {
+    let A = mod.pulse_api
+    let S = mod.pulse
+    // 1. Smart token unit formatting
+    let f0 = A.fmt_tokens(0)
+    let f500 = A.fmt_tokens(500)
+    let f1k = A.fmt_tokens(1000)
+    let f30k = A.fmt_tokens(30000)
+    let f125 = A.fmt_tokens(12500)
+    let f18m = A.fmt_tokens(1800000)
+    let f234b = A.fmt_tokens(2340000000)
+    if f0 != "0 tok" || f500 != "500 tok" || f1k != "1K" || f30k != "30K" || f125 != "12.5K" || f18m != "1.8M" || f234b != "2.34B" {
+        return "BAD_FMT:" + f0 + "|" + f500 + "|" + f1k + "|" + f30k + "|" + f125 + "|" + f18m + "|" + f234b
+    }
+
+    // 2. v1 legacy compact packet parsing (millions)
+    let v1_msgs = [
+        {body: {v: 1 t: "hp" sid: "s-v1" scene: "engineering" title: "V1 Board" at: "10:00" k: [["Pools", "1", "ok", "ok"]] p: [["PoolA", 12.5, 20, 50, "ok"]]}.to_json()},
+        {body: {v: 1 t: "ua" sid: "s-v1" u: [["ModA", "Build", 3, 5, 10, "ok", "ok"]] a: [["warn", "Old alert"]]}.to_json()}
+    ]
+    let p_v1 = A.parse_room_snapshots(v1_msgs)
+    if p_v1.latest == nil || p_v1.latest.pools[0].drawn_tokens != 12500000 {
+        return "BAD_V1"
+    }
+
+    // 3. v2 multi-snapshot exact-token parsing + Trend Delta
+    let v2_msgs = [
+        {body: {v: 2 t: "hp" sid: "s-1" scene: "hagency" title: "Live V2" at: "10:00" k: [["Pools", "1", "1 owned", "info"]] p: [["SmallPool", 10000, 20000, 30000, "ok"]]}.to_json()},
+        {body: {v: 2 t: "ua" sid: "s-1" u: [["Ag1", "Active", 1, 10000, 30000, "ok", "ok"]] a: [["warn", "Old warn"]]}.to_json()},
+        {body: {v: 2 t: "hp" sid: "s-2" scene: "hagency" title: "Live V2" at: "10:05" k: [["Pools", "1", "1 owned", "info"]] p: [["SmallPool", 22500, 25000, 30000, "warn"]]}.to_json()},
+        {body: {v: 2 t: "ua" sid: "s-2" u: [["Ag1", "Blocked", 1, 22500, 30000, "danger", "err"], ["Ag2", "Done", 1, 5000, 30000, "done", "ok"]] a: [["danger", "New blocker"]]}.to_json()}
+    ]
+    let p_v2 = A.parse_room_snapshots(v2_msgs)
+    if p_v2.latest == nil || p_v2.previous == nil { return "BAD_V2_PAIR" }
+    if p_v2.latest.pools[0].drawn_tokens != 22500 { return "BAD_V2_EXACT" }
+    let tr = A.compute_trend(p_v2.latest, p_v2.previous)
+    if tr == nil || tr.burn_delta != 12500 || tr.blocked_delta != 1 || tr.new_alerts != 1 || tr.resolved_alerts != 1 {
+        return "BAD_TREND"
+    }
+    if p_v2.latest.pools[0].delta_text != "+12.5K" {
+        return "BAD_POOL_DELTA:" + p_v2.latest.pools[0].delta_text
+    }
+
+    // 4. Filter + risk-first sort (danger -> warn -> ok -> done)
+    let sample_units = [
+        {id: "1" name: "DoneItem" owner: "@a" room: "#r1" stage: "Done" risk: "done" summary: ""},
+        {id: "2" name: "OkItem" owner: "@b" room: "#r2" stage: "Active" risk: "ok" summary: ""},
+        {id: "3" name: "DangerItem" owner: "@c" room: "#r3" stage: "Blocked" risk: "danger" summary: ""},
+        {id: "4" name: "WarnItem" owner: "@d" room: "#r4" stage: "Review" risk: "warn" summary: ""}
+    ]
+    let sorted = A.filter_and_sort_units(sample_units, "all", "", true)
+    if sorted.len() != 4 || sorted[0].id != "3" || sorted[1].id != "4" || sorted[2].id != "2" || sorted[3].id != "1" {
+        return "BAD_SORT"
+    }
+    let filtered = A.filter_and_sort_units(sample_units, "all", "WARN", true)
+    if filtered.len() != 1 || filtered[0].id != "4" {
+        return "BAD_SEARCH"
+    }
+
+    // 5. Local Markdown report generation + M2 sanitization (@room + newlines + fences)
+    let md = A.build_markdown_report(p_v2.latest, tr)
+    if !A.str_has(md, "# Live V2") || !A.str_has(md, "SmallPool") || !A.str_has(md, "+12.5K") {
+        return "BAD_MD:" + md
+    }
+    let dirty = {
+        scene: "live"
+        title: "Ops @room\nInjected ```fence```"
+        subtitle: "Sub @ROOM line"
+        updated_at: "10:10"
+        kpis: []
+        pools: [{name: "Pool @room", drawn_tokens: 1000, committed_tokens: 2000, ceiling_tokens: 5000, status: "ok", note: "n", delta_text: ""}]
+        units: [{id: "u1", name: "Unit @room\nLine2", owner: "@a", room: "#r", stage: "Blocked", members: 1, used_tokens: 1000, quota_tokens: 5000, risk: "danger", summary: "Alert @ROOM\n```code```", next_action: ""}]
+        alerts: [{level: "danger", text: "Ping @room now"}]
+    }
+    let clean_md = A.build_markdown_report(dirty, nil)
+    if A.str_has(clean_md, "@room") || A.str_has(clean_md, "@ROOM") || A.str_has(clean_md, "```") {
+        return "BAD_M2_MD:" + clean_md
+    }
+    if !A.str_has(clean_md, "[at-room]") {
+        return "BAD_M2_MARKER:" + clean_md
+    }
+    S.mode = "live"
+    S.live_snapshot = dirty
+    let ai_ctx = A.build_ai_context("check")
+    if A.str_has(ai_ctx, "@room") || A.str_has(ai_ctx, "@ROOM") || !A.str_has(ai_ctx, "<telemetry>") {
+        return "BAD_M2_AI:" + ai_ctx
+    }
+
+    // 6. H2 UI DM filter
+    if A.room_is_joined_chat({room_id: "!dm:example.org", is_space: false, is_direct: true, joined: true}) {
+        return "BAD_H2_DM"
+    }
+    if !A.room_is_joined_chat({room_id: "!grp:example.org", is_space: false, is_direct: false, joined: true}) {
+        return "BAD_H2_GRP"
+    }
+
+    // 7. M1 stale Hagency error must not be masked by old cached data's empty reason
+    S.hagency_data = {
+        available: true
+        reason: ""
+        account: "@alice:example.org"
+        pools: []
+        agents: []
+        alerts: []
+        summary: {poolCount: 0, ownedPoolCount: 0, agentCount: 0, alertCount: 0, spentTokens: 0, committedTokens: 0, ceilingTokens: 0, utilizationPct: 0, pendingApprovals: 0, workspaceCount: 0}
+    }
+    S.hagency_error = "owner_daemon_unavailable"
+    S.hagency_stale = true
+    let hv = A.hagency_view_data()
+    if A.str_has(hv.updated_at, "本服实时只读") || A.str_has(hv.updated_at, "Live read-only") {
+        return "BAD_M1_STALE:" + hv.updated_at
+    }
+    S.hagency_stale = false
+    S.hagency_error = ""
+
+    // 8. M4 mode switch clears report_md and AI answers (intercept redraw inside call_script_fn to avoid SplashRef borrow re-entrancy)
+    let orig_redraw = A.redraw
+    let redraws = {n: 0}
+    A.redraw = fn() { redraws.n = redraws.n + 1 }
+    A.set_mode("demo")
+    A.generate_local_report()
+    S.ai_answer = "old answer"
+    if S.report_md == "" { A.redraw = orig_redraw return "BAD_M4_GEN" }
+    A.set_mode("live")
+    A.redraw = orig_redraw
+    if S.report_md != "" || S.ai_answer != "" || redraws.n < 3 {
+        return "BAD_M4_CLEAR"
+    }
+
+    // 9. H1 Markdown room message clip <= 3800 chars
+    let huge = ""
+    for _k in 0..220 {
+        huge = huge + "Line of telemetry briefing 0123456789 数据指标摘要\n"
+    }
+    let clipped_md = A.clip_room_message(huge)
+    if A.char_len(clipped_md) > 3800 || !A.str_has(clipped_md, "已截断") {
+        return "BAD_CLIP_MD:" + A.char_len(clipped_md)
+    }
+
+    // 10. Visibility pause / resume polling hook
+    S.poll_sec = 30
+    let seq_before = S.poll_seq
+    on_app_visibility_changed("hidden")
+    if S.visible != false || S.poll_seq <= seq_before {
+        return "BAD_HIDE"
+    }
+    let seq_hidden = S.poll_seq
+    on_app_visibility_changed("visible")
+    if S.visible != true || S.poll_seq <= seq_hidden {
+        return "BAD_SHOW"
+    }
+    S.poll_sec = 0
+    return "SPACE_PULSE_V2_OK"
+}
+let test_space_pulse_v2 = fn() {
+    let res = test_space_pulse_v2_inner()
+    fs.write("probe-result.txt", res)
+    mod.pulse.notice = res
+    mod.pulse_api.redraw()
+}
+"##;
+        let full_source = format!("{}\n{}", panel.package.as_ref().unwrap().source, probe_suffix);
+        card.set_text(&mut cx, &full_source);
+        let _ = cx.widget_tree().find_within(card.widget_uid(), ids!(header));
+        assert!(
+            card.call_script_fn(&mut cx, id!(test_space_pulse_v2), &[]),
+            "test_space_pulse_v2 script probe failed"
+        );
+        let probe_result =
+            std::fs::read_to_string(settings.jail_root.join("probe-result.txt")).unwrap_or_default();
+        card.set_text(&mut cx, "");
+        crate::i18n::set_language(&mut cx, crate::i18n::Language::English);
+        assert_eq!(
+            probe_result, "SPACE_PULSE_V2_OK",
+            "Space Pulse v2 runtime probe returned unexpected result: {probe_result:?}"
+        );
+    }
+
+    #[test]
+    fn space_pulse_v2_packets_survive_host_500_char_clip_and_compute_trend_delta() {
+        let dir = Directory::new();
+        let pkg = Package::load_builtin(crate::system_apps::SPACE_PULSE_ID, dir.path())
+            .expect("load built-in space-pulse");
+
+        for lang in [crate::i18n::Language::English, crate::i18n::Language::Chinese] {
+            let (mut cx, _panel, tmp) = fixture();
+            crate::i18n::set_language(&mut cx, lang);
+            let card = cx.with_vm(|vm| {
+                vm.bx.captured_errors = Some(Vec::new());
+                let value = vm.eval(
+                    script! {use mod.prelude.widgets.* use mod.widgets.* Splash{width:Fill height:Fill}},
+                );
+                let widget = WidgetRef::script_from_value(vm, value);
+                widget.register_as_ui_root(vm);
+                assert!(vm.take_errors().is_empty());
+                widget.as_splash()
+            });
+            let mut settings = crate::miniapps::sandbox::IsolateSettings::for_app(
+                &pkg.policy,
+                tmp.path(),
+            );
+            settings.system_app();
+            settings.grant_clipboard_copy();
+            settings.grant_space_pulse_host();
+            std::fs::create_dir_all(&settings.jail_root).unwrap();
+            crate::miniapps::sandbox::apply(&card, &mut cx, &settings);
+
+            let probe_suffix = r##"
+let probe_emit_v2 = fn() {
+    let A = mod.pulse_api
+    // Scenario A: default engineering template (round 1 -> round 2 with changed burn & alerts)
+    let e1 = A.demo_data("engineering")
+    let e2 = A.demo_data("engineering")
+    e2.updated_at = "10:15"
+    e2.pools[0].drawn_tokens = e1.pools[0].drawn_tokens + 150000000
+    e2.units[1].risk = "danger"
+    e2.alerts.push({level: "danger", text: A.t("New gateway spike alert", "网关峰值新告警")})
+    let eng_r1 = A.build_v2_packets_from_data(e1, "sp-eng-1797000000-1")
+    let eng_r2 = A.build_v2_packets_from_data(e2, "sp-eng-1797000060-2")
+
+    // Scenario B: realistic Hagency snapshot (including 30K small pool + changed burn & alerts)
+    let h1 = {
+        scene: "hagency"
+        title: A.t("Hagency Control Plane", "Hagency 本服态势")
+        subtitle: "@owner:example.org"
+        updated_at: "10:00"
+        kpis: [
+            {label: A.t("Compute Pools", "算力池"), value: "2", delta: A.t("2 owned", "2 个自有"), tone: "info"}
+            {label: A.t("Pool Burn", "算力消耗"), value: "10K / 30K", delta: "33%", tone: "ok"}
+            {label: A.t("Active Agents", "运行代理"), value: "2", delta: "0 blocked", tone: "ok"}
+            {label: A.t("Open Alerts", "待处理告警"), value: "1", delta: "1 pending", tone: "warn"}
+        ]
+        pools: [
+            {name: "SmallPool 30K", drawn_tokens: 10000, committed_tokens: 20000, ceiling_tokens: 30000, status: "ok", note: "codex · gpt-5.3", delta_text: ""}
+            {name: "MainPool 2M", drawn_tokens: 400000, committed_tokens: 1200000, ceiling_tokens: 2000000, status: "ok", note: "claude · sonnet", delta_text: ""}
+        ]
+        units: [
+            {id: "a1", name: "CoreRunner", owner: "@owner", room: "pool-1", stage: "active", members: 1, used_tokens: 10000, quota_tokens: 30000, risk: "ok", summary: "Healthy execution"}
+            {id: "a2", name: "ReviewBot", owner: "@owner", room: "pool-2", stage: "active", members: 1, used_tokens: 400000, quota_tokens: 2000000, risk: "warn", summary: "Queue depth 3"}
+        ]
+        alerts: [
+            {level: "warn", text: "Old queue depth warning"}
+        ]
+    }
+    let h2 = {
+        scene: "hagency"
+        title: h1.title
+        subtitle: h1.subtitle
+        updated_at: "10:05"
+        kpis: h1.kpis
+        pools: [
+            {name: "SmallPool 30K", drawn_tokens: 22500, committed_tokens: 25000, ceiling_tokens: 30000, status: "warn", note: "codex · gpt-5.3", delta_text: ""}
+            {name: "MainPool 2M", drawn_tokens: 550000, committed_tokens: 1300000, ceiling_tokens: 2000000, status: "ok", note: "claude · sonnet", delta_text: ""}
+        ]
+        units: [
+            {id: "a1", name: "CoreRunner", owner: "@owner", room: "pool-1", stage: "blocked", members: 1, used_tokens: 22500, quota_tokens: 30000, risk: "danger", summary: "Pending approval"}
+            {id: "a2", name: "ReviewBot", owner: "@owner", room: "pool-2", stage: "active", members: 1, used_tokens: 550000, quota_tokens: 2000000, risk: "ok", summary: "Queue cleared"}
+        ]
+        alerts: [
+            {level: "danger", text: "Tool approval required on SmallPool"}
+        ]
+    }
+    let hag_r1 = A.build_v2_packets_from_data(h1, "sp-hag-1797000000-1")
+    let hag_r2 = A.build_v2_packets_from_data(h2, "sp-hag-1797000060-2")
+
+    let out = {
+        eng_r1: eng_r1
+        eng_r2: eng_r2
+        hag_r1: hag_r1
+        hag_r2: hag_r2
+    }.to_json()
+    fs.write("v2-packets.json", out)
+}
+
+let probe_parse_clipped_v2 = fn() {
+    let A = mod.pulse_api
+    let input = fs.read("clipped-input.json").parse_json()
+
+    // Verify engineering round-trip + Trend Delta + M3 spoof isolation
+    let ep = A.parse_room_snapshots(input.eng_msgs)
+    if ep.latest == nil || ep.previous == nil { fs.write("roundtrip-result.txt", "ENG_PAIR_MISSING") return }
+    if ep.latest.pools.len() != 4 || ep.latest.units.len() != 5 || ep.latest.alerts.len() != 3 {
+        fs.write("roundtrip-result.txt", "ENG_COUNTS:" + ep.latest.pools.len() + "," + ep.latest.units.len() + "," + ep.latest.alerts.len())
+        return
+    }
+    // Spoofed pool from @attacker:example.org using same sid must NOT appear in latest pools!
+    for p in ep.latest.pools {
+        if A.str_has(p.name, "SPOOFED") {
+            fs.write("roundtrip-result.txt", "M3_SPOOF_LEAKED")
+            return
+        }
+    }
+    let et = A.compute_trend(ep.latest, ep.previous)
+    if et == nil || et.burn_delta != 150000000 || et.blocked_delta != 1 || et.new_alerts != 1 || et.resolved_alerts != 0 {
+        fs.write("roundtrip-result.txt", "ENG_TREND_BAD:" + et.burn_delta + "," + et.blocked_delta + "," + et.new_alerts + "," + et.resolved_alerts)
+        return
+    }
+    if ep.latest.pools[0].delta_text != "+150M" {
+        fs.write("roundtrip-result.txt", "ENG_POOL_DELTA:" + ep.latest.pools[0].delta_text)
+        return
+    }
+
+    // Verify Hagency round-trip + exact 30K token precision + Trend Delta
+    let hp = A.parse_room_snapshots(input.hag_msgs)
+    if hp.latest == nil || hp.previous == nil { fs.write("roundtrip-result.txt", "HAG_PAIR_MISSING") return }
+    if hp.latest.pools.len() != 2 || hp.latest.units.len() != 2 || hp.latest.alerts.len() != 1 {
+        fs.write("roundtrip-result.txt", "HAG_COUNTS:" + hp.latest.pools.len() + "," + hp.latest.units.len() + "," + hp.latest.alerts.len())
+        return
+    }
+    if hp.latest.pools[0].drawn_tokens != 22500 || hp.latest.pools[0].ceiling_tokens != 30000 {
+        fs.write("roundtrip-result.txt", "HAG_EXACT_BAD:" + hp.latest.pools[0].drawn_tokens)
+        return
+    }
+    let ht = A.compute_trend(hp.latest, hp.previous)
+    if ht == nil || ht.burn_delta != 162500 || ht.blocked_delta != 1 || ht.new_alerts != 1 || ht.resolved_alerts != 1 {
+        fs.write("roundtrip-result.txt", "HAG_TREND_BAD:" + ht.burn_delta + "," + ht.blocked_delta + "," + ht.new_alerts + "," + ht.resolved_alerts)
+        return
+    }
+    if hp.latest.pools[0].delta_text != "+12.5K" || hp.latest.pools[1].delta_text != "+150K" {
+        fs.write("roundtrip-result.txt", "HAG_POOL_DELTA:" + hp.latest.pools[0].delta_text + "|" + hp.latest.pools[1].delta_text)
+        return
+    }
+    fs.write("roundtrip-result.txt", "ROUNDTRIP_OK")
+}
+"##;
+            let full_source = format!("{}\n{}", pkg.source, probe_suffix);
+            card.set_text(&mut cx, &full_source);
+            let _ = cx.widget_tree().find_within(card.widget_uid(), ids!(header));
+            assert!(
+                card.call_script_fn(&mut cx, id!(probe_emit_v2), &[]),
+                "probe_emit_v2 failed in {lang:?}"
+            );
+
+            let emitted: serde_json::Value = serde_json::from_str(
+                &std::fs::read_to_string(settings.jail_root.join("v2-packets.json"))
+                    .expect("v2-packets.json written"),
+            )
+            .expect("parse v2-packets.json");
+
+            let check_and_clip = |key: &str| -> Vec<String> {
+                let arr = emitted[key].as_array().expect("packet array");
+                assert!(
+                    !arr.is_empty() && arr.len() <= 10,
+                    "{lang:?} {key} packet count must be in 1..=10, got {}",
+                    arr.len()
+                );
+                arr.iter()
+                    .enumerate()
+                    .map(|(idx, v)| {
+                        let raw = v.as_str().expect("packet string").to_owned();
+                        let chars = raw.chars().count();
+                        assert!(
+                            chars <= 420,
+                            "{lang:?} {key}[{idx}] exceeded 420-char budget ({chars} chars): {raw}"
+                        );
+                        // Pass through exact host SERVICE_BODY_CLIP = 500 clipper.
+                        let mut clipped = raw.clone();
+                        crate::host::matrix::clip_chars(&mut clipped, 500);
+                        assert_eq!(
+                            clipped, raw,
+                            "{lang:?} {key}[{idx}] was mutated by host 500-char clip"
+                        );
+                        clipped
+                    })
+                    .collect()
+            };
+
+            let eng_r1 = check_and_clip("eng_r1");
+            let eng_r2 = check_and_clip("eng_r2");
+            let hag_r1 = check_and_clip("hag_r1");
+            let hag_r2 = check_and_clip("hag_r2");
+
+            // Total messages for 2 snapshots + 1 spoofed packet must fit well inside host limit = 30.
+            let mut eng_msgs = Vec::new();
+            for body in eng_r1 {
+                eng_msgs.push(serde_json::json!({"sender_id": "@bot:example.org", "body": body}));
+            }
+            for body in eng_r2 {
+                eng_msgs.push(serde_json::json!({"sender_id": "@bot:example.org", "body": body}));
+            }
+            // M3: Attacker injects a fake packet reusing the exact same sid as round 2!
+            let mut spoof_body = serde_json::json!({
+                "v": 2,
+                "t": "p",
+                "sid": "sp-eng-1797000060-2",
+                "p": [["SPOOFED_POOL", 999999999, 999999999, 999999999, "danger", "evil"]]
+            })
+            .to_string();
+            crate::host::matrix::clip_chars(&mut spoof_body, 500);
+            eng_msgs.push(serde_json::json!({"sender_id": "@attacker:example.org", "body": spoof_body}));
+            assert!(
+                eng_msgs.len() <= 30,
+                "{lang:?} eng 2-snapshot window exceeded host limit=30: {}",
+                eng_msgs.len()
+            );
+
+            let mut hag_msgs = Vec::new();
+            for body in hag_r1 {
+                hag_msgs.push(serde_json::json!({"sender_id": "@owner:example.org", "body": body}));
+            }
+            for body in hag_r2 {
+                hag_msgs.push(serde_json::json!({"sender_id": "@owner:example.org", "body": body}));
+            }
+            assert!(
+                hag_msgs.len() <= 30,
+                "{lang:?} hag 2-snapshot window exceeded host limit=30: {}",
+                hag_msgs.len()
+            );
+
+            std::fs::write(
+                settings.jail_root.join("clipped-input.json"),
+                serde_json::json!({"eng_msgs": eng_msgs, "hag_msgs": hag_msgs}).to_string(),
+            )
+            .unwrap();
+            assert!(
+                card.call_script_fn(&mut cx, id!(probe_parse_clipped_v2), &[]),
+                "probe_parse_clipped_v2 failed in {lang:?}"
+            );
+            let roundtrip =
+                std::fs::read_to_string(settings.jail_root.join("roundtrip-result.txt"))
+                    .unwrap_or_default();
+            card.set_text(&mut cx, "");
+            crate::i18n::set_language(&mut cx, crate::i18n::Language::English);
+            assert_eq!(
+                roundtrip, "ROUNDTRIP_OK",
+                "Space Pulse v2 host-500-char-clip round-trip failed in {lang:?}: {roundtrip}"
+            );
+        }
+    }
+
+    #[test]
+    fn miniapps_panel_catalog_displays_space_pulse_with_pulse_icon_and_back_navigation() {
+        use makepad_widgets::makepad_draw::cx_draw::CxDraw;
+        let (mut cx, mut panel, _tmp) = fixture();
+        crate::i18n::set_language(&mut cx, crate::i18n::Language::Chinese);
+        panel.show_catalog(&mut cx);
+        {
+            let pass = DrawPass::new(&mut cx);
+            pass.set_size(&mut cx, dvec2(380.0, 760.0));
+            let mut list = DrawList2d::new(&mut cx);
+            let event = DrawEvent::default();
+            let mut draw = CxDraw::new(&mut cx, &event);
+            let mut cx2d = Cx2d::new(&mut draw);
+            cx2d.begin_pass(&pass, None);
+            list.begin_always(&mut cx2d);
+            cx2d.begin_root_turtle(dvec2(380.0, 760.0), Layout::flow_overlay());
+            panel.draw_all(&mut cx2d, &mut Scope::empty());
+            cx2d.end_pass_sized_turtle();
+            list.end(&mut cx2d);
+            cx2d.end_pass(&pass);
+        }
+
+        let pulse_row_index = panel
+            .catalog_rows
+            .iter()
+            .position(|row| match row {
+                CatalogRow::Builtin(idx) => crate::system_apps::apps()
+                    .get(*idx)
+                    .is_some_and(|app| app.manifest.id == crate::system_apps::SPACE_PULSE_ID),
+                _ => false,
+            })
+            .expect("Space Pulse must be present in MiniAppsPanel catalog_rows");
+        let portal = panel.view.portal_list(&mut cx, ids!(catalog_list));
+        let row = portal.item(&mut cx, pulse_row_index, id!(App));
+        assert!(row.widget(&mut cx, ids!(pulse_icon)).visible());
+        assert!(!row.widget(&mut cx, ids!(article_icon)).visible());
+        assert!(!row.widget(&mut cx, ids!(operations_icon)).visible());
+        assert_eq!(row.label(&mut cx, ids!(copy.name)).text(), "Space 态势总览");
+        assert_eq!(
+            row.label(&mut cx, ids!(copy.subtitle)).text(),
+            "跨联邦 Space、项目与算力池实时态势看板。"
+        );
+
+        // Verify return_to_hub navigation returns to App Hub rather than closing.
+        panel.showing_catalog = false;
+        panel.showing_hub = false;
+        panel.return_to_hub = true;
+        assert!(!panel.navigate_back(&mut cx));
+        assert!(panel.showing_hub);
+        crate::i18n::set_language(&mut cx, crate::i18n::Language::English);
+    }
+
     #[test]
     fn native_hagency_locale_hook_preserves_heap_draft_reply_and_rebake_layout() {
         let (mut cx, mut panel, _directory) = fixture();

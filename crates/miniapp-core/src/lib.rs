@@ -114,6 +114,19 @@ impl Lease {
     pub fn permits_room(&self, room: &str) -> bool {
         self.rooms.contains(room)
     }
+    /// Return a lease with an updated room allowlist sharing this lease's
+    /// revocation flag, authority epoch, identity, services and expiry.
+    pub fn with_rooms(&self, rooms: BTreeSet<String>) -> Self {
+        Self {
+            identity: self.identity.clone(),
+            services: self.services.clone(),
+            rooms,
+            expires: self.expires,
+            alive: self.alive.clone(),
+            authority: self.authority.clone(),
+            epoch: self.epoch,
+        }
+    }
 }
 
 pub fn parse_arguments(json: &str) -> Result<Value, String> {

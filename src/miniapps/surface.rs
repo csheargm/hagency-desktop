@@ -232,7 +232,15 @@ impl MiniAppsSurface {
             Some(true) => crate::i18n::tr("Local agents").to_owned(),
             Some(false) => crate::i18n::tr("Agent spaces").to_owned(),
             None => self.panel(cx).current_app()
-                .map(|(id, name)| if id == super::palpo::APP_ID {crate::i18n::tr("Agent").to_owned()} else {name})
+                .map(|(id, name)| {
+                    if id == super::palpo::APP_ID {
+                        crate::i18n::tr("Agent").to_owned()
+                    } else if id == crate::system_apps::SPACE_PULSE_ID {
+                        crate::i18n::tr(&name).to_owned()
+                    } else {
+                        name
+                    }
+                })
                 .unwrap_or_else(|| crate::i18n::tr("Mini apps").to_owned()),
         }
     }

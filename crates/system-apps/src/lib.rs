@@ -8,6 +8,7 @@ use std::{
 };
 
 pub const ARTICLE_ID: &str = "org.octosense.article-editor";
+pub const SPACE_PULSE_ID: &str = "space-pulse-dashboard";
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum NativeApp {

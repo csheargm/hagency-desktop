@@ -1,0 +1,28 @@
+{
+  "schema": 1,
+  "id": "space-pulse-dashboard",
+  "name": "Space Pulse",
+  "version": "2.0.0",
+  "capabilities": [
+    "storage",
+    "clipboard",
+    "matrix.profile",
+    "matrix.spaces",
+    "matrix.space_rooms",
+    "matrix.rooms_list",
+    "matrix.rooms_info",
+    "matrix.rooms_messages",
+    "matrix.rooms_send",
+    "octos.session.open",
+    "octos.session.history",
+    "octos.turn.start",
+    "octos.turn.interrupt"
+  ],
+  "compute": {
+    "instruction_budget": 20000000,
+    "memory_bytes": 67108864
+  },
+  "integrity": {
+    "bundle_blake3": "9d4a975bd4e198ddb9db0c81058870990fe232e16b7f1a91b01e98544b11b03a"
+  }
+}
