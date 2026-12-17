@@ -88,7 +88,7 @@ person's explicit action.
 
 ## Human client
 
-- The Memory list is a third tab, Memory, in the room information pane. It
+- The Memory list opens from the Memory row in the room information pane. It
   reads and writes through the signed-in person's own Matrix client with the
   backend's rules: a state event per entry in a plaintext room, an encrypted
   timeline event (`send_raw`) in an encrypted one. Add, edit, pin and delete
@@ -106,7 +106,7 @@ person's explicit action.
   room (a reaction or a custom event) would put clutter in front of everyone,
   need the right to send, and leak that a proposal was rejected into an
   encrypted room's timeline; another approver still sees the card.
-- Failed writes show inline in the Memory tab and as a popup. Nothing about
+- Failed writes show inline in the Memory panel and as a popup. Nothing about
   memory is read from state in an encrypted room.
 - A proposal card is drawn only when the event's real sender is an Agent
   (`_hagency_agt_` puppet) of the room's own homeserver; the payload's `author`

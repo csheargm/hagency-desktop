@@ -2111,6 +2111,13 @@ mod information_target_tests {
         info.services_open=false;draw_information(&mut info,&mut cx);
         assert!(!info.view.view(&mut cx,ids!(services_panel)).visible());
         assert!(info.view.view(&mut cx,ids!(information_list)).visible());
+        info.memory_open=true;draw_information(&mut info,&mut cx);
+        assert!(info.view.view(&mut cx,ids!(memory_view)).visible());
+        assert!(!info.view.view(&mut cx,ids!(information_list)).visible());
+        assert_eq!(info.view.button(&mut cx,ids!(memory_back)).text(),crate::i18n::tr("Back"));
+        info.memory_open=false;draw_information(&mut info,&mut cx);
+        assert!(!info.view.view(&mut cx,ids!(memory_view)).visible());
+        assert!(info.view.view(&mut cx,ids!(information_list)).visible());
         info.removing=true;
         info.clear();
         assert!(!info.adding && !info.removing && info.agent_command.is_none());

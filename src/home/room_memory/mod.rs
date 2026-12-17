@@ -1,4 +1,4 @@
-//! Room memory in the human client (ADR 0013): the Memory list in the room
+//! Room memory in the human client (ADR 0018): the Memory list in the room
 //! information pane and the proposal cards in the timeline. Storage and rules
 //! are the backend's; this module only reads and writes through the signed-in
 //! person's own Matrix client, so the homeserver (or, in an encrypted room,

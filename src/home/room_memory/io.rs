@@ -1,5 +1,5 @@
 //! Reads and writes a room's memory through the signed-in Matrix client, with
-//! the same storage rules as the Agent device (ADR 0013): state events in a
+//! the same storage rules as the Agent device (ADR 0018): state events in a
 //! plaintext room, encrypted timeline events in an encrypted one. State is
 //! never read in an encrypted room. Every failure comes back as text to show.
 use super::model::{Delivery, Write};
@@ -140,7 +140,8 @@ pub(super) fn scan_event(event: &TimelineEvent) -> (String, ScanKind) {
 }
 
 /// The Agent device's authenticity rule: undecryptable, a sender that differs
-/// from the device that encrypted it, or a sender whose identity changed.
+/// from the device that encrypted it, an unsigned sender device, or a sender
+/// whose identity changed.
 fn untrusted(event: &TimelineEvent, raw: &Value) -> bool {
     match &event.kind {
         TimelineEventKind::UnableToDecrypt { .. } => true,
@@ -152,6 +153,7 @@ fn untrusted(event: &TimelineEvent, raw: &Value) -> bool {
                     VerificationState::Unverified(level) => matches!(
                         level,
                         VerificationLevel::None(DeviceLinkProblem::MissingDevice | DeviceLinkProblem::InsecureSource)
+                            | VerificationLevel::UnsignedDevice
                             | VerificationLevel::MismatchedSender
                             | VerificationLevel::VerificationViolation
                     ),

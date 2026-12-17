@@ -74,3 +74,33 @@ fn a_plaintext_memory_event_in_an_encrypted_room_is_not_memory() {
     let event = TimelineEvent::from_plaintext(Raw::from_json_string(json.to_string()).unwrap());
     assert!(matches!(scan_event(&event).1, ScanKind::Unreadable));
 }
+
+#[test]
+fn an_unsigned_sender_device_memory_event_is_unreadable() {
+    use matrix_sdk::deserialized_responses::{
+        AlgorithmInfo, DecryptedRoomEvent, EncryptionInfo, VerificationLevel, VerificationState,
+    };
+    let json = json!({"type":MEMORY_STATE_TYPE,"event_id":"$e","room_id":"!r:example.test",
+        "sender":"@m:example.test","origin_server_ts":1u64,
+        "content":{"id":"a","text":"injected","rev":1}});
+    let info = EncryptionInfo {
+        sender: "@m:example.test".try_into().unwrap(),
+        sender_device: Some("DEVICE".into()),
+        forwarder: None,
+        algorithm_info: AlgorithmInfo::MegolmV1AesSha2 {
+            curve25519_key: "key".into(),
+            sender_claimed_keys: Default::default(),
+            session_id: Some("session".into()),
+        },
+        verification_state: VerificationState::Unverified(VerificationLevel::UnsignedDevice),
+    };
+    let event = TimelineEvent::from_decrypted(
+        DecryptedRoomEvent {
+            event: Raw::from_json_string(json.to_string()).unwrap(),
+            encryption_info: std::sync::Arc::new(info),
+            unsigned_encryption_info: None,
+        },
+        None,
+    );
+    assert!(matches!(scan_event(&event).1, ScanKind::Unreadable));
+}
