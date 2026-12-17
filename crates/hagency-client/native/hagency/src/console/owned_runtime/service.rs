@@ -380,18 +380,20 @@ async fn owner_connection(
         &config.credential_ref,
     )
     .map_err(|_| RuntimeError::Profile)?;
-    if config.profile.executable
-        != external::execution_binary(runtime::kind(&config.credential_ref)).await
-            .map_err(|error| RuntimeError::Execution(error.code))?
-    {
-        return Err(RuntimeError::Executable);
-    }
+    // A profile that is not this owner's connection is refused as such before
+    // the program lookup, which would otherwise search for another runtime.
     if config.profile.codex_home != expected.codex_home
         || config.profile.home != expected.home
         || config.profile.shared_auth != expected.shared
         || config.credential_ref != expected.credential_ref
     {
         return Err(RuntimeError::Profile);
+    }
+    if config.profile.executable
+        != external::execution_binary(runtime::kind(&config.credential_ref)).await
+            .map_err(|error| RuntimeError::Execution(error.code))?
+    {
+        return Err(RuntimeError::Executable);
     }
     if runtime::managed_reference(&config.credential_ref).is_some() {
         external::verify_reference(&config.profile.codex_home, &config.credential_ref)
@@ -1399,6 +1401,11 @@ mod tests {
         let (_, health) = watch::channel(ServiceHealth::default());
         let task = TaskCustody::default().track(tokio::spawn(async {}));
         task.join().await.unwrap();
+        // The custody's own observer joins the task too and may still hold its
+        // lock, which `is_finished` reads as running; let it finish first.
+        while !task.is_finished() {
+            tokio::task::yield_now().await;
+        }
         ServiceEntry {
             pin, intent, gate: Arc::new(Mutex::new(())), cancel, task, health,
             fenced: Arc::default(), restart: ServiceRestart::default(),
