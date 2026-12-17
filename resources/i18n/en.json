@@ -2602,7 +2602,6 @@
   "Resume original request in Agents": "Resume original request in Agents",
   "Adding Agent to this Room…": "Adding Agent to this Room…",
   "Checking this Room and your Agents…": "Checking this Room and your Agents…",
-  "Choose an Agent you own to bind to this Room.": "Choose an Agent you own to bind to this Room.",
   "No active Agents owned by you are available.": "No active Agents owned by you are available.",
   "Join this room and its Agent space before adding an Agent.": "Join this room and its Agent space before adding an Agent.",
   "The Hagency service needs permission to invite Agents. Ask a room administrator to allow it to invite members, then retry.": "The Hagency service needs permission to invite Agents. Ask a room administrator to allow it to invite members, then retry.",
@@ -3825,5 +3824,9 @@
   "Add it to other rooms later with Add agent in each room.": "Add it to other rooms later with Add agent in each room.",
   "{agent} joined {room}.": "{agent} joined {room}.",
   "{agent} is still joining {room}.": "{agent} is still joining {room}.",
-  "Could not add {agent} to {room}: {reason}": "Could not add {agent} to {room}: {reason}"
+  "Could not add {agent} to {room}: {reason}": "Could not add {agent} to {room}: {reason}",
+  "Choose an Agent you own to bind to this Room. Adding it lets members of this Room @ it; it does not contribute its resources to a pool.": "Choose an Agent you own to bind to this Room. Adding it lets members of this Room @ it; it does not contribute its resources to a pool.",
+  "This Agent is private and could not be made available to this Room yet. Adding it lets members of this Room @ it; retry Add agent.": "This Agent is private and could not be made available to this Room yet. Adding it lets members of this Room @ it; retry Add agent.",
+  "Add my newest Agent": "Add my newest Agent",
+  "Off by default: members of this room can @ it, and its replies use its budget.": "Off by default: members of this room can @ it, and its replies use its budget."
 }

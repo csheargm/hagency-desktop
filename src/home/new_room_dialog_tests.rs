@@ -35,14 +35,18 @@ fn encryption_is_opt_in_and_never_combined_with_public() {
 }
 
 #[test]
-fn the_form_opens_blank_with_both_toggles_off_and_create_waits_for_a_name() {
+fn the_form_opens_blank_with_every_toggle_off_and_create_waits_for_a_name() {
     let mut cx = Cx::new(Box::new(|_, _| {}));
     let mut dialog = dialog(&mut cx);
     dialog.view.check_box(&mut cx, ids!(encrypted)).set_active(&mut cx, true, Animate::No);
+    dialog.view.check_box(&mut cx, ids!(bring_agent)).set_active(&mut cx, true, Animate::No);
+    dialog.bring_agent = true;
     dialog.view.text_input(&mut cx, ids!(room_name)).set_text(&mut cx, "Old");
     dialog.open(&mut cx);
     assert!(!dialog.view.check_box(&mut cx, ids!(encrypted)).active(&cx), "encryption is off by default");
     assert!(!dialog.view.check_box(&mut cx, ids!(public)).active(&cx));
+    assert!(!dialog.view.check_box(&mut cx, ids!(bring_agent)).active(&cx), "no Agent joins unless the owner ticks it");
+    assert!(!dialog.bring_agent);
     assert!(!dialog.view.button(&mut cx, ids!(create)).borrow().is_some_and(|b| b.enabled()), "no name yet");
     dialog.view.text_input(&mut cx, ids!(room_name)).set_text(&mut cx, "Team");
     dialog.render_create(&mut cx);

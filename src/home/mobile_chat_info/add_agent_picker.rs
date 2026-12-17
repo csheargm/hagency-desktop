@@ -84,7 +84,7 @@ impl MobileChatInfo {
     pub(super) fn selected_agent_status(&self, cx: &mut Cx) -> String {
         match self.selected_agent(cx).filter(|agent| self.agent_here(agent)) {
             Some(agent) => already_in_room_text(agent_name(agent)),
-            None => crate::i18n::tr("Choose an Agent you own to bind to this Room.").to_owned(),
+            None => crate::i18n::tr("Choose an Agent you own to bind to this Room. Adding it lets members of this Room @ it; it does not contribute its resources to a pool.").to_owned(),
         }
     }
 
@@ -162,7 +162,7 @@ mod tests {
         assert_eq!(info.agents[0]["id"], "agent-2");
         info.view.drop_down(&mut cx, ids!(my_agents)).set_selected_item(&mut cx, 1);
         assert!(!info.selected_agent_in_room(&mut cx), "ben2agent is neither joined nor this room's private Agent");
-        assert_eq!(info.selected_agent_status(&mut cx), crate::i18n::tr("Choose an Agent you own to bind to this Room."));
+        assert_eq!(info.selected_agent_status(&mut cx), crate::i18n::tr("Choose an Agent you own to bind to this Room. Adding it lets members of this Room @ it; it does not contribute its resources to a pool."));
         // A puppet that joins after the list loaded counts too.
         info.data = Some(ChatInfoData {room: RoomNameId::empty(room.clone()), can_invite: true, topic: String::new(),
             members: vec![crate::profile::user_profile::UserProfile {user_id: user_id!("@_hagency_agt_ben2:server").to_owned(), username: None, avatar_state: crate::shared::avatar::AvatarState::Known(None)}],

@@ -31,11 +31,13 @@ fn a_created_time_wins_over_id_order() {
 }
 
 #[test]
-fn a_new_group_room_gets_the_agent_but_never_a_space_dm_or_room_it_is_in() {
+fn a_new_group_room_gets_the_agent_only_when_asked_and_never_a_space_dm_or_room_it_is_in() {
     let room = RoomFacts::default();
-    assert!(should_auto_join(room));
+    assert!(!should_auto_join(false, room), "never without the owner's tick");
+    assert!(should_auto_join(true, room));
     for facts in [RoomFacts { space: true, ..room }, RoomFacts { direct: true, ..room }, RoomFacts { agent_present: true, ..room }] {
-        assert!(!should_auto_join(facts), "{facts:?}");
+        assert!(!should_auto_join(true, facts), "{facts:?}");
+        assert!(!should_auto_join(false, facts), "{facts:?}");
     }
 }
 

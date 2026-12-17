@@ -46,11 +46,13 @@ pub fn observe(actions: &Actions) {
     }
 }
 
-/// After a room the owner created (New room) exists: add the default Agent.
-pub fn owner_created_room(room_id: OwnedRoomId) {
+/// After a room the owner created (New room) exists: add the default Agent
+/// when the owner ticked "Add my newest Agent". Nothing is read otherwise.
+pub fn owner_created_room(room_id: OwnedRoomId, opted_in: bool) {
+    if !should_auto_join(opted_in, RoomFacts::default()) { return; }
     crate::account_session::spawn(async move {
         match prepare(&room_id).await {
-            Ok(Some((agent, room, facts))) if should_auto_join(facts) => {
+            Ok(Some((agent, room, facts))) if should_auto_join(opted_in, facts) => {
                 bind_into_rooms(agent.name, agent.puppet, vec![(room_id.to_string(), room)]);
             }
             Ok(_) => {}

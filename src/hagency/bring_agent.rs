@@ -3,7 +3,8 @@
 //! Two entry points share one bind path (`Service::invite_agent_to_room`,
 //! the same one the room's Add agent picker and `/invite` use):
 //! - the Create agent dialog's "Add to rooms" checklist (`create_agent`);
-//! - rooms the owner creates with New room: the newest Agent joins at once.
+//! - rooms the owner creates with New room, only when the owner ticks "Add my
+//!   newest Agent" (off by default): binding lets the room's members @ it.
 //!
 //! This file holds the pure rules; `flow` runs the async steps.
 mod flow;
@@ -53,9 +54,10 @@ pub(crate) struct RoomFacts {
     pub agent_present: bool,
 }
 
-/// Whether a room the owner just created gets the default Agent at once.
-pub(crate) fn should_auto_join(room: RoomFacts) -> bool {
-    !room.space && !room.direct && !room.agent_present
+/// Whether a room the owner just created gets the default Agent at once: only
+/// when the owner asked for it in the New room form, never by default.
+pub(crate) fn should_auto_join(opted_in: bool, room: RoomFacts) -> bool {
+    opted_in && !room.space && !room.direct && !room.agent_present
 }
 
 /// One row of the Create agent dialog's "Add to rooms" checklist.

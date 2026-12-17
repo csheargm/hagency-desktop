@@ -487,6 +487,7 @@ pub(crate) fn agent_binding_error(code: &str) -> &'static str {
         "matrix_permission_denied" => "You do not have permission to invite members to this room. Ask a room administrator to enable invitations.",
         "agent_creation_denied" => "This space or room does not allow you to add Agents. Ask its owner to update the Agent permissions.",
         "agent_owner_binding_required" => "This Agent is not available to add. Check that it belongs to you and its resource authorization is still valid in Agent → My Agents.",
+        "private_agent_owner_direct_only" => "This Agent is private and could not be made available to this Room yet. Adding it lets members of this Room @ it; retry Add agent.",
         "agent_retired" => "This Agent has been retired and cannot join another room.",
         "agent_command_recovery_required" => "An original binding request needs confirmation. Resume it in Agents.",
         "sign_in_required" | "matrix_account_changed" => "Your account session changed. Reopen this room after signing in.",
@@ -1132,7 +1133,7 @@ impl MobileChatInfo {
                 self.view.drop_down(cx,ids!(my_agents)).set_selected_item(cx,0);
                 if self.agents.is_empty() && already_here > 0 {"All of your active Agents are already in this Room."}
                 else if self.agents.is_empty() {"No active Agents owned by you are available."}
-                else {"Choose an Agent you own to bind to this Room."}
+                else {"Choose an Agent you own to bind to this Room. Adding it lets members of this Room @ it; it does not contribute its resources to a pool."}
             },
             Err(code) => {error=Some(code.as_str());agent_binding_error(code)},
         };

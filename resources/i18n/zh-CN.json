@@ -2693,7 +2693,6 @@
   "Resume original request in Agents": "前往 Agent 页面恢复原请求",
   "Adding Agent to this Room…": "正在添加 Agent…",
   "Checking this Room and your Agents…": "正在检查聊天室和你的 Agent…",
-  "Choose an Agent you own to bind to this Room.": "选择你的 Agent，添加到此聊天室。",
   "No active Agents owned by you are available.": "目前没有可添加的 Agent。",
   "Join this room and its Agent space before adding an Agent.": "请先加入此聊天室及其所属的 Agent 空间。",
   "The Hagency service needs permission to invite Agents. Ask a room administrator to allow it to invite members, then retry.": "Hagency 服务缺少邀请 Agent 的权限。请让聊天室管理员授予它邀请成员的权限后重试。",
@@ -3825,5 +3824,9 @@
   "Add it to other rooms later with Add agent in each room.": "之后可在各聊天室中使用“添加 Agent”将它加入其他聊天室。",
   "{agent} joined {room}.": "{agent} 已加入 {room}。",
   "{agent} is still joining {room}.": "{agent} 仍在加入 {room}。",
-  "Could not add {agent} to {room}: {reason}": "无法将 {agent} 添加到 {room}：{reason}"
+  "Could not add {agent} to {room}: {reason}": "无法将 {agent} 添加到 {room}：{reason}",
+  "Choose an Agent you own to bind to this Room. Adding it lets members of this Room @ it; it does not contribute its resources to a pool.": "选择一个你拥有的 Agent 绑定到此聊天室。加入后，此聊天室的成员都可以 @ 它；这不会把它的资源贡献到资源池。",
+  "This Agent is private and could not be made available to this Room yet. Adding it lets members of this Room @ it; retry Add agent.": "这个 Agent 仍是私有的，暂时无法开放给此聊天室。加入后，此聊天室的成员都可以 @ 它；请重试“添加 Agent”。",
+  "Add my newest Agent": "添加我最新的 Agent",
+  "Off by default: members of this room can @ it, and its replies use its budget.": "默认关闭：开启后此聊天室的成员可以 @ 它，它的回复会消耗它的预算。"
 }

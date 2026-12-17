@@ -3,8 +3,9 @@
 //! rooms), Cancel/Create pinned. No parent space is needed; spaces keep their
 //! own wizard under "+" → New space (`space_management`).
 //!
-//! After creation the room opens, and the owner's default Agent joins it
-//! through `bring_agent::owner_created_room`.
+//! After creation the room opens. The owner's newest Agent joins it through
+//! `bring_agent::owner_created_room` only when "Add my newest Agent" is ticked;
+//! it is off on every opening, because binding lets the room's members @ it.
 use super::space_management::CreateRoomConfig;
 use crate::sliding_sync::{get_client, spawn_async_task};
 use crate::utils::RoomNameId;
@@ -37,6 +38,10 @@ script_mod! {
         Field {
             encrypted := CheckBox {width: Fill text: #(crate::i18n::tr("End-to-end encryption")) i18n_text: "End-to-end encryption"}
             Hint {text: #(crate::i18n::tr("Off by default: hosted agents only answer in unencrypted rooms.")) i18n_text: "Off by default: hosted agents only answer in unencrypted rooms."}
+        }
+        Field {
+            bring_agent := CheckBox {width: Fill text: #(crate::i18n::tr("Add my newest Agent")) i18n_text: "Add my newest Agent"}
+            Hint {text: #(crate::i18n::tr("Off by default: members of this room can @ it, and its replies use its budget.")) i18n_text: "Off by default: members of this room can @ it, and its replies use its budget."}
         }
         status := Text {}
         ModalButtonsRow {
@@ -83,6 +88,8 @@ pub struct NewRoomDialog {
     #[deref] view: View,
     #[rust] request: u64,
     #[rust] busy: bool,
+    /// "Add my newest Agent" as it was when Create was pressed.
+    #[rust] bring_agent: bool,
 }
 
 impl Widget for NewRoomDialog {
@@ -123,7 +130,8 @@ impl NewRoomDialog {
         for id in [ids!(room_name), ids!(room_topic)] {
             self.view.text_input(cx, id).set_text(cx, "");
         }
-        for id in [ids!(public), ids!(encrypted)] {
+        self.bring_agent = false;
+        for id in [ids!(public), ids!(encrypted), ids!(bring_agent)] {
             self.view.check_box(cx, id).set_active(cx, false, Animate::No);
         }
         self.view.label(cx, ids!(status)).set_text(cx, "");
@@ -158,6 +166,7 @@ impl NewRoomDialog {
             return;
         };
         self.busy = true;
+        self.bring_agent = self.view.check_box(cx, ids!(bring_agent)).active(cx);
         self.view.label(cx, ids!(status)).set_text(cx, crate::i18n::tr("Creating…"));
         self.render_create(cx);
         let (ticket, name) = (self.request, config.name.clone());
@@ -169,12 +178,12 @@ impl NewRoomDialog {
         });
     }
 
-    /// Opens the new room and brings the owner's newest Agent along.
+    /// Opens the new room, and brings the owner's newest Agent along when asked.
     fn finish(&mut self, cx: &mut Cx, result: &Result<RoomNameId, String>) {
         self.busy = false;
         match result {
             Ok(room) => {
-                crate::hagency::bring_agent::owner_created_room(room.room_id().clone());
+                crate::hagency::bring_agent::owner_created_room(room.room_id().clone(), self.bring_agent);
                 cx.action(NewRoomAction::Close);
                 cx.action(crate::app::AppStateAction::NavigateToRoom {
                     room_to_close: None,
