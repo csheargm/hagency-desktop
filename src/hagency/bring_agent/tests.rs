@@ -42,11 +42,15 @@ fn a_new_group_room_gets_the_agent_only_when_asked_and_never_a_space_dm_or_room_
 }
 
 #[test]
-fn room_choices_put_the_open_room_first_and_ticked_then_by_name() {
+/// Regression guard: the open room may be a room of many members, and binding
+/// there makes the new Agent public to them, so nothing starts ticked.
+fn room_choices_put_the_open_room_first_then_by_name_and_tick_none() {
     let rooms = vec![("!b:s".to_owned(), "beta".to_owned()), ("!c:s".to_owned(), "Charlie".to_owned()), ("!a:s".to_owned(), "alpha".to_owned()), ("!c:s".to_owned(), "Charlie".to_owned())];
-    let choices = room_choices(rooms.clone(), Some("!c:s"), MAX_ROOM_CHOICES);
+    let mut choices = room_choices(rooms.clone(), Some("!c:s"), MAX_ROOM_CHOICES);
     let order: Vec<_> = choices.iter().map(|c| (c.room_id.as_str(), c.ticked)).collect();
-    assert_eq!(order, vec![("!c:s", true), ("!a:s", false), ("!b:s", false)]);
+    assert_eq!(order, vec![("!c:s", false), ("!a:s", false), ("!b:s", false)]);
+    assert!(ticked_rooms(&choices).is_empty(), "the open room waits for the owner's tick");
+    choices[0].ticked = true;
     assert_eq!(ticked_rooms(&choices), vec![("!c:s".to_owned(), "Charlie".to_owned())]);
     let none_open = room_choices(rooms.clone(), None, MAX_ROOM_CHOICES);
     assert!(none_open.iter().all(|c| !c.ticked) && none_open[0].room_id == "!a:s");

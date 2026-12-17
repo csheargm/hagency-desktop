@@ -1,5 +1,6 @@
 //! The Create agent dialog's "Add to rooms" checklist: the owner's joined
-//! rooms (no DMs, no spaces), the open room ticked. After creation the new
+//! rooms (no DMs, no spaces), the open room first, none ticked until the owner
+//! ticks one (a bound room's members can @ the Agent). After creation the new
 //! Agent is bound into each ticked room through the Add agent path
 //! (`bring_agent::bind_into_rooms` → `Service::invite_agent_to_room`).
 use super::CreateAgentDialog;
@@ -40,7 +41,7 @@ fn is_group_room(space: bool, direct: Option<bool>) -> bool {
 }
 
 impl CreateAgentDialog {
-    /// Lists the rooms for this opening, the room the app shows ticked.
+    /// Lists the rooms for this opening, the room the app shows first.
     pub(super) fn load_rooms(&mut self, cx: &mut Cx) {
         self.state.rooms.clear();
         self.state.current_room = crate::home::sidebar_action_menu::plus_menu::open_room().map(|room| room.room_id().to_string());
@@ -65,7 +66,7 @@ impl CreateAgentDialog {
         }
     }
 
-    /// Fills the checklist from the joined rooms, the open room first and ticked.
+    /// Fills the checklist from the joined rooms, the open room first, none ticked.
     fn apply_rooms(&mut self, cx: &mut Cx, rooms: Vec<(String, String)>) {
         let more = rooms.len() > MAX_ROOM_CHOICES;
         self.state.rooms = room_choices(rooms, self.state.current_room.as_deref(), MAX_ROOM_CHOICES);
@@ -83,7 +84,8 @@ impl CreateAgentDialog {
             }
         }
         let hint = if self.state.rooms.is_empty() { "No rooms to add it to yet." }
-            else if more { "Add it to other rooms later with Add agent in each room." } else { "" };
+            else if more { "Add it to other rooms later with Add agent in each room." }
+            else { "Members of a room you tick can @ it." };
         self.view.label(cx, ids!(rooms_hint)).set_text(cx, crate::i18n::tr(hint));
         self.view.redraw(cx);
     }
@@ -116,26 +118,29 @@ mod tests {
     }
 
     #[test]
-    fn add_to_rooms_lists_joined_rooms_with_the_open_room_ticked() {
+    fn add_to_rooms_lists_joined_rooms_with_the_open_room_first_and_unticked() {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         let mut dialog = dialog(&mut cx);
         dialog.state.current_room = Some("!r2:s".into());
         dialog.apply_rooms(&mut cx, rooms(3));
         let first = dialog.view.check_box(&mut cx, ids!(room_0));
-        assert!(first.active(&cx), "the open room is ticked");
+        assert!(!first.active(&cx), "the open room may have many members: the owner ticks it");
         assert_eq!(dialog.view.widget(&mut cx, ids!(room_0)).text(), "Room 2");
         assert!(!dialog.view.check_box(&mut cx, ids!(room_1)).active(&cx));
         assert!(dialog.view.widget(&mut cx, ids!(room_2)).visible() && !dialog.view.widget(&mut cx, ids!(room_3)).visible());
-        assert_eq!(dialog.view.label(&mut cx, ids!(rooms_hint)).text(), "");
-        // Ticking another row adds it to the rooms the new Agent is bound into.
+        assert_eq!(dialog.view.label(&mut cx, ids!(rooms_hint)).text(), "Members of a room you tick can @ it.");
+        assert!(ticked_rooms(&dialog.state.rooms).is_empty(), "nothing is bound unless ticked");
+        // Ticking rows adds them to the rooms the new Agent is bound into.
+        dialog.state.rooms[0].ticked = true;
         dialog.state.rooms[1].ticked = true;
         assert_eq!(ticked_rooms(&dialog.state.rooms), vec![("!r2:s".to_owned(), "Room 2".to_owned()), ("!r0:s".to_owned(), "Room 0".to_owned())]);
     }
 
     /// Every entry point sends the same `CreateAgentAction::Open`; with or
-    /// without an open room, the joined rooms reach the checklist.
+    /// without an open room, the joined rooms reach the checklist, the open
+    /// room first and nothing ticked.
     #[test]
-    fn rooms_load_from_every_entry_point_and_only_the_open_room_is_ticked() {
+    fn rooms_load_from_every_entry_point_with_the_open_room_first_and_none_ticked() {
         use crate::app::{AppStateAction, SelectedRoom};
         use crate::home::sidebar_action_menu::plus_menu;
         let mut cx = Cx::new(Box::new(|_, _| {}));
@@ -154,8 +159,9 @@ mod tests {
             dialog.handle_room_actions(&mut cx, &loaded);
             assert_eq!(dialog.state.rooms.len(), 3, "open room: {open:?}");
             assert!(dialog.view.widget(&mut cx, ids!(room_2)).visible());
-            let ticked: Vec<String> = ticked_rooms(&dialog.state.rooms).into_iter().map(|(id, _)| id).collect();
-            assert_eq!(ticked, open.iter().map(|r| r.room_id().to_string()).collect::<Vec<_>>());
+            assert!(ticked_rooms(&dialog.state.rooms).is_empty(), "open room: {open:?}");
+            let first = open.as_ref().map_or("!r0:s".to_owned(), |r| r.room_id().to_string());
+            assert_eq!(dialog.state.rooms[0].room_id, first);
             // A reply for an earlier opening is ignored.
             let stale = cx.capture_actions(|cx| cx.action(RoomsLoaded { request: dialog.request - 1, rooms: rooms(1) }));
             dialog.handle_room_actions(&mut cx, &stale);

@@ -2,7 +2,8 @@
 //!
 //! Two entry points share one bind path (`Service::invite_agent_to_room`,
 //! the same one the room's Add agent picker and `/invite` use):
-//! - the Create agent dialog's "Add to rooms" checklist (`create_agent`);
+//! - the Create agent dialog's "Add to rooms" checklist (`create_agent`),
+//!   nothing ticked until the owner ticks a room;
 //! - rooms the owner creates with New room, only when the owner ticks "Add my
 //!   newest Agent" (off by default): binding lets the room's members @ it.
 //!
@@ -68,16 +69,15 @@ pub struct RoomChoice {
     pub ticked: bool,
 }
 
-/// The checklist: the open room first and ticked, then the other rooms by
-/// name, at most `limit` rows. `rooms` are joined rooms that are neither DMs
-/// nor spaces, as `(room id, display name)`.
+/// The checklist: the open room first, then the other rooms by name, at most
+/// `limit` rows, none ticked. Binding lets the room's members @ the Agent (and
+/// makes a private Agent public), so even the open room, which may have many
+/// members, is the owner's explicit tick. `rooms` are joined rooms that are
+/// neither DMs nor spaces, as `(room id, display name)`.
 pub(crate) fn room_choices(mut rooms: Vec<(String, String)>, current: Option<&str>, limit: usize) -> Vec<RoomChoice> {
     rooms.sort_by_cached_key(|(id, name)| (Some(id.as_str()) != current, name.to_lowercase(), id.clone()));
     rooms.dedup_by(|a, b| a.0 == b.0);
-    rooms.into_iter().take(limit).map(|(room_id, name)| {
-        let ticked = Some(room_id.as_str()) == current;
-        RoomChoice { room_id, name, ticked }
-    }).collect()
+    rooms.into_iter().take(limit).map(|(room_id, name)| RoomChoice { room_id, name, ticked: false }).collect()
 }
 
 /// The ticked rooms, in checklist order.

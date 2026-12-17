@@ -3828,5 +3828,6 @@
   "Choose an Agent you own to bind to this Room. Adding it lets members of this Room @ it; it does not contribute its resources to a pool.": "选择一个你拥有的 Agent 绑定到此聊天室。加入后，此聊天室的成员都可以 @ 它；这不会把它的资源贡献到资源池。",
   "This Agent is private and could not be made available to this Room yet. Adding it lets members of this Room @ it; retry Add agent.": "这个 Agent 仍是私有的，暂时无法开放给此聊天室。加入后，此聊天室的成员都可以 @ 它；请重试“添加 Agent”。",
   "Add my newest Agent": "添加我最新的 Agent",
-  "Off by default: members of this room can @ it, and its replies use its budget.": "默认关闭：开启后此聊天室的成员可以 @ 它，它的回复会消耗它的预算。"
+  "Off by default: members of this room can @ it, and its replies use its budget.": "默认关闭：开启后此聊天室的成员可以 @ 它，它的回复会消耗它的预算。",
+  "Members of a room you tick can @ it.": "你勾选的聊天室的成员都可以 @ 它。"
 }

@@ -3828,5 +3828,6 @@
   "Choose an Agent you own to bind to this Room. Adding it lets members of this Room @ it; it does not contribute its resources to a pool.": "Choose an Agent you own to bind to this Room. Adding it lets members of this Room @ it; it does not contribute its resources to a pool.",
   "This Agent is private and could not be made available to this Room yet. Adding it lets members of this Room @ it; retry Add agent.": "This Agent is private and could not be made available to this Room yet. Adding it lets members of this Room @ it; retry Add agent.",
   "Add my newest Agent": "Add my newest Agent",
-  "Off by default: members of this room can @ it, and its replies use its budget.": "Off by default: members of this room can @ it, and its replies use its budget."
+  "Off by default: members of this room can @ it, and its replies use its budget.": "Off by default: members of this room can @ it, and its replies use its budget.",
+  "Members of a room you tick can @ it.": "Members of a room you tick can @ it."
 }
