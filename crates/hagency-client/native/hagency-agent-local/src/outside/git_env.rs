@@ -1,5 +1,8 @@
-//! Git configuration forced on the Claude runtime's commands (command-line
-//! level, so it beats `.git/config`): no repository hooks, no fsmonitor helper,
+//! Git configuration forced on the commands of a Claude process started while
+//! its Agent is in outside mode (command-line level, so it beats
+//! `.git/config`). An Agent that asks for every tool keeps its repository's
+//! hooks (pre-commit, commit-msg, Git LFS pre-push) for the commands its owner
+//! approves. Under the override: no repository hooks, no fsmonitor helper,
 //! no commit signing program, and no bare repository found by walking up from
 //! the working directory (`safe.bareRepository=explicit`): any folder holding
 //! `HEAD`, `objects/` and `refs/` is otherwise a repository whose `config`
@@ -25,9 +28,25 @@ pub const GIT_HELPERS_OFF_ENV: [(&str, &str); 9] = [
     ("GIT_CONFIG_VALUE_3", "explicit"),
 ];
 
+/// The git variables a Claude launch adds: the overrides for an Agent in
+/// outside mode (`git_helpers_off`), none for one that asks for every tool.
+pub fn claude_launch_env(git_helpers_off: bool) -> &'static [(&'static str, &'static str)] {
+    if git_helpers_off { &GIT_HELPERS_OFF_ENV } else { &[] }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{GIT_HELPERS_OFF_ENV, HOOKS_PATH_NULL};
+    use super::{GIT_HELPERS_OFF_ENV, HOOKS_PATH_NULL, claude_launch_env};
+
+    /// An Agent that asks for every tool keeps its repository's hooks (Git LFS
+    /// pre-push, commit-msg) for the commands its owner approves; only a
+    /// launch in outside mode switches them off.
+    #[test]
+    fn only_an_outside_mode_launch_turns_repository_hooks_off() {
+        assert!(claude_launch_env(false).is_empty(), "ask mode keeps hooks, fsmonitor and bare repositories");
+        assert_eq!(claude_launch_env(true), &GIT_HELPERS_OFF_ENV[..]);
+        assert!(claude_launch_env(true).contains(&("GIT_CONFIG_VALUE_0", HOOKS_PATH_NULL)));
+    }
 
     #[test]
     fn git_hooks_null_path_matches_platform() {

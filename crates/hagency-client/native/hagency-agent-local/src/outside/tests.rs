@@ -11,9 +11,10 @@ pub(super) fn proposal(tool: &str, arguments: Value, directory: &Path, risk: &st
         policy_revision: [1, 1, 1], expires: 1,
     }
 }
-/// A request of a turn working in `dir`, whose own directory is `dir` too.
+/// A request of a turn working in `dir`, whose own directory is `dir` too, in
+/// a Claude process started in outside mode (git helpers off).
 fn allowed(tool: &str, arguments: Value, dir: &Path) -> bool {
-    stays_in_workspace(&proposal(tool, arguments, dir, "high"), Some(dir))
+    stays_in_workspace(&proposal(tool, arguments, dir, "high"), Some(dir), true)
 }
 
 fn file_change(paths: &[Value]) -> Value {
@@ -30,11 +31,11 @@ fn codex_commands_ask_and_file_changes_must_name_only_inside_paths() {
     let root = dir.path().canonicalize().unwrap();
     let elsewhere = tempfile::tempdir().unwrap();
     assert!(!allowed("codex.command", json!({"command":"cargo test","cwd":root}), &root));
-    assert!(!stays_in_workspace(&proposal("codex.command", json!({"command":"cargo test"}), &root, "high"), None));
-    assert!(!stays_in_workspace(&proposal("codex.command", json!({}), &root, "permission_expansion"), Some(&root)));
+    assert!(!stays_in_workspace(&proposal("codex.command", json!({"command":"cargo test"}), &root, "high"), None, true));
+    assert!(!stays_in_workspace(&proposal("codex.command", json!({}), &root, "permission_expansion"), Some(&root), true));
     let inside = file_change(&[json!(root.join("src/lib.rs")), json!("notes.md")]);
     assert!(allowed("codex.file_change", inside.clone(), &root));
-    assert!(stays_in_workspace(&proposal("codex.file_change", inside, &root, "high"), None), "its directory is the turn's");
+    assert!(stays_in_workspace(&proposal("codex.file_change", inside, &root, "high"), None, true), "its directory is the turn's");
     for change in [
         file_change(&[json!(root.join("a.rs")), json!(elsewhere.path().join("b.rs"))]),
         file_change(&[json!(root.join(".git/config"))]),
@@ -74,6 +75,7 @@ fn a_symlink_cannot_lead_out_of_the_directory() {
 #[test]
 fn only_plain_read_only_shell_commands_are_allowed() {
     let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(".git")).unwrap();
     for line in ["ls -la", "git status", "git log --oneline", "rg todo src", "cat README.md", "gh issue view 4 --repo csheargm/hagency-demo-sandbox", "gh issue list", "gh pr view 7 --comments"] {
         assert!(allowed("claude.Bash", json!({"command":line}), dir.path()), "{line}");
     }
@@ -118,17 +120,17 @@ fn ledger_skips_the_question_only_in_outside_mode_and_only_inside_the_workspace(
     std::fs::create_dir(&elsewhere).unwrap();
     let mut own_folder = make("claude.Write", json!({"file_path":elsewhere.join(".zshrc")}));
     own_folder.canonical_directory = elsewhere.to_string_lossy().into();
-    assert_eq!(ledger.tool_disposition_in(&inside, &work, 11).unwrap(), ToolPolicy::AskOwner, "no mode saved: asks as before");
+    assert_eq!(ledger.tool_disposition_in(&inside, &work, true, 11).unwrap(), ToolPolicy::AskOwner, "no mode saved: asks as before");
     ledger.set_approval_mode(owner, "a", MODE_OUTSIDE).unwrap();
-    assert!(matches!(ledger.tool_disposition_in(&inside, &work, 11).unwrap(), ToolPolicy::AllowWithRules { .. }));
-    ledger.authorize_tool_in(&inside, &work, 11).unwrap();
+    assert!(matches!(ledger.tool_disposition_in(&inside, &work, true, 11).unwrap(), ToolPolicy::AllowWithRules { .. }));
+    ledger.authorize_tool_in(&inside, &work, true, 11).unwrap();
     assert_eq!(ledger.tool_disposition(&inside, 11).unwrap(), ToolPolicy::AskOwner, "without the turn's workspace the mode does not apply");
-    assert_eq!(ledger.tool_disposition_in(&outside, &work, 11).unwrap(), ToolPolicy::AskOwner);
-    assert!(ledger.authorize_tool_in(&outside, &work, 11).is_err(), "an outside change needs the owner's one-use approval");
-    assert_eq!(ledger.tool_disposition_in(&own_folder, &work, 11).unwrap(), ToolPolicy::AskOwner, "the request's own folder is not the workspace");
-    assert!(ledger.authorize_tool_in(&own_folder, &work, 11).is_err());
+    assert_eq!(ledger.tool_disposition_in(&outside, &work, true, 11).unwrap(), ToolPolicy::AskOwner);
+    assert!(ledger.authorize_tool_in(&outside, &work, true, 11).is_err(), "an outside change needs the owner's one-use approval");
+    assert_eq!(ledger.tool_disposition_in(&own_folder, &work, true, 11).unwrap(), ToolPolicy::AskOwner, "the request's own folder is not the workspace");
+    assert!(ledger.authorize_tool_in(&own_folder, &work, true, 11).is_err());
     ledger.set_approval_mode(owner, "a", MODE_ASK).unwrap();
-    assert_eq!(ledger.tool_disposition_in(&inside, &work, 11).unwrap(), ToolPolicy::AskOwner);
+    assert_eq!(ledger.tool_disposition_in(&inside, &work, true, 11).unwrap(), ToolPolicy::AskOwner);
     assert!(ledger.set_approval_mode(owner, "a", "trusted").is_err());
 }
 
@@ -228,6 +230,7 @@ fn compound_bypass_attempts_still_ask() {
 #[test]
 fn github_reads_run_without_a_card_and_writes_still_ask() {
     let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(".git")).unwrap();
     for line in [
         "gh pr view 20 --repo csheargm/hagency-demo-sandbox; gh pr diff 20 --repo csheargm/hagency-demo-sandbox",
         "gh pr checks 20 -R csheargm/hagency-demo-sandbox 2>&1",

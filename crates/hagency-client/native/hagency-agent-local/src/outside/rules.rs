@@ -1,8 +1,9 @@
 //! Which command shapes outside mode lets run, and which words of them name
 //! files (the caller path-checks those).
 //!
-//! Git: hooks and fsmonitor are switched off in the runtime's environment
-//! (`agent_env::GIT_HELPERS_OFF_ENV`); here every option that runs a helper or
+//! Git: hooks and fsmonitor are switched off in the environment of a Claude
+//! process started in outside mode (`git_env::GIT_HELPERS_OFF_ENV`; git writes
+//! ask in a process started without it); here every option that runs a helper or
 //! points git elsewhere (`-c`/`-C` before the subcommand, `--git-dir`,
 //! `--ext-diff`, `--textconv`, `--no-index`, ...) asks, and `git branch` may
 //! only list.
@@ -179,6 +180,11 @@ pub(super) fn mutates_tree(words: &[&str]) -> bool {
             | ["git", "switch", ..]
             | ["mkdir", ..]
     )
+}
+
+/// Any git command: it reads the configuration of the repository it finds.
+pub(super) fn is_git(words: &[&str]) -> bool {
+    words.first() == Some(&"git")
 }
 
 /// Git subcommands that mutate the repository's `.git` state or working tree;

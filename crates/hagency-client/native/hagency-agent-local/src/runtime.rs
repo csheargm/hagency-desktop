@@ -218,6 +218,9 @@ pub enum Session {
         scope: Option<Scope>,
         context: String,
         reusable: bool,
+        /// Started with `outside::git_env::GIT_HELPERS_OFF_ENV` (its Agent was
+        /// in outside mode at launch); otherwise git writes ask in outside mode.
+        git_helpers_off: bool,
     },
     Octos {
         wire: Box<Octos>,
@@ -273,14 +276,14 @@ pub struct OctosHostFiles {
 }
 
 pub async fn spawn(profile: &Profile, reference: &str) -> Result<Process> {
-    spawn_inner(profile, reference, None, None).await
+    spawn_inner(profile, reference, None, None, false).await
 }
 pub async fn spawn_with_guardian(
     profile: &Profile,
     reference: &str,
     guardian: Option<&Path>,
 ) -> Result<Process> {
-    spawn_inner(profile, reference, None, guardian).await
+    spawn_inner(profile, reference, None, guardian, false).await
 }
 fn context_profile(profile: &Profile, reference: &str) -> Result<String> {
     crate::hash(&(reference, &profile.model, &profile.effort, &profile.cwd)).map_err(Into::into)
@@ -314,7 +317,10 @@ pub async fn spawn_for_scope_with_guardian(
         )
         .optional()
         .map_err(crate::Error::from)?;
-    let mut process = spawn_inner(profile, reference, session.as_deref(), guardian).await?;
+    // Repository hooks are switched off only for an Agent in outside mode:
+    // an Agent that asks keeps them for the git commands its owner approves.
+    let git_helpers_off = crate::approval_mode(&ledger.db, &scope.agent)? == crate::outside::MODE_OUTSIDE;
+    let mut process = spawn_inner(profile, reference, session.as_deref(), guardian, git_helpers_off).await?;
     if let (Some(saved), Session::Claude { wire, .. }) = (session.as_deref(), &mut process.session)
     {
         wire.enable_native_completion()
@@ -341,7 +347,7 @@ pub async fn spawn_for_scope_with_guardian(
                 }
                 retire_saved_session(ledger, scope, &context, &profile_key, saved)?;
                 claude::resume_failures::clear(&counted);
-                process = spawn_inner(profile, reference, None, guardian).await?;
+                process = spawn_inner(profile, reference, None, guardian, git_helpers_off).await?;
                 process.discarded_session = Some(SESSION_DISCARDED_MISSING);
             }
             // A timeout, a refusal, an exit or an unexpected frame before the
@@ -358,7 +364,7 @@ pub async fn spawn_for_scope_with_guardian(
                 // The saved row is retired only once a fresh process has
                 // initialized. If that fails too, the row and the count stay
                 // and the next message tries again.
-                let mut fresh = spawn_inner(profile, reference, None, guardian).await?;
+                let mut fresh = spawn_inner(profile, reference, None, guardian, git_helpers_off).await?;
                 let retired = match fresh.session.initialize().await {
                     Ok(()) => retire_saved_session(ledger, scope, &context, &profile_key, saved),
                     Err(error) => Err(error),
@@ -402,6 +408,7 @@ async fn spawn_inner(
     reference: &str,
     resume: Option<&str>,
     guardian: Option<&Path>,
+    git_helpers_off: bool,
 ) -> Result<Process> {
     validate(profile, reference)?;
     let kind = kind(reference);
@@ -436,7 +443,7 @@ async fn spawn_inner(
     match kind {
         Kind::Claude => {
             // TODO(R4): split the launch environment out of runtime.rs.
-            command.envs(crate::outside::git_env::GIT_HELPERS_OFF_ENV);
+            command.envs(crate::outside::git_env::claude_launch_env(git_helpers_off).iter().copied());
             // Each Bash command starts in the working directory, as the outside
             // classifier reads its relative paths; a `cd` does not carry over.
             command.env("CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR", "1");
@@ -571,6 +578,7 @@ async fn spawn_inner(
             scope: None,
             context: context_profile(profile, reference)?,
             reusable: false,
+            git_helpers_off,
         },
         Kind::Octos => Session::Octos {
             wire: Box::new(
@@ -1187,11 +1195,13 @@ impl Session {
                 wire,
                 profile,
                 context,
+                git_helpers_off,
                 ..
             } => {
                 run_claude(
                     wire,
                     profile,
+                    *git_helpers_off,
                     charge.ledger,
                     owner,
                     scope,
@@ -2015,14 +2025,15 @@ async fn permission(
     workspace: &Path,
     queue: &ApprovalQueue,
 ) -> claude_turn::ToolAnswer {
-    permission_within(ledger, owner, scope, dispatch, tool, arguments, cwd, workspace, queue, 280, false)
+    permission_within(ledger, owner, scope, dispatch, tool, arguments, cwd, workspace, false, queue, 280, false)
         .await
 }
 /// The owner's policy for one tool request, asking the owner when the policy
 /// says so and waiting at most `wait_secs` for the answer. `cwd` is where the
 /// request points (shown to the owner, matched by saved rules); `workspace`
 /// is the turn's own working directory, the only boundary of the "ask only
-/// for outside changes" mode.
+/// for outside changes" mode; `git_helpers_off` says whether the turn's Claude
+/// process runs with the repository hooks off (see `Session::Claude`).
 #[allow(clippy::too_many_arguments)]
 async fn permission_within(
     ledger: &mut Ledger,
@@ -2033,6 +2044,7 @@ async fn permission_within(
     arguments: Value,
     cwd: &Path,
     workspace: &Path,
+    git_helpers_off: bool,
     queue: &ApprovalQueue,
     wait_secs: u64,
     // Saved rules and full trust do not answer for this request: where they
@@ -2055,13 +2067,13 @@ async fn permission_within(
         policy_revision: versions.map(|v| v.revision),
         expires: now() + wait_secs as i64,
     };
-    let disposition = match ledger.tool_disposition_in(&proposal, workspace, now()) {
+    let disposition = match ledger.tool_disposition_in(&proposal, workspace, git_helpers_off, now()) {
         Ok(ToolPolicy::AllowWithRules { .. }) if ask_where_allowed => Ok(ToolPolicy::AskOwner),
         other => other,
     };
     match disposition {
         Ok(ToolPolicy::AllowWithRules { .. }) => {
-            ToolAnswer::allowed(ledger.authorize_tool_in(&proposal, workspace, now()).is_ok())
+            ToolAnswer::allowed(ledger.authorize_tool_in(&proposal, workspace, git_helpers_off, now()).is_ok())
         }
         Ok(ToolPolicy::AskOwner) => {
             let (pending, decision) = codex::pending_approval(proposal.clone());
@@ -2108,6 +2120,8 @@ struct PersonalClaudeHost<'a> {
     self_started: bool,
     /// The turn's working directory: the boundary of outside mode.
     workspace: &'a Path,
+    /// The process runs with the repository hooks off (`Session::Claude`).
+    git_helpers_off: bool,
     /// The turn holds a message of a peer session (`outside_input`).
     outside: bool,
 }
@@ -2198,6 +2212,7 @@ impl claude_turn::Host for PersonalClaudeHost<'_> {
             arguments,
             directory,
             self.workspace,
+            self.git_helpers_off,
             self.queue,
             280,
             self.outside,
@@ -2233,6 +2248,7 @@ impl claude_turn::Capture for PersonalClaudeCapture {
 async fn run_claude(
     wire: &mut Claude,
     profile: &Profile,
+    git_helpers_off: bool,
     ledger: &mut Ledger,
     owner: &str,
     scope: &Scope,
@@ -2255,6 +2271,7 @@ async fn run_claude(
         self_started: input.is_none(),
         outside: false,
         workspace: &profile.cwd,
+        git_helpers_off,
     };
     claude_turn::run(
         wire,
@@ -3203,7 +3220,7 @@ mod tests {
             let directory = approval_directory(&work, &input);
             assert!(!directory.starts_with(&work), "{tool}: {directory:?}");
             let answer = permission_within(
-                &mut ledger, owner, &scope, "d", tool.into(), input, &directory, &work, &queue, 30, false,
+                &mut ledger, owner, &scope, "d", tool.into(), input, &directory, &work, false, &queue, 30, false,
             )
             .await;
             assert!(answer == claude_turn::ToolAnswer::Deny, "{tool} must reach the owner");
@@ -3211,7 +3228,7 @@ mod tests {
         let input = json!({"file_path": work.join("notes.md"), "content": "x"});
         let directory = approval_directory(&work, &input);
         let answer = permission_within(
-            &mut ledger, owner, &scope, "d", "claude.Write".into(), input, &directory, &work, &queue, 30, false,
+            &mut ledger, owner, &scope, "d", "claude.Write".into(), input, &directory, &work, false, &queue, 30, false,
         )
         .await;
         assert!(answer == claude_turn::ToolAnswer::Allow, "a write in the working directory needs no question");

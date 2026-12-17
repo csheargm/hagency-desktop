@@ -40,7 +40,13 @@ pub(crate) fn ensure_schema(db: &rusqlite::Connection) -> rusqlite::Result<()> {
 /// turn's working directory, canonical). Without a workspace only a Codex file
 /// change can qualify: its request carries no directory of its own (the
 /// parser refuses one), so its directory is the turn's.
-pub(crate) fn stays_in_workspace(proposal: &ToolProposal, workspace: Option<&Path>) -> bool {
+///
+/// `git_helpers_off` says whether the Claude process of this turn was started
+/// with [`git_env::GIT_HELPERS_OFF_ENV`] (it is only for an Agent in outside
+/// mode at launch). Without it a git write would run the repository's hooks,
+/// which may be workspace files the Agent wrote (`.husky/pre-commit`), so git
+/// writes ask.
+pub(crate) fn stays_in_workspace(proposal: &ToolProposal, workspace: Option<&Path>, git_helpers_off: bool) -> bool {
     if proposal.risk == "permission_expansion" {
         return false;
     }
@@ -63,7 +69,7 @@ pub(crate) fn stays_in_workspace(proposal: &ToolProposal, workspace: Option<&Pat
         "claude.Grep" => optional("path") && optional("file_path"),
         "claude.Write" | "claude.Edit" | "claude.MultiEdit" => writable_in(args.get("file_path"), root),
         "claude.NotebookEdit" => writable_in(args.get("notebook_path"), root),
-        "claude.Bash" => args["command"].as_str().is_some_and(|line| read_only_shell(line, root)),
+        "claude.Bash" => args["command"].as_str().is_some_and(|line| read_only_shell(line, root, git_helpers_off)),
         _ => false,
     }
 }
@@ -89,24 +95,32 @@ fn codex_changes_in(args: &Value, root: &Path) -> bool {
 
 /// A `claude.Glob` pattern that cannot leave its search directory: in every
 /// `{a,b}` expansion, not absolute (`/x`, `\\x`, `C:x`), not from a home
-/// (`~`), and with no `..` part. A pattern with unbalanced braces or more
-/// than [`GLOB_EXPANSIONS`] expansions asks.
+/// (`~`), and with no `..` anywhere (a glob engine's own range syntax could
+/// make one from parts this reader does not expand). A pattern longer than
+/// [`GLOB_PATTERN_BYTES`], with unbalanced braces, more than
+/// [`GLOB_BRACE_DEPTH`] brace levels or more than [`GLOB_EXPANSIONS`]
+/// expansions asks.
 fn relative_pattern(value: &Value) -> bool {
     let mut expansions = Vec::new();
-    value.as_str().is_some_and(|pattern| expand_braces(pattern, &mut expansions))
+    value
+        .as_str()
+        .is_some_and(|pattern| pattern.len() <= GLOB_PATTERN_BYTES && expand_braces(pattern, &mut expansions, 0))
         && expansions.iter().all(|pattern| {
-            !pattern.contains(':')
-                && !pattern.starts_with(['/', '\\', '~'])
-                && !pattern.split(['/', '\\']).any(|part| part == "..")
+            !pattern.contains(':') && !pattern.starts_with(['/', '\\', '~']) && !pattern.contains("..")
         })
 }
 
 const GLOB_EXPANSIONS: usize = 64;
+/// Longest Glob pattern read; the expansion copies it once per level.
+const GLOB_PATTERN_BYTES: usize = 1024;
+/// Brace groups expanded one inside or after another; each is one recursion.
+const GLOB_BRACE_DEPTH: usize = 8;
 
 /// Push every brace expansion of `pattern` (`.{.,}/x` gives `../x` and
-/// `./x`) to `out`; false when the braces do not balance or there are too
-/// many expansions to check.
-fn expand_braces(pattern: &str, out: &mut Vec<String>) -> bool {
+/// `./x`) to `out`; false when the braces do not balance, nest or follow one
+/// another more than [`GLOB_BRACE_DEPTH`] deep, or there are too many
+/// expansions to check.
+fn expand_braces(pattern: &str, out: &mut Vec<String>, level: usize) -> bool {
     if out.len() >= GLOB_EXPANSIONS {
         return false;
     }
@@ -114,6 +128,9 @@ fn expand_braces(pattern: &str, out: &mut Vec<String>) -> bool {
         out.push(pattern.to_owned());
         return true;
     };
+    if level >= GLOB_BRACE_DEPTH {
+        return false;
+    }
     let mut depth = 0usize;
     let mut cuts = Vec::new();
     let mut close = None;
@@ -137,7 +154,7 @@ fn expand_braces(pattern: &str, out: &mut Vec<String>) -> bool {
     cuts.into_iter().chain([close]).all(|end| {
         let alternative = &pattern[start..end];
         start = end + 1;
-        expand_braces(&format!("{head}{alternative}{tail}"), out)
+        expand_braces(&format!("{head}{alternative}{tail}"), out, level + 1)
     })
 }
 
@@ -230,8 +247,10 @@ fn resolves_within(path: &str, base: &Path, root: &Path) -> bool {
 /// directory the line may be in (a failed `cd` leaves the earlier one).
 /// Segments that create or rewrite directories/symlinks cannot be followed by
 /// path-reading or directory-changing segments in the same line, `gh repo clone`
-/// cannot be chained at all, and git writes require a `.git` owned inside `root`.
-fn read_only_shell(line: &str, root: &Path) -> bool {
+/// cannot be chained at all, and every git command requires a `.git` owned
+/// inside `root` and no git directory of another name around it
+/// ([`git_dir_is_own`]). Git writes also need the turn's git helpers off.
+fn read_only_shell(line: &str, root: &Path, git_helpers_off: bool) -> bool {
     let Some(parsed) = shell::parse(line) else { return false };
     let mut dirs = vec![root.to_path_buf()];
     let mut mutated_tree = false;
@@ -260,8 +279,8 @@ fn read_only_shell(line: &str, root: &Path) -> bool {
                     && (!rules::mutates_tree(&words)
                         || rules::paths(&words).all(|w| !names_protected_from(w, &dirs, root)))
                     && (!rules::is_gh_clone(&words) || rules::paths(&words).all(|w| !is_root(w, root)))
-                    && (!rules::is_git_write(&words)
-                        || dirs.iter().all(|d| git_repo_within(d, root)))
+                    && (!rules::is_git(&words) || dirs.iter().all(|d| git_dir_is_own(d, root)))
+                    && (!rules::is_git_write(&words) || git_helpers_off)
             }
         };
         if ok && rules::mutates_tree(&words) {
@@ -313,6 +332,22 @@ fn git_repo_within(dir: &Path, root: &Path) -> bool {
         let Some(parent) = current.parent() else { return false };
         current = parent;
     }
+}
+
+/// Where a git command run in `dir` finds the repository the workspace owns:
+/// a `.git` in `dir` or an ancestor inside `root` that resolves inside `root`
+/// ([`git_repo_within`]), so git never walks up to a repository outside the
+/// workspace; and no folder from `dir` up to `root` is a git directory under
+/// another name. Git before 2.38 ignores `safe.bareRepository` and would take
+/// such a folder (a cloned repository may carry one, with a `diff.external` or
+/// textconv in its `config`) as the repository.
+fn git_dir_is_own(dir: &Path, root: &Path) -> bool {
+    let (Ok(top), Ok(real)) = (std::fs::canonicalize(root), std::fs::canonicalize(dir)) else { return false };
+    git_repo_within(dir, root)
+        && !real
+            .ancestors()
+            .take_while(|folder| folder.starts_with(&top))
+            .any(|folder| folder.file_name().is_none_or(|name| name != ".git") && looks_like_git_dir(folder))
 }
 
 fn inside_all(path: &str, dirs: &[PathBuf], root: &Path) -> bool {

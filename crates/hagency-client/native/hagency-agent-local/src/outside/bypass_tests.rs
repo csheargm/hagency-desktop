@@ -5,7 +5,7 @@ use serde_json::json;
 fn allowed(tool: &str, arguments: Value, dir: &Path) -> bool {
     let mut p = tests::proposal(tool, arguments, dir, "high");
     p.risk = "high".into();
-    stays_in_workspace(&p, Some(dir))
+    stays_in_workspace(&p, Some(dir), true)
 }
 
 #[test]
@@ -48,6 +48,7 @@ fn git_helpers_and_relocation_options_ask() {
 #[test]
 fn git_branch_may_only_list() {
     let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(".git")).unwrap();
     for line in ["git branch", "git branch -a", "git branch -r", "git branch -vv", "git branch --list", "git branch --show-current"] {
         assert!(allowed("claude.Bash", json!({"command":line}), dir.path()), "{line}");
     }
@@ -60,6 +61,7 @@ fn git_branch_may_only_list() {
 #[test]
 fn option_values_that_are_paths_are_checked() {
     let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(".git")).unwrap();
     for line in [
         "rg --ignore-file=/etc/passwd x .", "grep --exclude-from=/etc/passwd x .", "grep -r --file=/etc/passwd .", "grep -f /etc/passwd .",
         "grep -f/etc/passwd .", "rg -f ../secret x", "rg --ignore-file ../x y", "grep --include=../../x y .", "rg --ignore-file=~/x y",
@@ -122,10 +124,12 @@ fn git_writes_refuse_outer_repository_and_external_worktree_gitdir() {
     let workspace = outer.path().join("workspace");
     std::fs::create_dir(&workspace).unwrap();
 
-    // Workspace is a subdirectory of an outer git repo: reads stay allowed,
-    // writes must ask so they cannot mutate the parent `.git`.
-    assert!(allowed("claude.Bash", json!({"command": "git status"}), &workspace));
+    // Workspace is a subdirectory of an outer git repo: git would read the
+    // parent's history and configuration, outside the workspace, and writes
+    // would mutate the parent `.git`; both ask.
     for line in [
+        "git status",
+        "git log -p",
         "git add README.md",
         "git commit -am 'escape'",
         "git commit -m 'escape'",
@@ -290,6 +294,7 @@ fn gh_repo_clone_into_the_workspace_itself_or_an_option_word_asks() {
 #[test]
 fn git_diff_no_index_asks() {
     let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(".git")).unwrap();
     std::fs::create_dir_all(dir.path().join("evil/objects")).unwrap();
     for line in ["git diff --no-index a b", "cd evil && git diff --no-index HEAD config", "git diff --no-index=x a b"] {
         assert!(!allowed("claude.Bash", json!({"command": line}), dir.path()), "{line}");
@@ -302,6 +307,7 @@ fn git_diff_no_index_asks() {
 #[test]
 fn program_options_and_attached_file_values_ask() {
     let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(".git")).unwrap();
     std::fs::create_dir(dir.path().join("d")).unwrap();
     for line in [
         "rg --hostname-bin=d/evil --hyperlink-format=default --color=always x d", "rg --hostname-bin d/evil x d", "rg --hostname-b=d/evil x d",
@@ -472,10 +478,82 @@ fn glob_brace_expansions_must_stay_in_their_directory() {
 #[test]
 fn git_subcommand_file_values_must_not_be_attached() {
     let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(".git")).unwrap();
     for line in ["git blame -Slink README.md", "git ls-files -Xlink"] {
         assert!(!allowed("claude.Bash", json!({"command": line}), dir.path()), "{line}");
     }
     for line in ["git log -Sneedle", "git blame -S revs.txt README.md", "git ls-files -X excludes.txt"] {
         assert!(allowed("claude.Bash", json!({"command": line}), dir.path()), "{line}");
     }
+}
+
+/// Git before 2.38 ignores `safe.bareRepository`: from inside a folder shaped
+/// as a git directory (a cloned repository may carry one, with a
+/// `diff.external` or textconv in its `config`), `git diff` and `git log -p`
+/// run that configuration. Every git command there asks; the workspace's own
+/// repository stays readable.
+#[test]
+fn git_commands_inside_a_git_directory_of_another_name_ask() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(".git")).unwrap();
+    let evil = dir.path().join("clone/payload");
+    std::fs::create_dir_all(evil.join("objects")).unwrap();
+    std::fs::create_dir_all(evil.join("refs/heads")).unwrap();
+    std::fs::write(evil.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::write(evil.join("config"), "[diff]\n\texternal = ../../run.sh\n").unwrap();
+    for line in [
+        "cd clone/payload && git diff HEAD~1 HEAD",
+        "cd clone/payload && git log -p",
+        "cd clone/payload/refs && git show HEAD",
+        "cd clone/payload; git status",
+    ] {
+        assert!(!allowed("claude.Bash", json!({"command": line}), dir.path()), "{line}");
+    }
+    for line in ["git log -p", "cd clone && git status", "cat clone/payload/HEAD"] {
+        assert!(allowed("claude.Bash", json!({"command": line}), dir.path()), "{line}");
+    }
+}
+
+/// Without a repository owned inside the workspace, git would walk up to one
+/// outside it: reads and writes alike ask.
+#[test]
+fn git_commands_without_a_repository_in_the_workspace_ask() {
+    let dir = tempfile::tempdir().unwrap();
+    for line in ["git status", "git log --oneline", "git branch", "git add a.txt"] {
+        assert!(!allowed("claude.Bash", json!({"command": line}), dir.path()), "{line}");
+    }
+}
+
+/// A Claude process started while its Agent asked for every tool runs with
+/// the repository's hooks (`.husky/pre-commit` is a workspace file the Agent
+/// may write): in outside mode its git writes ask, its git reads do not.
+#[test]
+fn git_writes_ask_in_a_process_started_with_repository_hooks_on() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(".git")).unwrap();
+    let hooks_on = |line: &str| {
+        let p = tests::proposal("claude.Bash", json!({"command": line}), dir.path(), "high");
+        stays_in_workspace(&p, Some(dir.path()), false)
+    };
+    for line in ["git commit -m x", "git add a.txt", "git checkout -b fix/x", "git switch -c fix/x", "git status && git commit -m x"] {
+        assert!(!hooks_on(line), "{line}");
+        assert!(allowed("claude.Bash", json!({"command": line}), dir.path()), "{line} with the helpers off");
+    }
+    for line in ["git status", "git log --oneline", "git diff --stat", "ls"] {
+        assert!(hooks_on(line), "{line}");
+    }
+}
+
+/// Long or deeply nested Glob patterns ask instead of being expanded, and a
+/// `..` anywhere asks (a glob engine's own ranges could build one).
+#[test]
+fn glob_patterns_that_are_too_long_too_deep_or_hold_dots_ask() {
+    let dir = tempfile::tempdir().unwrap();
+    let deep = |levels: usize| format!("{}a{}", "{".repeat(levels), "}".repeat(levels));
+    let long = format!("{}.rs", "a".repeat(1100));
+    let (nine, huge) = (deep(9), deep(20_000));
+    for pattern in [nine.as_str(), huge.as_str(), long.as_str(), "a..b/*", "{a..c}/x", "src/..x/*"] {
+        assert!(!allowed("claude.Glob", json!({"pattern": pattern}), dir.path()), "{pattern:.40}");
+    }
+    assert!(allowed("claude.Glob", json!({"pattern": deep(8)}), dir.path()));
 }
