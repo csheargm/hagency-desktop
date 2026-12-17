@@ -51,8 +51,12 @@ pub fn shows_in_side(is_desktop: bool, side_host: bool) -> bool {
 /// Asks for `info` in the right-hand region. Returns `false` when there is
 /// none (mobile, or no side host): the caller then shows its own pane.
 pub fn open_in_side(cx: &mut Cx, info: UserProfilePaneInfo) -> bool {
+    open_with_host(cx, info, SIDE_HOST.load(Ordering::Acquire))
+}
+
+fn open_with_host(cx: &mut Cx, info: UserProfilePaneInfo, side_host: bool) -> bool {
     let desktop = crate::home::home_screen::effective_is_desktop(cx);
-    if !shows_in_side(desktop, SIDE_HOST.load(Ordering::Acquire)) {
+    if !shows_in_side(desktop, side_host) {
         return false;
     }
     cx.action(ShowProfileInSide(info));
@@ -86,6 +90,33 @@ mod tests {
         assert!(!shows_in_side(true, false), "no dock: the sliding pane must show it");
         assert!(!shows_in_side(false, true), "mobile keeps its own pane");
         assert!(shows_in_side(true, true));
+    }
+
+    #[test]
+    fn phones_and_embedded_panes_keep_the_sliding_pane() {
+        use matrix_sdk::ruma::{OwnedRoomId, OwnedUserId};
+        use crate::{profile::user_profile::{UserProfile, UserProfileAndRoomId}, shared::avatar::AvatarState};
+        use crate::home::home_screen::set_effective_is_desktop_for_test;
+        let info = || UserProfilePaneInfo {
+            profile_and_room_id: UserProfileAndRoomId {
+                user_profile: UserProfile { user_id: OwnedUserId::try_from("@ann:s").unwrap(), username: None, avatar_state: AvatarState::Unknown },
+                room_id: OwnedRoomId::try_from("!room:s").unwrap(),
+            },
+            room_name: "Room".into(),
+            room_member: None,
+        };
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let open = |cx: &mut Cx, desktop: bool, host: bool| {
+            set_effective_is_desktop_for_test(cx, Some(desktop));
+            let mut opened = false;
+            let actions = cx.capture_actions(|cx| opened = open_with_host(cx, info(), host));
+            let sent = actions.iter().any(|a| a.downcast_ref::<ShowProfileInSide>().is_some());
+            (opened, sent)
+        };
+        assert_eq!(open(&mut cx, false, true), (false, false), "a phone shows its own sliding pane");
+        assert_eq!(open(&mut cx, true, false), (false, false), "an embedded pane without a dock keeps its pane");
+        assert_eq!(open(&mut cx, true, true), (true, true), "a docking desktop opens the Profile tab");
+        set_effective_is_desktop_for_test(&mut cx, None);
     }
 
     #[test]
