@@ -28,9 +28,13 @@ pub fn project_to_register(projects: &Value) -> Option<(String, String)> {
 
 /// Looks up the Room's Agent context; when the Room is not yet registered,
 /// links it under the owner's first Project Space, adopts it, and looks again.
-/// A failed adoption removes the link again only when this call created it,
-/// so a refused Room does not stay listed, and a link the owner made earlier
-/// is never deleted. Every other lookup error is returned unchanged.
+/// A failed adoption removes the link again only when this call created it
+/// and a second lookup still finds the Room unregistered, so a refused Room
+/// does not stay listed, a link the owner made earlier is never deleted, and
+/// an adoption whose reply was lost (a timeout after the server committed it)
+/// keeps its link: if the Room is listed now it is returned, and if the second
+/// lookup fails too the outcome is unknown and the link stays. Every other
+/// lookup error is returned unchanged.
 /// The closures keep the order testable without a Matrix client or a server;
 /// `link(space, add)` adds or removes the child link and returns whether it
 /// changed anything (an add of an existing link changes nothing).
@@ -52,6 +56,11 @@ where
     let created = link(space.clone(), true).await?;
     if let Err(error) = adopt(Command::AdoptRoom { project_id, room_id: room.to_owned() }).await {
         if !created { return Err(error); }
+        match lookup().await {
+            Ok(listed) => return Ok(listed),
+            Err(again) if again == REGISTRATION_REQUIRED => {}
+            Err(_) => return Err(error),
+        }
         // Best effort: the adoption error is what the owner must see; a link
         // that cannot be removed is only an extra entry in their own Space.
         if let Err(unlink) = link(space, false).await {
@@ -200,5 +209,24 @@ mod tests {
         ).await;
         assert_eq!(result.unwrap_err(), "agent_creation_denied");
         assert_eq!(*calls.borrow(), vec!["link !ben:localhost:8452".to_owned()], "no unlink of a pre-existing link");
+    }
+
+    /// Review fix: an adoption the server committed whose reply was lost (a
+    /// timeout) keeps the new link and lists the Room; one whose outcome stays
+    /// unknown keeps the link and reports the adoption error.
+    #[tokio::test]
+    async fn an_adoption_with_an_unknown_outcome_keeps_the_link() {
+        for (after, listed) in [(Ok(json!({"roomId":ROOM,"agents":[]})), true), (Err("owner_daemon_unavailable".to_owned()), false)] {
+            let calls = RefCell::new(Vec::new());
+            let adopted = RefCell::new(false);
+            let result = context_registering(ROOM,
+                || { let after = if *adopted.borrow() { after.clone() } else { Err(REGISTRATION_REQUIRED.to_owned()) }; async move { after } },
+                || async { Ok(projects()) },
+                |space, add| { calls.borrow_mut().push(format!("{} {space}", if add { "link" } else { "unlink" })); async { Ok(true) } },
+                |_| { *adopted.borrow_mut() = true; async { Err("native_request_timeout".to_owned()) } },
+            ).await;
+            if listed { assert_eq!(result.unwrap()["roomId"], ROOM); } else { assert_eq!(result.unwrap_err(), "native_request_timeout"); }
+            assert_eq!(*calls.borrow(), vec!["link !ben:localhost:8452".to_owned()], "no unlink when the adoption may have landed");
+        }
     }
 }
