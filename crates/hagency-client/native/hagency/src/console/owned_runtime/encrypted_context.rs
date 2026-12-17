@@ -124,6 +124,7 @@ async fn collect<S: RecentSource>(
     }
     let mut context = select(scope, &Window { records: &records, trigger: &d.event_id, thread, complete });
     name_senders(source, &d.room_id, &mut context.messages).await;
+    render::fit_rendered(&mut context);
     Ok(context)
 }
 

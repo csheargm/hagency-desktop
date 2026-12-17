@@ -229,3 +229,51 @@ async fn prepend_encrypted_context_gates_on_encryption_and_input_budget() {
     .await;
     assert_eq!(skipped, oversized);
 }
+
+fn quoted(id: &str, name: Option<&str>, body: &str) -> RecentMessage {
+    RecentMessage {
+        event_id: id.into(),
+        sender: "@ben2:localhost:8452".into(),
+        sender_display_name: name.map(str::to_owned),
+        body: body.into(),
+        origin_server_ts: 1_762_970_580_000,
+        edited: false,
+    }
+}
+
+/// A member chooses their own display name: only its first 64 characters are
+/// quoted, on one line.
+#[test]
+fn a_long_display_name_is_cut_to_one_short_line() {
+    let name = format!("Ben\n{}", "x".repeat(500));
+    let context = RecentContext {
+        scope: "room",
+        messages: vec![quoted("$a", Some(&name), "see the report")],
+        ..Default::default()
+    };
+    let text = preamble(&context);
+    let line = text.lines().last().unwrap();
+    assert!(line.contains("Ben ") && line.contains("…") && line.ends_with("(@ben2:localhost:8452): see the report"), "{line}");
+    assert!(!line.contains(&"x".repeat(61)), "{line}");
+}
+
+/// The budget holds for the lines as rendered: names, timestamps and the
+/// indent of every continuation line count, and the newest messages stay.
+#[test]
+fn the_rendered_lines_fit_the_byte_budget_newest_kept() {
+    let body = "x\n".repeat(900);
+    let mut context = RecentContext {
+        scope: "room",
+        messages: (0..10).map(|i| quoted(&format!("${i}"), Some(&"N".repeat(64)), &body)).collect(),
+        ..Default::default()
+    };
+    render::fit_rendered(&mut context);
+    assert!(context.omitted_older && !context.messages.is_empty() && context.messages.len() < 10);
+    assert_eq!(context.messages.last().unwrap().event_id, "$9", "the newest message stays");
+    let text = preamble(&context);
+    let quoted_bytes: usize = text.lines().skip_while(|l| !l.starts_with('[')).map(|l| l.len() + 1).sum();
+    assert!(quoted_bytes <= MAX_ENCRYPTED_CONTEXT_BYTES, "{quoted_bytes}");
+    let mut small = RecentContext { scope: "room", messages: vec![quoted("$s", None, "hi")], ..Default::default() };
+    render::fit_rendered(&mut small);
+    assert!(!small.omitted_older && small.messages.len() == 1);
+}
