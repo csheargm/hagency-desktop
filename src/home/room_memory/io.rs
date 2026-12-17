@@ -7,7 +7,7 @@ use hagency::room_memory::{self, Entry, MEMORY_STATE_TYPE, PowerLevels, Storage}
 use hagency::room_memory_timeline::{ScanKind, ScanPage, ScanState, ScanStep, TimelineScan, SCAN_PAGE_EVENTS, reduce_timeline};
 use matrix_sdk::{
     Client,
-    deserialized_responses::{DeviceLinkProblem, TimelineEvent, TimelineEventKind, VerificationLevel, VerificationState},
+    deserialized_responses::{DeviceLinkProblem, EncryptionInfo, TimelineEvent, TimelineEventKind, VerificationLevel, VerificationState},
     room::{MessagesOptions, Room},
     ruma::{OwnedRoomId, RoomId, UserId, events::room::power_levels::UserPowerLevel},
 };
@@ -26,6 +26,8 @@ pub struct Loaded {
     pub unreadable: usize,
     pub truncated: bool,
     pub ignored: usize,
+    /// Ids deleted from memory: Accept on an old card must not revive them.
+    pub retired: std::collections::BTreeSet<String>,
     /// Names for authors and acceptors (display, never raw ids).
     pub people: super::people::People,
 }
@@ -54,13 +56,15 @@ pub async fn load(client: &Client, room_id: &RoomId) -> Result<Loaded, String> {
     let (room, storage) = open(client, room_id).await?;
     let mut loaded = Loaded {
         room_id: room_id.to_owned(), me, storage, entries: Vec::new(), levels: PowerLevels::default(),
-        unreadable: 0, truncated: false, ignored: 0, people: Default::default(),
+        unreadable: 0, truncated: false, ignored: 0, retired: Default::default(), people: Default::default(),
     };
     match storage {
         Storage::State => {
             // From the server: the sync store does not hold custom state types.
             let events = super::server_state::events_of_type(client, room_id, MEMORY_STATE_TYPE).await?;
             loaded.entries = room_memory::reduce(&events);
+            // Current state holds one event per id; an empty one is a deleted entry.
+            loaded.retired = super::model::retired(events.iter().filter_map(|e| e["state_key"].as_str()), &loaded.entries);
             loaded.people.accepted_by = super::people::acceptors(&events);
             loaded.levels = levels(&room, std::iter::once(loaded.me.clone())).await?;
         }
@@ -70,6 +74,11 @@ pub async fn load(client: &Client, room_id: &RoomId) -> Result<Loaded, String> {
             loaded.levels = levels(&room, senders).await?;
             let view = reduce_timeline(&scan, &loaded.levels);
             (loaded.entries, loaded.unreadable, loaded.truncated, loaded.ignored) = (view.entries, view.unreadable, view.truncated, view.ignored);
+            // Revisions by members who may write; an id among them that is not live was deleted.
+            let written = scan.events.iter()
+                .filter(|e| e["sender"].as_str().is_some_and(|sender| loaded.levels.can_write(sender)))
+                .filter_map(|e| e["content"]["id"].as_str());
+            loaded.retired = super::model::retired(written, &loaded.entries);
         }
     }
     loaded.people.names = names(&room, &loaded).await;
@@ -146,19 +155,32 @@ fn untrusted(event: &TimelineEvent, raw: &Value) -> bool {
     match &event.kind {
         TimelineEventKind::UnableToDecrypt { .. } => true,
         TimelineEventKind::PlainText { .. } => false,
-        TimelineEventKind::Decrypted(d) => {
-            d.encryption_info.sender.as_str() != raw["sender"].as_str().unwrap_or_default()
-                || match &d.encryption_info.verification_state {
-                    VerificationState::Verified => false,
-                    VerificationState::Unverified(level) => matches!(
-                        level,
-                        VerificationLevel::None(DeviceLinkProblem::MissingDevice | DeviceLinkProblem::InsecureSource)
-                            | VerificationLevel::UnsignedDevice
-                            | VerificationLevel::MismatchedSender
-                            | VerificationLevel::VerificationViolation
-                    ),
-                }
+        TimelineEventKind::Decrypted(d) => untrusted_sender(&d.encryption_info, raw["sender"].as_str().unwrap_or_default()),
+    }
+}
+/// [`untrusted`] for a decrypted event's encryption information.
+pub(super) fn untrusted_sender(info: &EncryptionInfo, sender: &str) -> bool {
+    info.sender.as_str() != sender
+        || match &info.verification_state {
+            VerificationState::Verified => false,
+            VerificationState::Unverified(level) => matches!(
+                level,
+                VerificationLevel::None(DeviceLinkProblem::MissingDevice | DeviceLinkProblem::InsecureSource)
+                    | VerificationLevel::UnsignedDevice
+                    | VerificationLevel::MismatchedSender
+                    | VerificationLevel::VerificationViolation
+            ),
         }
+}
+/// Whether a proposal message may show as a card. In an encrypted room only an
+/// encrypted event that passes [`untrusted`]'s rule counts: a plaintext event
+/// there could have been written by the homeserver. While the room's
+/// encryption is unknown no card shows.
+pub(super) fn card_event_trusted(room_encrypted: Option<bool>, info: Option<&EncryptionInfo>, sender: &str) -> bool {
+    match (room_encrypted, info) {
+        (None, _) | (Some(true), None) => false,
+        (Some(_), Some(info)) => !untrusted_sender(info, sender),
+        (Some(false), None) => true,
     }
 }
 

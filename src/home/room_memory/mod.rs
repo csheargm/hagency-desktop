@@ -23,12 +23,29 @@ pub fn script_mod(vm: &mut ScriptVm) {
     card::script_mod(vm);
 }
 
-/// The memory proposal an Agent's message carries, if it parses and the
-/// event's actual sender is an Agent of this room's homeserver.
+/// The memory proposal an Agent's message carries, if it parses, the event's
+/// actual sender is an Agent of this room's homeserver and, in an encrypted
+/// room, the event is authentic ([`trusted_card_event`]). The original event
+/// is read: an edit is not authenticated on its own.
 pub fn proposal_of(event: &matrix_sdk_ui::timeline::EventTimelineItem, room: &matrix_sdk::ruma::RoomId) -> Option<model::Proposal> {
-    let raw = event.latest_json()?;
+    if !trusted_card_event(event, room) {
+        return None;
+    }
+    let raw = event.original_json()?;
     let value: serde_json::Value = serde_json::from_str(raw.json().get()).ok()?;
     model::trusted_proposal(&value["content"], event.sender().as_str(), room.as_str())
+}
+
+/// Whether a proposal card (memory or skill) may show for this event: in an
+/// encrypted room only an encrypted event from a sender device that passes
+/// the Agent device's rule (no unsigned device, no mismatched sender); while
+/// the room's encryption is unknown, none.
+pub fn trusted_card_event(event: &matrix_sdk_ui::timeline::EventTimelineItem, room: &matrix_sdk::ruma::RoomId) -> bool {
+    io::card_event_trusted(room_encrypted(room), event.encryption_info(), event.sender().as_str())
+}
+fn room_encrypted(room: &matrix_sdk::ruma::RoomId) -> Option<bool> {
+    let state = crate::sliding_sync::get_client()?.get_room(room)?.encryption_state();
+    (!state.is_unknown()).then(|| state.is_encrypted())
 }
 
 /// The line that replaces a proposal message's body above its card. `sender`

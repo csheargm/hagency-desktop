@@ -51,6 +51,8 @@ pub fn status_text(state: &CardState, can_write: bool) -> Option<String> {
         CardState::Added => Some(tr("Added to room memory").to_owned()),
         CardState::Dismissed => Some(tr("Dismissed").to_owned()),
         CardState::Adding => Some(tr("Adding to room memory…").to_owned()),
+        CardState::Changed => Some(tr("Room memory already has a different version of this entry.").to_owned()),
+        CardState::Removed => Some(tr("This entry was deleted from room memory.").to_owned()),
         CardState::Failed(message) => Some(message.clone()),
         CardState::Pending if !can_write => Some(tr("Waiting for a member with permission to accept.").to_owned()),
         CardState::Pending => None,
@@ -65,7 +67,7 @@ impl MemoryProposalCard {
         let me = store::me();
         let (state, can_write) = {
             let mut store = store::lock();
-            let state = store.card_state(room, me.as_deref(), &proposal.entry.id);
+            let state = store.card_state(room, me.as_deref(), proposal);
             (state, store.loaded(room, me.as_deref()).is_some_and(|l| l.can_write()))
         };
         self.view.set_visible(cx, true);
@@ -84,8 +86,9 @@ impl MemoryProposalCard {
         let Some((room, proposal)) = self.context.clone() else { return };
         let id = proposal.entry.id.clone();
         ops::submit(&room, &id, Box::new(move |loaded| {
-            let existing = loaded.entries.iter().find(|e| e.id == proposal.entry.id);
-            model::accept_plan(&proposal, existing, &loaded.me, &loaded.levels, loaded.storage)
+            // Judged on the fresh load: an entry edited or deleted since the card was drawn is refused.
+            let standing = model::standing(&proposal, &loaded.entries, &loaded.retired);
+            model::accept_plan(&proposal, standing, &loaded.me, &loaded.levels, loaded.storage)
         }));
     }
 }

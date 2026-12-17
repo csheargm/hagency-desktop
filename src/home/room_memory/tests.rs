@@ -42,26 +42,40 @@ fn scan(events: Vec<Value>) -> TimelineScan { TimelineScan { events, ..Default::
 
 #[test]
 fn accept_writes_state_in_a_plaintext_room_and_a_timeline_event_in_an_encrypted_one() {
-    let state = accept_plan(&proposal(), None, ADMIN, &levels(), Storage::State).unwrap();
+    let state = accept_plan(&proposal(), Standing::Absent, ADMIN, &levels(), Storage::State).unwrap();
     assert_eq!(state.delivery, Delivery::State { state_key: "p1".into() });
     assert_eq!((state.content["text"].as_str(), state.content["rev"].as_u64(), state.content["author"].as_str()), (Some("We use metric units"), Some(1), Some("Helper")));
     assert!(state.content.get("deleted").is_none() && state.content.get("id").is_none());
-    let timeline = accept_plan(&proposal(), None, ADMIN, &levels(), Storage::Timeline).unwrap();
+    let timeline = accept_plan(&proposal(), Standing::Absent, ADMIN, &levels(), Storage::Timeline).unwrap();
     assert_eq!(timeline.delivery, Delivery::Timeline);
     assert_eq!((timeline.content["id"].as_str(), timeline.content["deleted"].as_bool()), (Some("p1"), Some(false)));
 }
 
+/// Review fix: Accept on an old card overwrote a later edit at the next
+/// revision, revived a deleted entry, and showed "Added" for any entry that
+/// only shared the proposal's id.
 #[test]
-fn accepting_a_proposal_already_in_memory_takes_the_next_revision() {
-    let existing = entry("p1", "older", false, 4);
-    let write = accept_plan(&proposal(), Some(&existing), ADMIN, &levels(), Storage::State).unwrap();
-    assert_eq!(write.content["rev"], 5);
+fn accept_never_overwrites_an_edit_nor_revives_a_deleted_entry() {
+    let p = proposal();
+    let none = std::collections::BTreeSet::new();
+    let edited = [entry("p1", "Metric units only", false, 4)];
+    assert_eq!(standing(&p, &edited, &none), Standing::Different);
+    assert_eq!(accept_plan(&p, Standing::Different, ADMIN, &levels(), Storage::State), Err(WriteError::Changed));
+    assert_eq!(accept_plan(&p, Standing::Same, ADMIN, &levels(), Storage::State), Err(WriteError::Changed), "nothing to add twice");
+    let same = [entry("p1", "We use metric units", false, 4)];
+    assert_eq!(standing(&p, &same, &none), Standing::Same);
+    let deleted = retired(["p1", "b"].into_iter(), &[entry("b", "x", false, 1)]);
+    assert_eq!(deleted, std::collections::BTreeSet::from(["p1".to_string()]));
+    assert_eq!(standing(&p, &[], &deleted), Standing::Deleted);
+    assert_eq!(accept_plan(&p, Standing::Deleted, ADMIN, &levels(), Storage::Timeline), Err(WriteError::Removed));
+    assert_eq!(standing(&p, &[], &none), Standing::Absent);
+    assert_eq!(accept_plan(&p, Standing::Absent, ADMIN, &levels(), Storage::State).unwrap().content["rev"], 1);
 }
 
 #[test]
 fn members_below_the_required_level_cannot_accept_edit_pin_delete_or_add() {
     let current = entry("a", "x", false, 1);
-    assert_eq!(accept_plan(&proposal(), None, GUEST, &levels(), Storage::State), Err(WriteError::PowerLevel));
+    assert_eq!(accept_plan(&proposal(), Standing::Absent, GUEST, &levels(), Storage::State), Err(WriteError::PowerLevel));
     for storage in [Storage::State, Storage::Timeline] {
         for change in [Change::Edit("y".into()), Change::Pin(true), Change::Delete, Change::Add("z".into())] {
             assert_eq!(plan_write(&change, Some(&current), "a", GUEST, &levels(), storage), Err(WriteError::PowerLevel), "{change:?}");
@@ -113,7 +127,7 @@ fn proposal_to_list_flow_in_a_plaintext_room() {
         events.push(event);
         room_memory::reduce(events)
     };
-    let accepted = apply(&mut events, &accept_plan(&proposal(), None, ADMIN, &levels(), Storage::State).unwrap());
+    let accepted = apply(&mut events, &accept_plan(&proposal(), Standing::Absent, ADMIN, &levels(), Storage::State).unwrap());
     assert_eq!((accepted.len(), accepted[0].text.as_str(), accepted[0].rev), (1, "We use metric units", 1));
     let edited = apply(&mut events, &plan_write(&Change::Edit("Metric units only".into()), Some(&accepted[0]), "p1", ADMIN, &levels(), Storage::State).unwrap());
     assert_eq!((edited[0].text.as_str(), edited[0].rev), ("Metric units only", 2));
@@ -124,7 +138,7 @@ fn proposal_to_list_flow_in_a_plaintext_room() {
 
 #[test]
 fn proposal_to_list_flow_in_an_encrypted_room_ignores_members_without_power() {
-    let accept = accept_plan(&proposal(), None, ADMIN, &levels(), Storage::Timeline).unwrap();
+    let accept = accept_plan(&proposal(), Standing::Absent, ADMIN, &levels(), Storage::Timeline).unwrap();
     let forged = json!({"type": MEMORY_STATE_TYPE, "sender": GUEST, "content": {"id":"p1","text":"forged","author":"x","pinned":false,"rev":9,"deleted":false}});
     let view = reduce_timeline(&scan(vec![timeline_event(&accept, ADMIN), forged]), &levels());
     assert_eq!((view.entries.len(), view.entries[0].text.as_str(), view.ignored), (1, "We use metric units", 1));
@@ -156,11 +170,19 @@ fn proposal_cards_parse_and_plain_notices_fall_back() {
 
 #[test]
 fn card_state_and_buttons_follow_the_proposal_and_the_viewer() {
-    assert_eq!(card_state(false, false, false, None), CardState::Pending);
-    assert_eq!(card_state(true, true, true, Some("e")), CardState::Added, "memory wins over everything");
-    assert_eq!(card_state(false, true, true, None), CardState::Dismissed);
-    assert_eq!(card_state(false, false, true, None), CardState::Adding);
-    assert_eq!(card_state(false, false, false, Some("boom")), CardState::Failed("boom".into()));
+    use Standing::*;
+    assert_eq!(card_state(Absent, false, false, None), CardState::Pending);
+    assert_eq!(card_state(Same, true, true, Some("e")), CardState::Added, "the proposed text in memory wins over everything");
+    assert_eq!(card_state(Absent, true, true, None), CardState::Dismissed);
+    assert_eq!(card_state(Absent, false, true, None), CardState::Adding);
+    assert_eq!(card_state(Absent, false, false, Some("boom")), CardState::Failed("boom".into()));
+    assert_eq!(card_state(Different, false, false, Some("boom")), CardState::Changed);
+    assert_eq!(card_state(Deleted, false, false, None), CardState::Removed);
+    assert_eq!(card_state(Deleted, true, false, None), CardState::Dismissed);
+    for stale in [CardState::Changed, CardState::Removed] {
+        assert!(!can_accept(&stale, true) && can_dismiss(&stale), "{stale:?}: no Accept, only Dismiss");
+        assert!(status_text(&stale, true).is_some());
+    }
     let failed = CardState::Failed("e".into());
     assert!(can_accept(&CardState::Pending, true) && can_accept(&failed, true), "a failed accept can be retried");
     assert!(!can_accept(&CardState::Pending, false), "an unprivileged member never sees Accept");
@@ -171,21 +193,28 @@ fn card_state_and_buttons_follow_the_proposal_and_the_viewer() {
     assert!(status_text(&CardState::Pending, false).is_some());
 }
 
-fn loaded(room: &RoomId, me: &str, entries: Vec<Entry>) -> Loaded { Loaded { room_id: room.to_owned(), me: me.into(), storage: Storage::State, entries, levels: levels(), unreadable: 0, truncated: false, ignored: 0, people: Default::default() } }
+fn loaded(room: &RoomId, me: &str, entries: Vec<Entry>) -> Loaded { Loaded { room_id: room.to_owned(), me: me.into(), storage: Storage::State, entries, levels: levels(), unreadable: 0, truncated: false, ignored: 0, retired: Default::default(), people: Default::default() } }
 fn room(id: &str) -> OwnedRoomId { RoomId::parse(id).unwrap() }
 
 #[test]
 fn store_derives_card_states_from_memory_and_progress() {
     let room = room("!store:s");
     let mut s = store::Store::default();
-    assert_eq!(s.card_state(&room, Some(ADMIN), "p1"), CardState::Pending);
+    let p = proposal();
+    assert_eq!(s.card_state(&room, Some(ADMIN), &p), CardState::Pending);
     s.set_progress(&room, "p1", Some(Progress::Working));
-    assert!(s.busy(&room) && s.card_state(&room, Some(ADMIN), "p1") == CardState::Adding);
+    assert!(s.busy(&room) && s.card_state(&room, Some(ADMIN), &p) == CardState::Adding);
     s.set_progress(&room, "p1", Some(Progress::Failed("no".into())));
-    assert_eq!(s.card_state(&room, Some(ADMIN), "p1"), CardState::Failed("no".into()));
+    assert_eq!(s.card_state(&room, Some(ADMIN), &p), CardState::Failed("no".into()));
     s.set_loaded(loaded(&room, ADMIN, vec![entry("p1", "t", false, 1)]));
-    assert_eq!(s.card_state(&room, Some(ADMIN), "p1"), CardState::Added);
-    assert_eq!(s.card_state(&room, Some(GUEST), "p1"), CardState::Failed("no".into()), "another account's memory is not used");
+    assert_eq!(s.card_state(&room, Some(ADMIN), &p), CardState::Changed, "another text under the same id is not this proposal");
+    s.set_loaded(loaded(&room, ADMIN, vec![entry("p1", "We use metric units", false, 1)]));
+    assert_eq!(s.card_state(&room, Some(ADMIN), &p), CardState::Added);
+    assert_eq!(s.card_state(&room, Some(GUEST), &p), CardState::Failed("no".into()), "another account's memory is not used");
+    let mut gone = loaded(&room, ADMIN, vec![]);
+    gone.retired.insert("p1".into());
+    s.set_loaded(gone);
+    assert_eq!(s.card_state(&room, Some(ADMIN), &p), CardState::Removed);
 }
 
 #[test]
@@ -263,6 +292,24 @@ fn panel_is_writable_for_privileged_members_and_read_only_for_others() {
     }
 }
 
+/// Review fix: every draw called `set_is_read_only`, which redraws, so an open
+/// Memory list drew again on every frame. A draw with nothing changed must
+/// leave the controls alone.
+#[test]
+fn an_idle_panel_does_not_touch_its_controls_again() {
+    TEST_ME.with(|t| *t.borrow_mut() = Some(GUEST.into()));
+    let (mut cx, mut panel) = build_panel();
+    let room = room("!panel-idle:s");
+    store::lock().set_loaded(loaded(&room, GUEST, vec![entry("a", "x", false, 1)]));
+    panel.room = Some(room.clone());
+    draw(&mut cx, &mut panel);
+    assert!(panel.shown.is_some());
+    let snapshot = store::lock().loaded(&room, Some(GUEST)).cloned();
+    assert!(!panel.sync_controls(&mut cx, snapshot.as_ref()), "nothing changed, so no setter (and no redraw) runs");
+    store::lock().set_loaded(loaded(&room, ADMIN, vec![]));
+    assert!(panel.sync_controls(&mut cx, None), "a change is applied");
+}
+
 #[test]
 fn empty_room_shows_what_memory_is() {
     TEST_ME.with(|t| *t.borrow_mut() = Some(ADMIN.into()));
@@ -293,6 +340,10 @@ fn card_renders_its_states_for_each_viewer() {
         card.sync(&mut cx);
         assert_eq!(card.view.label(&mut cx, ids!(memory_status)).text(), "Added to room memory");
         assert!(!card.view.button(&mut cx, ids!(memory_accept)).visible() && !card.view.button(&mut cx, ids!(memory_dismiss)).visible());
+        store::lock().set_loaded(loaded(&room, me, vec![entry("p1", "Edited since", false, 2)]));
+        card.sync(&mut cx);
+        assert_eq!(card.view.label(&mut cx, ids!(memory_status)).text(), "Room memory already has a different version of this entry.");
+        assert!(!card.view.button(&mut cx, ids!(memory_accept)).visible(), "an edited entry is never overwritten from the card");
     }
     let (mut cx, mut card) = build_card();
     card.sync(&mut cx);

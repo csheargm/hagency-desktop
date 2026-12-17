@@ -3753,5 +3753,9 @@
   "Working… you can add instructions or stop this run": "Working… you can add instructions or stop this run",
   "Room memory is unavailable right now: {reason}": "Room memory is unavailable right now: {reason}",
   "Suggested by {author} · accepted by {owner}": "Suggested by {author} · accepted by {owner}",
-  "Suggested a note for this room's memory": "Suggested a note for this room's memory"
+  "Suggested a note for this room's memory": "Suggested a note for this room's memory",
+  "Room memory already has a different version of this entry. Edit it in the Memory list instead.": "Room memory already has a different version of this entry. Edit it in the Memory list instead.",
+  "This entry was deleted from room memory. Add it again from the Memory list if it is still needed.": "This entry was deleted from room memory. Add it again from the Memory list if it is still needed.",
+  "Room memory already has a different version of this entry.": "Room memory already has a different version of this entry.",
+  "This entry was deleted from room memory.": "This entry was deleted from room memory."
 }

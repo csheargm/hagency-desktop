@@ -6022,7 +6022,7 @@ fn populate_message_view(
                             link_preview_ref.populate_below_message(cx, &[], media_cache, link_preview_cache, &populate_image_message_content);
                         }
                         // A memory proposal sent as text gives way to its intro too (the card shows it).
-                        let (body, formatted) = match super::room_memory::proposal_intro_of(event_tl_item, timeline_kind.room_id()) {
+                        let (body, formatted) = match proposal_card_intro(event_tl_item, timeline_kind.room_id()) {
                             Some(intro) => (Cow::Owned(intro), None),
                             None => (body, formatted),
                         };
@@ -6084,7 +6084,7 @@ fn populate_message_view(
                             formatted.as_ref(),
                         );
                         // A memory proposal shows as a card; its notice body gives way to one intro line.
-                        let memory_intro = super::room_memory::proposal_intro_of(event_tl_item, timeline_kind.room_id());
+                        let memory_intro = proposal_card_intro(event_tl_item, timeline_kind.room_id());
                         let (body, formatted) = match memory_intro.as_deref() {
                             Some(intro) => (Cow::Borrowed(intro), None),
                             None => (body, formatted),
@@ -6637,10 +6637,16 @@ fn populate_message_view(
         },
         _ => None,
     };
+    // A proposal shows only its card and the intro line in `content.message`: the
+    // Agent reply renderer would draw the raw proposal body again below the card.
     #[cfg(feature = "agent_chat")]
-    let agent_reply = agent_text.is_some()
-        && event_tl_item.event_id().is_some()
-        && agent_presentation.is_some();
+    let agent_text = agent_reply_text(agent_text, proposal_card_intro(event_tl_item, timeline_kind.room_id()).is_some());
+    #[cfg(feature = "agent_chat")]
+    let agent_reply = renders_as_agent_reply(
+        agent_text.is_some(),
+        event_tl_item.event_id().is_some(),
+        agent_presentation.is_some(),
+    );
     #[cfg(not(feature = "agent_chat"))]
     let agent_reply = false;
     // Alternative card renderers can source their body from another event.
@@ -8387,6 +8393,41 @@ fn populate_small_state_event(
     (item, status)
 }
 
+
+/// The Agent text that draws in the Agent reply renderer: none for a proposal,
+/// whose card and intro line replace the raw body.
+#[cfg(feature = "agent_chat")]
+fn agent_reply_text<T>(agent_text: Option<T>, proposal_card: bool) -> Option<T> {
+    agent_text.filter(|_| !proposal_card)
+}
+/// Whether an Agent's text/notice draws in the Agent reply renderer instead of
+/// `content.message`.
+#[cfg(feature = "agent_chat")]
+fn renders_as_agent_reply(agent_text: bool, has_event_id: bool, agent_sender: bool) -> bool {
+    agent_text && has_event_id && agent_sender
+}
+#[cfg(all(test, feature = "agent_chat"))]
+mod proposal_body_tests {
+    /// Regression (live 2026-11-15): in the default `agent_chat` build a memory
+    /// proposal drew its card AND the raw body "Memory proposal from agt_…: …
+    /// Reason: …" in the Agent reply renderer, while the intro line in
+    /// `content.message` was hidden.
+    #[test]
+    fn a_proposal_never_reaches_the_agent_reply_body() {
+        let raw = "Memory proposal from agt_01: We use metric units\nReason: said twice";
+        let text = super::agent_reply_text(Some(raw), true);
+        assert_eq!(text, None, "the raw proposal body is not handed to the Agent reply renderer");
+        let reply = super::renders_as_agent_reply(text.is_some(), true, true);
+        assert!(!reply, "so `content.message` (the intro line) stays visible");
+        let ordinary = super::agent_reply_text(Some("Done."), false);
+        assert!(super::renders_as_agent_reply(ordinary.is_some(), true, true), "an ordinary Agent reply still renders there");
+    }
+}
+
+/// The one line that replaces a proposal's body above its card.
+fn proposal_card_intro(event: &EventTimelineItem, room: &matrix_sdk::ruma::RoomId) -> Option<String> {
+    super::room_memory::proposal_intro_of(event, room)
+}
 
 /// Returns the display name of the sender of the given `event_tl_item`, if available.
 fn get_profile_display_name(event_tl_item: &EventTimelineItem) -> Option<String> {

@@ -3,7 +3,7 @@
 //! dismissed. Widgets read it on every sync; background tasks write it and
 //! post [`MemoryChanged`].
 use super::io::Loaded;
-use super::model::CardState;
+use super::model::{CardState, Proposal, Standing};
 use matrix_sdk::ruma::{OwnedRoomId, RoomId};
 use std::{collections::{BTreeMap, BTreeSet, HashMap, HashSet}, path::Path, sync::{LazyLock, Mutex, MutexGuard}};
 
@@ -166,14 +166,15 @@ impl Store {
         self.dismissals(me).insert(&dismissed_path(me), room, proposal)
     }
     /// The state a proposal card shows right now.
-    pub fn card_state(&mut self, room: &RoomId, me: Option<&str>, proposal: &str) -> CardState {
-        let in_memory = self.loaded(room, me).is_some_and(|l| l.entries.iter().any(|e| e.id == proposal));
-        let dismissed = self.is_dismissed(room, me, proposal);
-        let (working, failure) = match self.progress(room, proposal) {
+    pub fn card_state(&mut self, room: &RoomId, me: Option<&str>, proposal: &Proposal) -> CardState {
+        let standing = self.loaded(room, me).map_or(Standing::Absent, |l| super::model::standing(proposal, &l.entries, &l.retired));
+        let id = proposal.entry.id.as_str();
+        let dismissed = self.is_dismissed(room, me, id);
+        let (working, failure) = match self.progress(room, id) {
             Some(Progress::Working) => (true, None),
             Some(Progress::Failed(message)) => (false, Some(message.as_str())),
             None => (false, None),
         };
-        super::model::card_state(in_memory, dismissed, working, failure)
+        super::model::card_state(standing, dismissed, working, failure)
     }
 }

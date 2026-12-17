@@ -3753,5 +3753,9 @@
   "Working… you can add instructions or stop this run": "Agent 正在处理，可追加指令或停止本次任务。",
   "Room memory is unavailable right now: {reason}": "房间记忆暂时不可用：{reason}",
   "Suggested by {author} · accepted by {owner}": "由 {author} 建议 · {owner} 已接受",
-  "Suggested a note for this room's memory": "建议了一条房间记忆"
+  "Suggested a note for this room's memory": "建议了一条房间记忆",
+  "Room memory already has a different version of this entry. Edit it in the Memory list instead.": "房间记忆里这条已有不同的版本。请在记忆列表中编辑它。",
+  "This entry was deleted from room memory. Add it again from the Memory list if it is still needed.": "这条已从房间记忆中删除。如仍需要，请在记忆列表中重新添加。",
+  "Room memory already has a different version of this entry.": "房间记忆里这条已有不同的版本。",
+  "This entry was deleted from room memory.": "这条已从房间记忆中删除。"
 }

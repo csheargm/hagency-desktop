@@ -5,6 +5,7 @@
 use hagency::room_memory::{self, AcceptError, Entry, MEMORY_PROPOSAL_KEY, MEMORY_REASON_BYTES, MEMORY_TEXT_BYTES, PowerLevels, Storage};
 use hagency::room_memory_timeline::revision_content;
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 
 /// Where a write goes: a state event keyed by the entry id, or a custom
 /// timeline event (encrypted rooms).
@@ -24,6 +25,10 @@ pub enum WriteError {
     Empty,
     TooLong,
     Missing,
+    /// Accept found a different entry under the proposal's id.
+    Changed,
+    /// Accept found the proposal's id deleted from memory.
+    Removed,
 }
 impl WriteError {
     pub fn message(&self) -> &'static str {
@@ -32,6 +37,8 @@ impl WriteError {
             Self::Empty => "Write something to remember.",
             Self::TooLong => "That note is too long. Keep it under 500 characters.",
             Self::Missing => "That entry is no longer in the room's memory.",
+            Self::Changed => "Room memory already has a different version of this entry. Edit it in the Memory list instead.",
+            Self::Removed => "This entry was deleted from room memory. Add it again from the Memory list if it is still needed.",
         }
     }
 }
@@ -122,11 +129,42 @@ pub fn trusted_proposal(content: &Value, sender: &str, room: &str) -> Option<Pro
     Some(proposal)
 }
 
-/// The write Accept sends. A proposal already in memory (same id) is replaced
-/// at the next revision, so accepting twice cannot lose an edit.
-pub fn accept_plan(proposal: &Proposal, existing: Option<&Entry>, me: &str, levels: &PowerLevels, storage: Storage) -> Result<Write, WriteError> {
-    let rev = existing.map_or(1, |e| e.rev + 1);
-    let content = room_memory::accept(&proposal.entry, me, levels, storage, rev)?;
+/// Where a proposal's id stands in the room's memory right now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Standing {
+    /// Never in memory: Accept adds it.
+    Absent,
+    /// In memory with the proposed text: accepted already.
+    Same,
+    /// In memory with other text (edited since, or another entry's id).
+    Different,
+    /// Was in memory and was deleted.
+    Deleted,
+}
+pub fn standing(proposal: &Proposal, entries: &[Entry], retired: &BTreeSet<String>) -> Standing {
+    match entries.iter().find(|e| e.id == proposal.entry.id) {
+        Some(entry) if entry.text == proposal.entry.text => Standing::Same,
+        Some(_) => Standing::Different,
+        None if retired.contains(&proposal.entry.id) => Standing::Deleted,
+        None => Standing::Absent,
+    }
+}
+/// Ids that had memory events but are not live now: deleted entries. A card
+/// for one of them must not bring it back.
+pub fn retired<'a>(seen: impl Iterator<Item = &'a str>, entries: &[Entry]) -> BTreeSet<String> {
+    seen.filter(|id| !entries.iter().any(|e| e.id == *id)).map(str::to_owned).collect()
+}
+
+/// The write Accept sends: a new entry at revision 1. Accept never replaces an
+/// entry someone edited since, nor revives one someone deleted; an entry that
+/// already holds the proposed text has nothing to add.
+pub fn accept_plan(proposal: &Proposal, standing: Standing, me: &str, levels: &PowerLevels, storage: Storage) -> Result<Write, WriteError> {
+    match standing {
+        Standing::Absent => {}
+        Standing::Same | Standing::Different => return Err(WriteError::Changed),
+        Standing::Deleted => return Err(WriteError::Removed),
+    }
+    let content = room_memory::accept(&proposal.entry, me, levels, storage, 1)?;
     Ok(Write { delivery: delivery(storage, &proposal.entry.id), content })
 }
 
@@ -137,6 +175,10 @@ pub enum CardState {
     Adding,
     Added,
     Dismissed,
+    /// Memory holds other text under this id; Accept would overwrite it.
+    Changed,
+    /// This id was deleted from memory; Accept would bring it back.
+    Removed,
     Failed(String),
 }
 /// Whether Accept is offered. Everyone sees the card; only members who may
@@ -145,15 +187,17 @@ pub fn can_accept(state: &CardState, can_write: bool) -> bool {
     can_write && matches!(state, CardState::Pending | CardState::Failed(_))
 }
 pub fn can_dismiss(state: &CardState) -> bool {
-    matches!(state, CardState::Pending | CardState::Failed(_))
+    matches!(state, CardState::Pending | CardState::Failed(_) | CardState::Changed | CardState::Removed)
 }
-/// A card for a proposal whose id is already in memory is done; a dismissed
-/// one stays hidden.
-pub fn card_state(in_memory: bool, dismissed: bool, working: bool, failure: Option<&str>) -> CardState {
-    match (in_memory, dismissed, working, failure) {
-        (true, ..) => CardState::Added,
+/// "Added" only when memory holds the proposed text; a dismissed card stays
+/// hidden; a changed or deleted entry is never offered again.
+pub fn card_state(standing: Standing, dismissed: bool, working: bool, failure: Option<&str>) -> CardState {
+    match (standing, dismissed, working, failure) {
+        (Standing::Same, ..) => CardState::Added,
         (_, true, ..) => CardState::Dismissed,
         (_, _, true, _) => CardState::Adding,
+        (Standing::Different, ..) => CardState::Changed,
+        (Standing::Deleted, ..) => CardState::Removed,
         (_, _, _, Some(message)) => CardState::Failed(message.into()),
         _ => CardState::Pending,
     }

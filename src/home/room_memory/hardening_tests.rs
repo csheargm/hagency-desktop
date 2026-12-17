@@ -18,7 +18,7 @@ fn card() -> serde_json::Value {
 }
 fn loaded(room: &str, text: &str) -> Loaded {
     let entry = room_memory::Entry { id: "a".into(), text: text.into(), author: "@a:s".into(), source_event: None, pinned: false, rev: 1 };
-    Loaded { room_id: RoomId::parse(room).unwrap(), me: "@me:s".into(), storage: Storage::State, entries: vec![entry], levels: PowerLevels::default(), unreadable: 0, truncated: false, ignored: 0, people: Default::default() }
+    Loaded { room_id: RoomId::parse(room).unwrap(), me: "@me:s".into(), storage: Storage::State, entries: vec![entry], levels: PowerLevels::default(), unreadable: 0, truncated: false, ignored: 0, retired: Default::default(), people: Default::default() }
 }
 
 #[test]
@@ -103,4 +103,29 @@ fn an_unsigned_sender_device_memory_event_is_unreadable() {
         None,
     );
     assert!(matches!(scan_event(&event).1, ScanKind::Unreadable));
+}
+
+/// Review fix: in an encrypted room a proposal card showed for a plaintext
+/// event (which the homeserver could have written) or one from an unsigned
+/// device, and Accept then wrote it into encrypted memory.
+#[test]
+fn a_proposal_card_in_an_encrypted_room_needs_an_authentic_encrypted_event() {
+    use super::io::card_event_trusted;
+    use matrix_sdk::deserialized_responses::{AlgorithmInfo, EncryptionInfo, VerificationLevel, VerificationState};
+    let info = |sender: &str, state: VerificationState| EncryptionInfo {
+        sender: sender.try_into().unwrap(),
+        sender_device: Some("DEVICE".into()),
+        forwarder: None,
+        algorithm_info: AlgorithmInfo::MegolmV1AesSha2 { curve25519_key: "key".into(), sender_claimed_keys: Default::default(), session_id: None },
+        verification_state: state,
+    };
+    let signed = info(AGENT, VerificationState::Unverified(VerificationLevel::UnverifiedIdentity));
+    let unsigned = info(AGENT, VerificationState::Unverified(VerificationLevel::UnsignedDevice));
+    let other = info("@someone:example.test", VerificationState::Verified);
+    assert!(!card_event_trusted(Some(true), None, AGENT), "plaintext in an encrypted room");
+    assert!(!card_event_trusted(Some(true), Some(&unsigned), AGENT), "unsigned sender device");
+    assert!(!card_event_trusted(Some(true), Some(&other), AGENT), "encrypted by another user");
+    assert!(card_event_trusted(Some(true), Some(&signed), AGENT));
+    assert!(card_event_trusted(Some(false), None, AGENT), "a plaintext room keeps its plaintext cards");
+    assert!(!card_event_trusted(None, None, AGENT) && !card_event_trusted(None, Some(&signed), AGENT), "unknown encryption: no card");
 }

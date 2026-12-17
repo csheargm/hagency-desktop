@@ -100,7 +100,13 @@ person's explicit action.
   Accept (only members who may write memory; it calls `room_memory::accept`) and
   Dismiss. A card whose payload does not parse stays a plain notice. After
   Accept the card shows "Added to room memory"; it derives that from the room's
-  entries, so it survives restarts and shows on every device.
+  entries (an entry under the proposal's id holding the proposed text), so it
+  survives restarts and shows on every device. Accept writes a new entry only:
+  when the id already holds other text (edited since, or another entry) or was
+  deleted, the card says so and offers only Dismiss, and Accept re-checks this
+  on the fresh read right before sending. In the default `agent_chat` build the
+  proposal's raw body never reaches the Agent reply renderer; the intro line
+  and the card replace it.
 - Dismiss is local to the device and the signed-in account
   (`room-memory-dismissed-<hex of user id>.json`, owner-only). A marker in the
   room (a reaction or a custom event) would put clutter in front of everyone,
@@ -113,7 +119,11 @@ person's explicit action.
   is ignored and the sender is what an accepted entry records. Anyone else's
   `io.hagency.memory_proposal` notice stays a plain notice. In an encrypted
   room only decrypted events are memory: a plaintext `io.hagency.memory` event
-  is counted as unreadable.
+  is counted as unreadable. A proposal card there needs the same: an encrypted
+  event whose sender device passes the Agent device's rule (no unsigned device,
+  no mismatched sender, no identity violation); a plaintext or unsigned-device
+  proposal stays a plain notice, and so does any while the room's encryption
+  is unknown. The card reads the original event, never an edit.
 - Concurrent edits in an encrypted room (two devices write revision N+1) cannot
   be prevented, since timeline events have no compare-and-set. Each write
   re-reads the room right before sending, and the reader resolves a tie

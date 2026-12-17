@@ -79,6 +79,23 @@ pub struct RoomMemoryPanel {
     /// The entries last drawn, so a click maps to its entry.
     #[rust]
     pub rows: Vec<hagency::room_memory::Entry>,
+    /// What the controls show now. A draw calls their setters only when this
+    /// changes: `set_is_read_only` redraws every time, and a redraw from a
+    /// draw would draw the panel again on every frame.
+    #[rust]
+    pub shown: Option<Controls>,
+}
+
+/// The values of the panel's controls outside the list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Controls {
+    notice: String,
+    intro: bool,
+    editing: bool,
+    /// Translated, so a language switch updates it.
+    add_text: String,
+    add_enabled: bool,
+    read_only: bool,
 }
 
 impl RoomMemoryPanel {
@@ -113,12 +130,14 @@ impl RoomMemoryPanel {
     fn stop_editing(&mut self, cx: &mut Cx) {
         self.editing = None;
         self.view.text_input(cx, ids!(memory_input)).set_text(cx, "");
+        self.view.redraw(cx);
     }
     fn start_editing(&mut self, cx: &mut Cx, entry: &hagency::room_memory::Entry) {
         self.editing = Some(entry.id.clone());
         let input = self.view.text_input(cx, ids!(memory_input));
         input.set_text(cx, &entry.text);
         input.set_key_focus(cx);
+        self.view.redraw(cx);
     }
     fn submit_box(&mut self, cx: &mut Cx) {
         let text = self.view.text_input(cx, ids!(memory_input)).text();
@@ -166,8 +185,8 @@ impl RoomMemoryPanel {
         }
         lines.join("\n")
     }
-    fn sync_controls(&mut self, cx: &mut Cx) {
-        let loaded = self.snapshot();
+    /// Brings the controls to `loaded` and the store; true when anything changed.
+    pub(super) fn sync_controls(&mut self, cx: &mut Cx, loaded: Option<&Loaded>) -> bool {
         let (busy, error) = match self.room.as_ref() {
             Some(room) => {
                 let store = store::lock();
@@ -176,18 +195,28 @@ impl RoomMemoryPanel {
             }
             None => (false, None),
         };
-        self.rows = loaded.as_ref().map(|l| l.entries.clone()).unwrap_or_default();
-        let can_write = loaded.as_ref().is_some_and(Loaded::can_write);
-        let notice = Self::notice(loaded.as_ref(), error.as_deref());
-        self.view.label(cx, ids!(memory_notice)).set_visible(cx, !notice.is_empty());
-        self.view.label(cx, ids!(memory_notice)).set_text(cx, &notice);
-        self.view.label(cx, ids!(memory_intro)).set_visible(cx, loaded.is_some() && self.rows.is_empty());
-        let editing = self.editing.is_some();
+        let can_write = loaded.is_some_and(Loaded::can_write);
+        let controls = Controls {
+            notice: Self::notice(loaded, error.as_deref()),
+            intro: loaded.is_some_and(|l| l.entries.is_empty()),
+            editing: self.editing.is_some(),
+            add_text: crate::i18n::tr(if self.editing.is_some() { "Save" } else { "Add memory" }).to_owned(),
+            add_enabled: can_write && !busy,
+            read_only: !can_write,
+        };
+        if self.shown.as_ref() == Some(&controls) {
+            return false;
+        }
+        self.view.label(cx, ids!(memory_notice)).set_visible(cx, !controls.notice.is_empty());
+        self.view.label(cx, ids!(memory_notice)).set_text(cx, &controls.notice);
+        self.view.label(cx, ids!(memory_intro)).set_visible(cx, controls.intro);
         let add = self.view.button(cx, ids!(memory_add));
-        add.set_text(cx, crate::i18n::tr(if editing { "Save" } else { "Add memory" }));
-        add.set_enabled(cx, can_write && !busy);
-        self.view.button(cx, ids!(memory_cancel)).set_visible(cx, editing);
-        self.view.text_input(cx, ids!(memory_input)).set_is_read_only(cx, !can_write);
+        add.set_text(cx, &controls.add_text);
+        add.set_enabled(cx, controls.add_enabled);
+        self.view.button(cx, ids!(memory_cancel)).set_visible(cx, controls.editing);
+        self.view.text_input(cx, ids!(memory_input)).set_is_read_only(cx, controls.read_only);
+        self.shown = Some(controls);
+        true
     }
 }
 
@@ -211,9 +240,12 @@ impl Widget for RoomMemoryPanel {
         }
     }
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
-        self.sync_controls(cx);
-        let can_write = self.snapshot().is_some_and(|l| l.can_write());
-        let loaded_people = self.snapshot().map(|l| l.people.clone()).unwrap_or_default();
+        // One copy of the room's memory per draw.
+        let loaded = self.snapshot();
+        self.sync_controls(cx, loaded.as_ref());
+        let can_write = loaded.as_ref().is_some_and(Loaded::can_write);
+        let (rows, loaded_people) = loaded.map(|l| (l.entries, l.people)).unwrap_or_default();
+        self.rows = rows;
         let busy = self.room.as_ref().is_some_and(|room| store::lock().busy(room));
         while let Some(item) = self.view.draw_walk(cx, scope, walk).step() {
             let Some(mut list) = item.borrow_mut::<PortalList>() else { continue };
