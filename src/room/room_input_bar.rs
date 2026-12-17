@@ -1674,6 +1674,7 @@ impl RoomInputBar {
             replying_to.0.content(),
             replying_to.0.sender(),
             &replying_preview_username,
+            true,
         );
 
         replying_preview.set_visible(cx, true);

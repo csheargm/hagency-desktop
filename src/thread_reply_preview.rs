@@ -14,7 +14,7 @@ const MAX_PREVIEW_CHARS: usize = 120;
 
 /// The HTML preview (`<b>sender</b>: text`) of a latest reply with `msgtype`.
 pub fn preview_of_message(msgtype: &MessageType, sender_id: &UserId, sender_name: &str) -> String {
-    match escaped_plain_line(msgtype) {
+    match escaped_plain_line(msgtype, sender_id) {
         Some(line) => format!("<b>{}</b>: {}", htmlize::escape_text(sender_name), line),
         None => {
             let html = text_preview_of_message(msgtype, sender_id, sender_name).format_with(sender_name, true);
@@ -26,25 +26,27 @@ pub fn preview_of_message(msgtype: &MessageType, sender_id: &UserId, sender_name
     }
 }
 
-/// The first readable line of a text or notice message, HTML-escaped.
-fn escaped_plain_line(msgtype: &MessageType) -> Option<String> {
-    match msgtype {
-        MessageType::Text(text) => Some(text.body.as_str()),
-        MessageType::Notice(notice) => Some(notice.body.as_str()),
-        _ => None,
-    }.map(first_plain_line).filter(|line| !line.is_empty()).map(|line| htmlize::escape_text(&line).into_owned())
-}
-
-/// The one-line plain text of a quoted (replied-to) text or notice message,
-/// without an agent's usage footer; `None` for other message types.
-pub fn reply_quote_line(msgtype: &MessageType, sender_id: &UserId) -> Option<String> {
+/// The body of a text or notice message without an agent's usage footer;
+/// `None` for other message types.
+fn answer_body<'a>(msgtype: &'a MessageType, sender_id: &UserId) -> Option<&'a str> {
     let (body, formatted) = match msgtype {
         MessageType::Text(text) => (text.body.as_str(), text.formatted.is_some()),
         MessageType::Notice(notice) => (notice.body.as_str(), notice.formatted.is_some()),
         _ => return None,
     };
     let usage = crate::shared::agent_usage::parse_usage(sender_id.localpart(), body, formatted);
-    let line = first_plain_line(usage.as_ref().map_or(body, |u| u.answer));
+    Some(usage.map_or(body, |u| u.answer))
+}
+
+/// The first readable line of a text or notice message, HTML-escaped.
+fn escaped_plain_line(msgtype: &MessageType, sender_id: &UserId) -> Option<String> {
+    reply_quote_line(msgtype, sender_id).map(|line| htmlize::escape_text(&line).into_owned())
+}
+
+/// The one-line plain text of a quoted (replied-to) text or notice message,
+/// without an agent's usage footer; `None` for other message types.
+pub fn reply_quote_line(msgtype: &MessageType, sender_id: &UserId) -> Option<String> {
+    let line = first_plain_line(answer_body(msgtype, sender_id)?);
     (!line.is_empty()).then_some(line)
 }
 
@@ -53,7 +55,7 @@ pub fn reply_quote_line(msgtype: &MessageType, sender_id: &UserId) -> Option<Str
 pub fn latest_event_preview(content: &TimelineItemContent, sender_id: &UserId, sender_name: &str) -> (String, Option<String>) {
     let line = match content {
         TimelineItemContent::MsgLike(msg_like) => match &msg_like.kind {
-            MsgLikeKind::Message(msg) => escaped_plain_line(msg.msgtype()),
+            MsgLikeKind::Message(msg) => escaped_plain_line(msg.msgtype(), sender_id),
             _ => None,
         },
         _ => None,
@@ -92,14 +94,11 @@ fn strip_block_markers(mut line: &str) -> &str {
     }
     loop {
         let before = line;
-        line = line.trim_start_matches('#').trim_start_matches('>').trim_start();
+        line = strip_heading_marker(line).trim_start_matches('>').trim_start();
         for bullet in ["- ", "* ", "+ ", "• "] {
             line = line.strip_prefix(bullet).unwrap_or(line);
         }
-        let digits = line.chars().take_while(char::is_ascii_digit).count();
-        if digits > 0 && line[digits..].starts_with(['.', ')']) {
-            line = line[digits + 1..].trim_start();
-        }
+        line = strip_ordered_marker(line);
         for task in ["[ ] ", "[x] ", "[X] "] {
             line = line.strip_prefix(task).unwrap_or(line);
         }
@@ -107,20 +106,46 @@ fn strip_block_markers(mut line: &str) -> &str {
     }
 }
 
+/// Whether `rest`, the text after a block marker, starts a block: the marker
+/// is followed by whitespace or ends the line.
+fn ends_marker(rest: &str) -> bool {
+    rest.chars().next().is_none_or(char::is_whitespace)
+}
+
+/// Removes an ATX heading marker: 1–6 `#` followed by whitespace or the end of
+/// the line. `#424 fixed` and `#hashtag` are text, not headings.
+fn strip_heading_marker(line: &str) -> &str {
+    let hashes = line.bytes().take_while(|&b| b == b'#').count();
+    if (1..=6).contains(&hashes) && ends_marker(&line[hashes..]) { line[hashes..].trim_start() } else { line }
+}
+
+/// Removes an ordered-list marker: 1–9 digits, then `.` or `)`, then
+/// whitespace or the end of the line. `3.14` and `2026.12` are text.
+fn strip_ordered_marker(line: &str) -> &str {
+    let digits = line.bytes().take_while(u8::is_ascii_digit).count();
+    if (1..=9).contains(&digits) && line[digits..].starts_with(['.', ')']) && ends_marker(&line[digits + 1..]) {
+        line[digits + 1..].trim_start()
+    } else {
+        line
+    }
+}
+
 /// Renders one Markdown line as plain text with pulldown-cmark: emphasis,
 /// code and strike markers go, backslash escapes are resolved (`\-` → `-`),
-/// links and images keep only their text, and code spans stay verbatim.
+/// links and images keep only their text, code spans stay verbatim, and HTML
+/// tags are dropped (a `<br>` becomes a space) instead of shown as text.
 fn strip_inline(line: &str) -> String {
     use pulldown_cmark::{Event, Options, Parser};
     let mut out = String::new();
     for event in Parser::new_ext(line, Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS) {
         match event {
-            Event::Text(t) | Event::Code(t) | Event::InlineHtml(t) | Event::Html(t) => out.push_str(&t),
+            Event::Text(t) | Event::Code(t) => out.push_str(&t),
             Event::SoftBreak | Event::HardBreak => out.push(' '),
+            Event::InlineHtml(tag) if tag.get(..3).is_some_and(|t| t.eq_ignore_ascii_case("<br")) => out.push(' '),
             _ => {}
         }
     }
-    out.trim().to_owned()
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn truncate(line: &str) -> String {
@@ -160,9 +185,48 @@ mod tests {
 
     #[test]
     fn rooms_list_and_reply_quote_lines_skip_a_lone_bullet() {
+        let alice = user_id!("@alice:s");
         let msg = MessageType::text_markdown("- <b>Done</b> & checked\n- second\n");
-        assert_eq!(escaped_plain_line(&msg).as_deref(), Some("&lt;b&gt;Done&lt;/b&gt; &amp; checked"));
-        assert_eq!(escaped_plain_line(&MessageType::text_plain("-\n•\n")), None);
+        assert_eq!(escaped_plain_line(&msg, alice).as_deref(), Some("Done &amp; checked"));
+        assert_eq!(escaped_plain_line(&MessageType::text_plain("-\n•\n"), alice), None);
+    }
+
+    #[test]
+    fn decimals_years_and_issue_numbers_are_not_block_markers() {
+        assert_eq!(first_plain_line("3.14 is pi"), "3.14 is pi");
+        assert_eq!(first_plain_line("2026.12 release"), "2026.12 release");
+        assert_eq!(first_plain_line("#424 fixed"), "#424 fixed");
+        assert_eq!(first_plain_line("#hashtag first"), "#hashtag first");
+        assert_eq!(first_plain_line("####### seven hashes"), "####### seven hashes");
+        assert_eq!(first_plain_line("1234567890. too many digits"), "1234567890. too many digits");
+        assert_eq!(first_plain_line("## Title"), "Title");
+        assert_eq!(first_plain_line("#\nnext"), "next");
+        assert_eq!(first_plain_line("1) ok"), "ok");
+        assert_eq!(first_plain_line("10. tenth"), "tenth");
+        assert_eq!(first_plain_line("2.\n3. third"), "third");
+        assert_eq!(first_plain_line("> 2. 3.5 GB free"), "3.5 GB free");
+    }
+
+    #[test]
+    fn html_tags_are_dropped_not_shown() {
+        assert_eq!(first_plain_line("Line one<br>two"), "Line one two");
+        assert_eq!(first_plain_line("<details>\nSummary text"), "Summary text");
+        assert_eq!(first_plain_line("a <b>bold</b> word"), "a bold word");
+        assert_eq!(first_plain_line("x < y & z"), "x < y & z");
+    }
+
+    #[test]
+    fn previews_leave_out_an_agents_usage_footer() {
+        let agent = user_id!("@_hagency_agt_01abc:s");
+        let footer = "\n\n✅ 本轮处理已结束 · 已运行 3 秒\n本次用量 50 Token（输入 30 / 输出 20；缓存输入 10，推理输出 5）· 工具请求 2 次，已返回 1 次";
+        // An answer with no readable line must not preview its usage footer instead.
+        let msg = MessageType::text_plain(format!("```\n```{footer}"));
+        assert_eq!(escaped_plain_line(&msg, agent), None);
+        assert_eq!(reply_quote_line(&msg, agent), None);
+        let msg = MessageType::text_plain(format!("Answer{footer}"));
+        assert_eq!(preview_of_message(&msg, agent, "Agent"), "<b>Agent</b>: Answer");
+        // Someone else's message keeps its text as written.
+        assert_eq!(reply_quote_line(&msg, user_id!("@alice:s")).as_deref(), Some("Answer"));
     }
 
     #[test]
@@ -178,8 +242,8 @@ mod tests {
 
     #[test]
     fn plain_text_is_escaped_and_non_text_messages_keep_the_old_preview() {
-        let msg = MessageType::text_plain("a <b> & c");
-        assert_eq!(preview_of_message(&msg, user_id!("@a:s"), "A"), "<b>A</b>: a &lt;b&gt; &amp; c");
+        let msg = MessageType::text_plain("a < b & c");
+        assert_eq!(preview_of_message(&msg, user_id!("@a:s"), "A"), "<b>A</b>: a &lt; b &amp; c");
     }
 
     #[test]

@@ -7887,6 +7887,7 @@ fn draw_replied_to_message(
                     &replied_to_event.content,
                     &replied_to_event.sender,
                     &in_reply_to_username,
+                    false,
                 );
             }
             TimelineDetails::Error(_e) => {
@@ -8045,19 +8046,34 @@ fn populate_thread_root_summary(
 
 /// Generates a rich HTML text preview of the given `timeline_item_content`
 /// and populates the given `widget_out` with that content.
+///
+/// With `one_line`, a text or notice message shows only its first readable
+/// line (the composer's "replying to" bar). Without it the whole message is
+/// rendered, so a quote in the timeline keeps its Show more / Show less.
 pub fn populate_preview_of_timeline_item(
     cx: &mut Cx,
     widget_out: &HtmlOrPlaintextRef,
     timeline_item_content: &TimelineItemContent,
     sender_user_id: &UserId,
     sender_username: &str,
+    one_line: bool,
 ) {
-    // Reply quotes show one line, so a long request is not repeated in full above its reply.
-    if let Some(line) = timeline_item_content.as_message()
-        .and_then(|m| crate::thread_reply_preview::reply_quote_line(m.msgtype(), sender_user_id))
-    {
-        widget_out.show_plaintext(cx, line);
-        return;
+    if let Some(m) = timeline_item_content.as_message() {
+        if one_line {
+            if let Some(line) = crate::thread_reply_preview::reply_quote_line(m.msgtype(), sender_user_id) {
+                widget_out.show_plaintext(cx, line);
+                return;
+            }
+        }
+        match m.msgtype() {
+            MessageType::Text(TextMessageEventContent { body, formatted, .. })
+            | MessageType::Notice(NoticeMessageEventContent { body, formatted, .. }) => {
+                let usage=crate::shared::agent_usage::parse_usage(sender_user_id.localpart(),body,formatted.is_some());
+                let _ = populate_text_message_content(cx, widget_out, usage.as_ref().map_or(body.as_str(),|u|u.answer), formatted.as_ref(), None, None, None, None);
+                return;
+            }
+            _ => { } // fall through to the general case for all timeline items below.
+        }
     }
     let html = text_preview_of_timeline_item(
         timeline_item_content,
