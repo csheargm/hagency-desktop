@@ -970,6 +970,13 @@ impl OwnerGrantIntents {
         })
     }
 }
+#[cfg(test)]
+static NATIVE_SUCCESSOR_WINDOW_OFFERS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static NATIVE_SUCCESSOR_WINDOW_CONFIRMS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 impl OwnerGrantAccess {
     #[cfg(any(unix, test))]
     pub(crate) fn bind_controller_lifetime(self, lifetime: Arc<dyn Fn()->Option<Instant>+Send+Sync>)->Result<Self,NativeError> {
@@ -1034,6 +1041,11 @@ impl OwnerGrantAccess {
     fn offer_window(&self, review: &mut OwnerGrantReview) {
         if review.original.receipt_version >= 2
             && review.original.binding.verified_resource_binding.is_some() {
+            #[cfg(test)]
+            if review.original.succession.is_some() {
+                NATIVE_SUCCESSOR_WINDOW_OFFERS
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            }
             review.native_window = Some(NativeReviewWindow {
                 until: Instant::now() + Duration::from_secs(60),
                 host_gate: self.host_gate.clone(),
@@ -1085,6 +1097,11 @@ impl OwnerGrantAccess {
             OwnerGrantReviewResult::Review(current) => {
                 if !current.same_terms(&review) {
                     return Err(failure(409, "owner_grant_review_changed"));
+                }
+                #[cfg(test)]
+                if current.original.succession.is_some() {
+                    NATIVE_SUCCESSOR_WINDOW_CONFIRMS
+                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                 }
                 access.service().commit_review(&access.registry, *current, facts).await
             }
