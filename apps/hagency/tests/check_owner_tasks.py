@@ -12,6 +12,14 @@ let reply=fn(index,data){H.callbacks[index]({is_ok:true data:data})}
 let connection={id:"pool_original" label:"Pool A" ownerMxid:"@owner:test" executorDeviceId:"device" state:"admitted"}
 '''
 CASES={
+'owner_decision_tracks_actual_reservation': """
+A.reqs_decided({requestId:"r1" approve:true},{definition:{name:"Agent"} requestedTokens:50000 reservationState:"pending"})
+let result=H.reqs.result
+assert(A.reqs_note(result,[{id:"r2" reservationState:"reserved"}]).confirmed==false)
+let refused=A.reqs_note(result,[{id:"r1" reservationState:"refused"}])
+assert(refused.title==A.t("Allocation refused","分配额度被拒绝") && !refused.confirmed)
+assert(A.reqs_note(result,[{id:"r1" reservationState:"reserved"}]).confirmed)
+""",
 'resource_inventory_explains_device_setup': """
 let expected=A.t("Open This Computer and finish device setup for this account.", "请打开「这台电脑」，为当前账号完成设备设置。")
 H.page="resources" A.owner_load_pools()

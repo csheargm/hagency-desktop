@@ -2345,16 +2345,22 @@ A.reqs_counts_reload=fn(){
 A.reqs_decided=fn(args,request){
     let {definition=nil,requestedTokens=nil,poolLabel=""}=request
     let {approve=false}=args
-    H.reqs.result={id:args.requestId approve:approve stopped:false name:if definition==nil {""} else {definition.name} tokens:requestedTokens pool:poolLabel}
+    H.reqs.result={id:args.requestId reservationState:A.recipient_optional(request,"reservationState") approve:approve stopped:false name:if definition==nil {""} else {definition.name} tokens:requestedTokens pool:poolLabel}
 }
 A.reqs_stopped=fn(args,request){
     let {definition=nil,requestedTokens=nil,poolLabel=""}=request
     H.reqs.result={id:args.requestId approve:false stopped:true name:if definition==nil {""} else {definition.name} tokens:requestedTokens pool:poolLabel}
 }
-A.reqs_note=fn(result){
+A.reqs_note=fn(result,rows){
+    let state={reservation:A.recipient_optional(result,"reservationState")}
+    if rows!=nil {for row in rows {if row.id==result.id {state.reservation=A.recipient_optional(row,"reservationState")}}}
     let name=result.name
     if result.stopped {return {title:A.t("Stopped “"+name+"”","已停止「"+name+"」") text:A.t("It takes no new work from this pool. What it was given but hasn’t used goes back to the pool once it finishes up.","它不再从这个资源池接新任务；分给它但没用掉的额度，会在它收尾后回到资源池。")}}
-    if result.approve {return {title:A.t("Approved “"+name+"”","已批准「"+name+"」") text:A.t("This computer holds "+A.tokens(result.tokens)+" for it by itself (keep it on and online); there’s nothing more for you to do.","这台电脑会自动分给它 "+A.tokens(result.tokens)+"（保持开机联网即可），不用你再操作。")}}
+    if result.approve {
+        if state.reservation=="refused" {return {title:A.t("Allocation refused","分配额度被拒绝") text:A.t("The reservation was refused. Open the request to review the reason.","资源池没有分出额度。打开申请可查看原因。") confirmed:false}}
+        if state.reservation=="reserved" {return {title:A.t("Capacity reserved for “"+name+"”","已为「"+name+"」分配额度") text:A.t("The pool reserved "+A.tokens(result.tokens)+" for this Agent.","此 Agent 已从资源池拿到 "+A.tokens(result.tokens)+"。") confirmed:true}}
+        return {title:A.t("Approval recorded","已记录批准决定") text:A.t("Check the request for the reservation result.","请查看申请中的额度分配结果。") confirmed:false}
+    }
     return {title:A.t("Declined “"+name+"”","已拒绝「"+name+"」") text:A.t("The request is closed. Nothing was held from the pool.","申请已关闭，资源池没有分出额度。")}
 }
 A.reqs_split=fn(rows){
@@ -10777,11 +10783,11 @@ A.render_page = fn(){
                     }
                 }}}
                 if r.result!=nil {View{width:Fill height:Fit padding:Inset{top:2}
-                    let note=A.reqs_note(r.result)
+                    let note=A.reqs_note(r.result,r.items)
                     let back=!A.reqs_using_view() && (A.detour_from_request() || A.detour_from_alert())
                     mod.widgets.HagencyList{View{width:Fill height:Fit flow:Down spacing:8 padding:Inset{left:14 right:14 top:12 bottom:12}
                         View{width:Fill height:Fit flow:Right spacing:12 align:Align{y:0.5}
-                            mod.widgets.HagencyRowIcon{draw_bg.color:mod.widgets.RINX_SUCCESS_FG mod.widgets.HagencyRowGlyph{draw_icon.svg:mod.rinx_icons.check}}
+                            mod.widgets.HagencyRowIcon{draw_bg.color:if A.recipient_optional(note,"confirmed")==true || r.result.stopped {mod.widgets.RINX_SUCCESS_FG} else {mod.widgets.RINX_MUTED} mod.widgets.HagencyRowGlyph{draw_icon.svg:if A.recipient_optional(note,"confirmed")==true || r.result.stopped {mod.rinx_icons.check} else {mod.rinx_icons.info}}}
                             View{width:Fill height:Fit flow:Down spacing:3
                                 mod.widgets.HagencyWrapTitle{draw_text.text_style:theme.font_bold{font_size:mod.widgets.RINX_BODY_SIZE} text:note.title}
                                 mod.widgets.HagencyWrapSubtitle{text:note.text}
@@ -10854,10 +10860,10 @@ A.render_page = fn(){
                 }
             }}
             if r.result!=nil && !stop_view {View{width:Fill height:Fit padding:Inset{bottom:6}
-                let note=A.reqs_note(r.result)
-                let yes=r.result.approve
+                let note=A.reqs_note(r.result,r.items)
+                let yes=A.recipient_optional(note,"confirmed")==true
                 mod.widgets.HagencyList{View{width:Fill height:Fit flow:Right spacing:12 padding:Inset{left:14 right:14 top:12 bottom:12} align:Align{y:0.5}
-                    mod.widgets.HagencyRowIcon{draw_bg.color:if yes {mod.widgets.RINX_SUCCESS_FG} else {mod.widgets.RINX_MUTED} mod.widgets.HagencyRowGlyph{draw_icon.svg:if yes {mod.rinx_icons.check} else {mod.rinx_icons.close}}}
+                    mod.widgets.HagencyRowIcon{draw_bg.color:if yes {mod.widgets.RINX_SUCCESS_FG} else {mod.widgets.RINX_MUTED} mod.widgets.HagencyRowGlyph{draw_icon.svg:if yes {mod.rinx_icons.check} else {mod.rinx_icons.info}}}
                     View{width:Fill height:Fit flow:Down spacing:3
                         mod.widgets.HagencyWrapTitle{draw_text.text_style:theme.font_bold{font_size:mod.widgets.RINX_BODY_SIZE} text:note.title}
                         mod.widgets.HagencyWrapSubtitle{text:note.text}
@@ -11555,12 +11561,12 @@ A.render_page = fn(){
                 }
             }}}
             if owner && H.reqs.result!=nil && H.reqs.result.id==r.id {View{width:Fill height:Fit padding:Inset{bottom:4}
-                let note=A.reqs_note(H.reqs.result)
-                let yes=H.reqs.result.approve
+                let note=A.reqs_note(H.reqs.result,[r])
+                let yes=A.recipient_optional(note,"confirmed")==true
                 mod.widgets.HagencyList{View{width:Fill height:Fit flow:Right spacing:12 padding:Inset{left:14 right:14 top:12 bottom:12} align:Align{y:0.5}
-                    mod.widgets.HagencyRowIcon{draw_bg.color:if yes {mod.widgets.RINX_SUCCESS_FG} else {mod.widgets.RINX_MUTED} mod.widgets.HagencyRowGlyph{draw_icon.svg:if yes {mod.rinx_icons.check} else {mod.rinx_icons.close}}}
+                    mod.widgets.HagencyRowIcon{draw_bg.color:if yes {mod.widgets.RINX_SUCCESS_FG} else {mod.widgets.RINX_MUTED} mod.widgets.HagencyRowGlyph{draw_icon.svg:if yes {mod.rinx_icons.check} else {mod.rinx_icons.info}}}
                     View{width:Fill height:Fit flow:Down spacing:3
-                        mod.widgets.HagencyWrapTitle{draw_text.text_style:theme.font_bold{font_size:mod.widgets.RINX_BODY_SIZE} text:if yes {A.t("Approved","已批准")} else {A.t("Declined","已拒绝")}}
+                        mod.widgets.HagencyWrapTitle{draw_text.text_style:theme.font_bold{font_size:mod.widgets.RINX_BODY_SIZE} text:note.title}
                         mod.widgets.HagencyWrapSubtitle{text:note.text}
                     }
                 }}
