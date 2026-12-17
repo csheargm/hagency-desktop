@@ -2682,6 +2682,13 @@ mod session_state_tests {
         app.app_state.logged_in = true;
         app.update_login_visibility(&mut cx);
         draw(&mut cx, &mut app);
+        // The spaces sit behind the rail's "More" item: open it, as the user would.
+        let more = app.ui.widget(&cx, ids!(more_button)).widget_uid();
+        let pressed = cx.capture_actions(|cx| {
+            cx.widget_action(more, crate::shared::navigation_bar_button::NavigationBarButtonAction::Clicked)
+        });
+        AppMain::handle_event(&mut app, &mut cx, &Event::Actions(pressed));
+        draw(&mut cx, &mut app);
         for i in 0..30 {
             enqueue_spaces_list_update(SpacesListUpdate::AddJoinedSpace(test_space(i)));
         }
