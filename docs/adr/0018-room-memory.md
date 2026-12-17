@@ -38,6 +38,12 @@ design for encrypted rooms (an encrypted timeline event wrapping
 timeline scan on the device and key-history handling, and is left to its own
 change. Failing closed was chosen over storing plaintext.
 
+A room that turns on encryption later keeps the plaintext `io.hagency.memory`
+state it already has: it stays on the homeserver, readable there, but Agents
+stop reading it, so it disappears from their prompt and from `memory_list`. It
+is neither migrated nor deleted; removing it (empty content per entry) is a
+person's explicit action.
+
 ## Consequences
 
 - Prompt injection: entries are people-approved, quoted as data and labelled,

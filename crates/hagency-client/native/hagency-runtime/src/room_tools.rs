@@ -301,6 +301,12 @@ impl RoomTools {
     pub fn with_memory(self) -> Self {
         Self { memory: true, ..self }
     }
+    /// Every tool of a personal Agent's session. Its turns and its timer
+    /// wakeups open the same retained session, so both use this one set: a
+    /// session opened with a different set is replaced as "room tools changed".
+    pub fn personal() -> Self {
+        Self::history_and_files().with_timers().with_roles().with_memory()
+    }
     pub fn definitions(self) -> Vec<Value> {
         let mut definitions = vec![history_definition()];
         if self.files {

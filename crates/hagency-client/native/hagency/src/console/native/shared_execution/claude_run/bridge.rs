@@ -400,6 +400,32 @@ fn retry_later(transient: bool, code: &str) -> bool {
     transient || code == "shared_activity_expired_or_changed"
 }
 #[cfg(test)]
+mod room_tests {
+    use super::offered_to_shared_run;
+    use hagency_runtime::room_memory::{MEMORY_LIST_TOOL, MEMORY_PROPOSE_TOOL};
+    use hagency_runtime::room_tools::{ROOM_HISTORY_TOOL, RoomTools};
+    use serde_json::json;
+
+    /// A shared run never reads or proposes room memory, even if a session
+    /// offered it the personal tool set.
+    #[test]
+    fn a_shared_run_answers_room_memory_as_unavailable() {
+        let personal = RoomTools::personal();
+        for (name, arguments) in [
+            (MEMORY_LIST_TOOL, json!({})),
+            (MEMORY_PROPOSE_TOOL, json!({"text":"t","reason":"r"})),
+            ("list_wakeups", json!({})),
+            ("get_room_role", json!({})),
+        ] {
+            let operation = personal.parse(name, &arguments).expect(name);
+            assert!(!offered_to_shared_run(&operation), "{name}");
+            assert!(RoomTools::history_and_files().parse(name, &arguments).is_err(), "{name} is not offered");
+        }
+        let history = personal.parse(ROOM_HISTORY_TOOL, &json!({"cursor":null})).unwrap();
+        assert!(offered_to_shared_run(&history));
+    }
+}
+#[cfg(test)]
 mod permission_tests {
     use super::retry_later;
     #[test]
@@ -523,6 +549,12 @@ impl Drop for Matrix {
         self.card.finish(State::Unknown);
     }
 }
+/// The room tools a shared run serves: history and files. Timers, roles and
+/// room memory are kept by an owner's own host for local Agents; a shared run
+/// answers them as unavailable, whatever tools its session was offered.
+fn offered_to_shared_run(operation: &RoomOperation) -> bool {
+    matches!(operation, RoomOperation::History { .. } | RoomOperation::File(_))
+}
 async fn serve_room(
     live: &Live,
     receiver: &mut tokio::sync::mpsc::Receiver<PendingRoomCall>,
@@ -538,6 +570,7 @@ async fn serve_room(
             _=pending.closed()=>continue,
             result=tokio::time::timeout(Duration::from_secs(60),async{
                 if live.check_held().await.is_err(){return RoomReply::unavailable();}
+                if !offered_to_shared_run(&operation){return RoomReply::unavailable();}
                 let Some(history)=history.as_mut()else{return RoomReply::unavailable()};
                 let text=match &operation{
                     RoomOperation::History{cursor}=>match history.read(cursor.as_deref()).await{Ok(v)=>v,Err(_)=>return RoomReply::unavailable()},

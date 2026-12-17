@@ -465,33 +465,10 @@ async fn drive<H: Host, C: Capture>(
                     // this dispatch's room authority. External MCP tools still
                     // use the owner's ordinary permission policy below.
                     if let Some(name) = tool_name.strip_prefix("mcp__hagency_matrix__") {
-                        use hagency_runtime::{
-                            room_memory::MemoryOperation,
-                            room_tools::{
-                                RoomOperation, RoomRoleOperation, RoomTimerOperation, RoomTools,
-                            },
-                        };
-                        let operation = RoomTools::history_and_files()
-                            .with_timers()
-                            .with_roles()
-                            .with_memory()
-                            .parse(name, &input);
-                        // A timer set or removed on the word of a peer
-                        // session would later act as the session's own, a
-                        // role saved on its word would be handed to every
-                        // later conversation of the room, and a memory
-                        // proposal would post a card to the room: in such a
-                        // turn each is the owner's to decide, below.
-                        let peer_timer = outside
-                            && match &operation {
-                                Ok(RoomOperation::Timer(timer)) => !matches!(timer,
-                                    RoomTimerOperation::ListWakeups {} | RoomTimerOperation::Invalid { .. }),
-                                Ok(RoomOperation::Role(role)) => matches!(role, RoomRoleOperation::Set { .. }),
-                                Ok(RoomOperation::Memory(op)) => {
-                                    matches!(op, MemoryOperation::Propose { .. })
-                                }
-                                _ => false,
-                            };
+                        let operation =
+                            hagency_runtime::room_tools::RoomTools::personal().parse(name, &input);
+                        let peer_timer =
+                            outside && owner_decides_on_peer_word(operation.as_ref().ok());
                         if !peer_timer {
                             return Decision::Tool(ToolAnswer::allowed(
                                 queue.room.is_some() && operation.is_ok(),
@@ -691,5 +668,52 @@ async fn drive<H: Host, C: Capture>(
             }
             _ => {}
         }
+    }
+}
+
+/// Whether a room tool call in a turn that holds a peer session's message is
+/// the owner's to decide instead of running unasked. A timer set or removed on
+/// the word of a peer session would later act as the session's own, a role
+/// saved on its word would be handed to every later conversation of the room,
+/// and a memory proposal would post a card to the room. Reads run unasked.
+fn owner_decides_on_peer_word(operation: Option<&hagency_runtime::room_tools::RoomOperation>) -> bool {
+    use hagency_runtime::{
+        room_memory::MemoryOperation,
+        room_tools::{RoomOperation, RoomRoleOperation, RoomTimerOperation},
+    };
+    match operation {
+        Some(RoomOperation::Timer(timer)) => {
+            !matches!(timer, RoomTimerOperation::ListWakeups {} | RoomTimerOperation::Invalid { .. })
+        }
+        Some(RoomOperation::Role(role)) => matches!(role, RoomRoleOperation::Set { .. }),
+        Some(RoomOperation::Memory(op)) => matches!(op, MemoryOperation::Propose { .. }),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::owner_decides_on_peer_word;
+    use hagency_runtime::room_memory::{MEMORY_LIST_TOOL, MEMORY_PROPOSE_TOOL};
+    use hagency_runtime::room_tools::{ROOM_HISTORY_TOOL, RoomTools};
+    use serde_json::json;
+
+    /// A peer session's message must not make the Agent post a memory card to
+    /// the room unasked; listing memory, like reading history, stays unasked.
+    #[test]
+    fn a_peer_sessions_word_cannot_propose_memory_unasked() {
+        let tools = RoomTools::personal();
+        let decides = |name: &str, arguments: serde_json::Value| {
+            let operation = tools.parse(name, &arguments);
+            assert!(operation.is_ok(), "{name} parses");
+            owner_decides_on_peer_word(operation.as_ref().ok())
+        };
+        assert!(decides(MEMORY_PROPOSE_TOOL, json!({"text":"Ship on Fridays","reason":"a peer said so"})));
+        assert!(!decides(MEMORY_LIST_TOOL, json!({})));
+        assert!(!decides(ROOM_HISTORY_TOOL, json!({"cursor":null})));
+        assert!(decides("set_room_role", json!({"role":"reviewer"})));
+        assert!(!decides("get_room_role", json!({})));
+        assert!(!decides("list_wakeups", json!({})));
+        assert!(!owner_decides_on_peer_word(None), "an unparsed call is refused, not escalated");
     }
 }
