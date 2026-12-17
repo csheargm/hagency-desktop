@@ -668,7 +668,9 @@ impl Io {
     /// (`wall_held`). Only it counts a sleep of the computer that falls
     /// between two of these; read on the other clock alone, the renewal was
     /// sent again, and the turn worked on, for as long as the lease had been
-    /// left before the sleep.
+    /// left before the sleep. It is also read each second while a renewal is
+    /// under way (`wall_looked`): one under way across a sleep gives up within
+    /// a second of waking, not at the request's own timeout.
     pub(super) async fn upload_renewal<T: DeserializeOwned>(
         &self,
         mut b: Bound,
@@ -682,7 +684,7 @@ impl Io {
         };
         loop {
             wall_held("renewal", until, wall_end_ms)?;
-            let error = match b.upload(action(), until).await {
+            let error = match wall_looked("renewal", until, wall_end_ms, b.upload(action(), until)).await {
                 Ok(reply) => return Ok((b, reply)),
                 Err(error) => error,
             };
@@ -729,6 +731,42 @@ pub(super) fn wall_held(step: &'static str, until: Instant, wall_end_ms: u64) ->
         "An activity lease has ended on the wall clock; the step under it is not taken"
     );
     Err(failure(409, "shared_execution_expired"))
+}
+/// How often a wait under an activity lease looks at the wall clock. The
+/// wait's timers count only awake time. After a sleep through the lease's
+/// end, they first fire at its next renewal moment, up to ten seconds of
+/// awake time later. Looked at each second, the turn ends within a second
+/// of waking.
+pub(super) const WALL_LOOK: std::time::Duration = std::time::Duration::from_secs(1);
+/// A wait's look at the wall clock: `wall_held` for the turn under the lease,
+/// after setting `next`, the moment of the next look. A wait looks when it
+/// begins, so a run of short waits looks as often as one long wait does.
+pub(super) fn wall_look(next: &mut Instant, until: Instant, wall_end_ms: u64) -> Result<(), NativeError> {
+    *next = Instant::now() + WALL_LOOK;
+    wall_held("wait", until, wall_end_ms)
+}
+/// A request under an activity lease with the wall clock read beside it
+/// each second, as a wait reads it (`WALL_LOOK`). Its step read the wall
+/// clock just before sending, so the first look is a second in. Once that
+/// clock has ended the lease, the request is given up with
+/// `shared_execution_expired`, as a step under such a lease is refused.
+pub(super) async fn wall_looked<T>(
+    step: &'static str,
+    until: Instant,
+    wall_end_ms: u64,
+    request: impl std::future::Future<Output = Result<T, NativeError>>,
+) -> Result<T, NativeError> {
+    tokio::pin!(request);
+    let mut look = Instant::now() + WALL_LOOK;
+    loop {
+        tokio::select! {biased;
+            result = &mut request => return result,
+            _ = tokio::time::sleep_until(look.into()) => {
+                look = Instant::now() + WALL_LOOK;
+                wall_held(step, until, wall_end_ms)?;
+            }
+        }
+    }
 }
 /// The lease a Codex turn holds now, by its ends on both clocks, for the
 /// steps that run while the driver renews that lease beside them: the run
@@ -1549,6 +1587,8 @@ mod lease_tests {
         let ended = wall_held("proof", until, local).unwrap_err();
         assert_eq!((ended.status, ended.code.as_str()), (409, "shared_execution_expired"));
         assert!(Held::new(until, local).check("control").is_err());
+        let mut next = Instant::now();
+        assert!(wall_look(&mut next, until, local).is_err());
         assert!(wall_held("proof", until, stated).is_ok());
     }
 
@@ -1669,6 +1709,46 @@ mod settle_tests {
         assert_eq!((ended.status, ended.code.as_str()), (409, "shared_execution_expired"));
         held.renewed(until, now + 3_600_000);
         assert!(beside.check("control").is_ok());
+    }
+
+    /// A wait's look at the wall clock sets its next look a second ahead,
+    /// and ends the turn once that clock has ended the lease.
+    #[test]
+    fn a_wait_looks_at_the_wall_clock_once_a_second() {
+        let now = hagency_store::owner_resources::wall_clock_ms().unwrap();
+        let until = Instant::now() + Duration::from_secs(100);
+        let mut next = Instant::now();
+        assert!(wall_look(&mut next, until, now + 3_600_000).is_ok());
+        let ahead = next.saturating_duration_since(Instant::now());
+        assert!(ahead > Duration::from_millis(500) && ahead <= WALL_LOOK, "{ahead:?}");
+        let ended = wall_look(&mut next, until, now - 1).unwrap_err();
+        assert_eq!((ended.status, ended.code.as_str()), (409, "shared_execution_expired"));
+    }
+
+    /// A renewal under way across a sleep of the computer gets no answer
+    /// until its own timeout. Read beside it each second, the wall clock
+    /// gives it up within a second of the lease's end there. A request under
+    /// a lease that clock still holds is awaited to its answer.
+    #[tokio::test]
+    async fn a_request_under_way_is_given_up_once_the_wall_clock_ends_its_lease() {
+        let now = hagency_store::owner_resources::wall_clock_ms().unwrap();
+        let until = Instant::now() + Duration::from_secs(100);
+        let began = Instant::now();
+        let unanswered = std::future::pending::<Result<(), NativeError>>();
+        let ended = tokio::time::timeout(Duration::from_secs(10), wall_looked("renewal", until, now + 1_200, unanswered))
+            .await
+            .expect("a look gives the request up")
+            .unwrap_err();
+        let took = began.elapsed();
+        assert_eq!((ended.status, ended.code.as_str()), (409, "shared_execution_expired"));
+        assert!(took >= Duration::from_millis(1_100) && took < Duration::from_secs(5), "{took:?}");
+        let answered = wall_looked("renewal", until, now + 3_600_000, async {
+            tokio::time::sleep(Duration::from_millis(1_500)).await;
+            Ok::<_, NativeError>(7)
+        })
+        .await
+        .unwrap();
+        assert_eq!(answered, 7);
     }
 
     /// A request that left and got no answer was not refused. The step is
