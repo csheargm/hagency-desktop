@@ -752,12 +752,21 @@ script_mod! {
         // full-width, top-left after the first render.
         mod.widgets.RinxKeyButton = set_type_default() do #(MiniAppButton::register_widget(vm)) {
             ..mod.widgets.RinxButton,
+            ..mod.widgets.RinxFocusButton,
             ..mod.widgets.Button,
             ..mod.widgets.ButtonFlat,
+            // Mini-app buttons draw the focus ring and still mix their own focus
+            // colors: bundle buttons with their own pixel (the Hagency alert card)
+            // show keyboard focus only through `self.focus`.
+            animator +: {focus: {
+                default: @off
+                off: AnimatorState {from: {all: Snap} apply: {draw_bg: {focus: 0.0 focus_ring: 0.0} draw_text: {focus: 0.0}}}
+                on: AnimatorState {from: {all: Snap} apply: {draw_bg: {focus: 1.0 focus_ring: 1.0} draw_text: {focus: 1.0}}}
+            }}
         }
         mod.widgets.RinxKeyPrimaryButton = mod.widgets.RinxKeyButton {
             draw_bg +: {color: mod.widgets.RINX_ACCENT color_focus: mod.widgets.RINX_ACCENT color_hover: mod.widgets.RINX_ACCENT_HOVER color_down: mod.widgets.RINX_ACCENT_DOWN
-                border_color: mod.widgets.RINX_ACCENT border_color_hover: mod.widgets.RINX_ACCENT_HOVER border_color_down: mod.widgets.RINX_ACCENT_DOWN border_color_focus: mod.widgets.RINX_ON_ACCENT}
+                border_color: mod.widgets.RINX_ACCENT border_color_hover: mod.widgets.RINX_ACCENT_HOVER border_color_down: mod.widgets.RINX_ACCENT_DOWN border_color_focus: mod.widgets.RINX_ACCENT}
             draw_text +: {color: mod.widgets.RINX_ON_ACCENT color_hover: mod.widgets.RINX_ON_ACCENT color_down: mod.widgets.RINX_ON_ACCENT color_focus: mod.widgets.RINX_ON_ACCENT}
             draw_icon +: {color: mod.widgets.RINX_ON_ACCENT}
         }
@@ -767,11 +776,11 @@ mod.widgets.RinxToggle = mod.widgets.RinxKeyButton{height:max(44,mod.widgets.RIN
             let sdf=Sdf2d.viewport(self.pos * self.rect_size)
             let y=self.rect_size.y * 0.5
             sdf.box(1.0,1.0,self.rect_size.x-2.0,self.rect_size.y-2.0,6.0)
-            sdf.fill_keep(self.color.mix(self.color_hover,self.hover))
-            sdf.stroke(self.accent, self.focus)
+            let fill = self.color.mix(self.color_hover, self.hover)
+            sdf.fill(fill)
             sdf.box(12.0,y-10.0,34.0,20.0,10.0) sdf.fill(self.muted.mix(self.accent,self.selected).mix(self.muted,self.disabled))
             sdf.circle(22.0+14.0*self.selected,y,7.0) sdf.fill(self.knob)
-            return sdf.result
+            return self.draw_focus_ring(sdf.result, fill)
         }
     }
 }
@@ -788,7 +797,7 @@ mod.widgets.RinxSwitch = mod.widgets.RinxKeyButton{width:51 height:44 text:"" pa
             sdf.circle(2.5+r+(self.rect_size.x-5.0-2.0*r)*self.selected,y0+h*0.5,r)
             sdf.fill(self.knob)
             // Disabled switches fade as a whole, in either position.
-            return sdf.result*(1.0-0.5*self.disabled)
+            return self.draw_focus_ring(sdf.result*(1.0-0.5*self.disabled), #0000)
         }
     }
 }

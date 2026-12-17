@@ -766,3 +766,38 @@ fn alert_card_buttons_compile_flat_shader_and_bind_corner_radii() {
     assert!(err.contains("box_all_missing"), "unexpected shader error: {err}");
     bad_card.set_text(&mut bad_cx, "");
 }
+
+/// Keyboard focus on a mini-app button draws the focus ring and still drives
+/// the button's own `focus` mix: the Hagency alert card's flat shader tints
+/// its face only through `self.focus`. A desktop icon button keeps the
+/// ring-only focus (no face change).
+#[test]
+fn key_button_focus_drives_the_ring_and_the_face_mix() {
+    let source = include_str!("../../apps/hagency/bundle/main.splash");
+    let (mut cx, _card) = fixture_with_open(source, OPEN);
+    let (key, icon) = cx.with_vm(|vm| {
+        let key = vm.eval(script! {use mod.prelude.widgets.* use mod.widgets.* RinxKeyButton{text: "Key"}});
+        let key = WidgetRef::script_from_value(vm, key);
+        let icon = vm.eval(script! {use mod.prelude.widgets.* use mod.widgets.* RobrixIconButton{text: "Icon"}});
+        (key, WidgetRef::script_from_value(vm, icon))
+    });
+    fn read(cx: &mut Cx, draw: &DrawVars, id: &str) -> f32 {
+        let mut value = [-1.0f32];
+        draw.get_instance(cx, LiveId::from_str(id), &mut value);
+        value[0]
+    }
+    {
+        let mut button = key.borrow_mut::<crate::miniapps::design::MiniAppButton>().expect("MiniAppButton");
+        assert_eq!(read(&mut cx, &button.draw_bg.draw_vars, "focus"), 0.0);
+        button.animator_cut(&mut cx, ids!(focus.on));
+        assert_eq!(read(&mut cx, &button.draw_bg.draw_vars, "focus"), 1.0, "key button face focus mix");
+        assert_eq!(read(&mut cx, &button.draw_bg.draw_vars, "focus_ring"), 1.0, "key button focus ring");
+        button.animator_cut(&mut cx, ids!(focus.off));
+        assert_eq!(read(&mut cx, &button.draw_bg.draw_vars, "focus"), 0.0);
+        assert_eq!(read(&mut cx, &button.draw_bg.draw_vars, "focus_ring"), 0.0);
+    }
+    let mut button = icon.borrow_mut::<Button>().expect("Button");
+    button.animator_cut(&mut cx, ids!(focus.on));
+    assert_eq!(read(&mut cx, &button.draw_bg.draw_vars, "focus_ring"), 1.0, "icon button focus ring");
+    assert_eq!(read(&mut cx, &button.draw_bg.draw_vars, "focus"), 0.0, "icon button keeps its face on focus");
+}
