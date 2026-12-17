@@ -139,7 +139,9 @@ pub(in crate::console) struct CardHost {
     initial: Card,
     text: hagency_runtime::live_text::LiveText,
     messages: Option<Arc<super::messages::Outbox>>,
-    text_seen: StdMutex<(u64, Instant)>,
+    /// Text revision last applied, when the text was last checked, and when
+    /// the card was last edited for it.
+    text_seen: StdMutex<(u64, Instant, Option<Instant>)>,
     started: Instant,
     state: StdMutex<Option<(Arc<e2ee::AgentDevice>, PathBuf, Record)>>,
     receipts: StdMutex<Vec<PendingReceipt>>,
@@ -159,12 +161,58 @@ fn live_progress(
     if steps == 0 {
         return shown.cloned();
     }
+    // One line of plain text: control characters (newlines, escapes) become spaces.
+    let step: String = step.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
     let mut end = step.len().min(crate::agent_run_controls::MAX_STEP_BYTES);
     while !step.is_char_boundary(end) {
         end -= 1;
     }
     let step = step[..end].to_owned();
     Some(crate::agent_run_controls::Progress { step, steps, elapsed_secs: None })
+}
+/// How often the text is checked for a card edit.
+const TEXT_CHECK_INTERVAL: Duration = Duration::from_millis(1500);
+/// The least time between two card edits that only move the live step. Every
+/// edit is a room message, and homeservers limit messages per user (Synapse
+/// by default allows about one each 5 s after a short burst); new answer text
+/// and state changes are not held back.
+const STEP_EDIT_INTERVAL: Duration = Duration::from_secs(5);
+#[derive(Debug, PartialEq, Eq)]
+enum Refresh {
+    /// Edit the card now.
+    Edit,
+    /// Only the step moved and the last edit is recent: keep it for later.
+    Defer,
+    Unchanged,
+}
+fn refresh_kind(text_changed: bool, progress_changed: bool, since_edit: Option<Duration>) -> Refresh {
+    match (text_changed, progress_changed) {
+        (true, _) => Refresh::Edit,
+        (false, true) if since_edit.is_none_or(|d| d >= STEP_EDIT_INTERVAL) => Refresh::Edit,
+        (false, true) => Refresh::Defer,
+        (false, false) => Refresh::Unchanged,
+    }
+}
+#[cfg(test)]
+#[test]
+fn step_only_edits_are_spaced_but_text_edits_are_not() {
+    let soon = Some(Duration::from_secs(2));
+    assert_eq!(refresh_kind(false, true, soon), Refresh::Defer, "a step change 2 s after an edit waits");
+    assert_eq!(refresh_kind(false, true, Some(STEP_EDIT_INTERVAL)), Refresh::Edit);
+    assert_eq!(refresh_kind(false, true, None), Refresh::Edit, "the first step shows at once");
+    assert_eq!(refresh_kind(true, false, soon), Refresh::Edit, "new answer text is not held back");
+    assert_eq!(refresh_kind(true, true, soon), Refresh::Edit);
+    assert_eq!(refresh_kind(false, false, None), Refresh::Unchanged);
+    assert!(STEP_EDIT_INTERVAL >= Duration::from_secs(5) && TEXT_CHECK_INTERVAL < STEP_EDIT_INTERVAL);
+}
+#[cfg(test)]
+#[test]
+fn a_step_is_one_line_without_control_characters() {
+    let text = hagency_runtime::live_text::LiveText::default();
+    text.step("run \u{1b}[31mtests\tnow\u{7}");
+    let progress = live_progress(&text, None).unwrap();
+    assert!(!progress.step.chars().any(char::is_control), "{:?}", progress.step);
+    assert!(progress.step.contains("tests") && progress.step.contains("now"));
 }
 /// The finished summary ("Done in 41 s · 9 steps"); a run without steps
 /// keeps the plain completion state instead of a "0 steps" summary.
@@ -196,7 +244,7 @@ impl CardHost {
             initial: card,
             text: Default::default(),
             messages: None,
-            text_seen: StdMutex::new((0, Instant::now())),
+            text_seen: StdMutex::new((0, Instant::now(), None)),
             started: Instant::now(),
             state: StdMutex::new(None),
             receipts: StdMutex::new(Vec::new()),
@@ -217,7 +265,7 @@ impl CardHost {
     }
     fn refresh_text(&self) {
         let mut seen = self.text_seen.lock().unwrap_or_else(|e| e.into_inner());
-        if seen.0 != 0 && seen.1.elapsed() < Duration::from_millis(1500) {
+        if seen.0 != 0 && seen.1.elapsed() < TEXT_CHECK_INTERVAL {
             return;
         }
         let Some((revision, text)) = self.text.since(seen.0) else {
@@ -228,14 +276,24 @@ impl CardHost {
             && record.card.state.active()
         {
             let progress = live_progress(&self.text, record.card.progress.as_ref());
-            if record.card.preview != text || record.card.progress != progress {
-                record.card.preview = text;
-                record.card.progress = progress;
-                record.card.fit_display();
-                record.card.revision += 1;
+            let kind = refresh_kind(record.card.preview != text, record.card.progress != progress, seen.2.map(|t| t.elapsed()));
+            match kind {
+                Refresh::Edit => {
+                    record.card.preview = text;
+                    record.card.progress = progress;
+                    record.card.fit_display();
+                    record.card.revision += 1;
+                    seen.2 = Some(Instant::now());
+                }
+                // The revision stays unseen, so a later check applies the step.
+                Refresh::Defer => {
+                    seen.1 = Instant::now();
+                    return;
+                }
+                Refresh::Unchanged => {}
             }
         }
-        *seen = (revision, Instant::now());
+        (seen.0, seen.1) = (revision, Instant::now());
     }
     pub(in crate::console) fn open(&self, device: Arc<e2ee::AgentDevice>) -> Result<(), ()> {
         let path = path(&device, &self.initial);

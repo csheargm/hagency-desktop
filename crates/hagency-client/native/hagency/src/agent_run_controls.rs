@@ -98,9 +98,10 @@ pub struct Card {
     pub progress: Option<Progress>,
 }
 /// What the run card shows beside its state: "Working… <step>" while it runs,
-/// "Done in 41 s · 9 steps" once it completes.
+/// "Done in 41 s · 9 steps" once it completes. Open to new fields: a later
+/// Agent may send more, and this desktop still shows what it knows.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct Progress {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub step: String,
@@ -428,6 +429,10 @@ pub(crate) mod tests {
         let mut oversized = content.clone();
         oversized[PROGRESS_KEY]["step"] = json!("x".repeat(MAX_STEP_BYTES + 1));
         assert_eq!(Card::from_content(&oversized).unwrap().progress, None);
+        // Forward compatible: a field from a later Agent does not drop the progress.
+        let mut newer = content.clone();
+        newer[PROGRESS_KEY]["phase"] = json!("testing");
+        assert_eq!(Card::from_content(&newer).unwrap().progress, card.progress);
     }
     #[test]
     fn receipt_history_keeps_card_edits_within_the_wire_budget() {

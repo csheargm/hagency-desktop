@@ -47,6 +47,15 @@ const LEAKS: &[(&str, &[&str])] = &[
     ("curl -H 'Authorization: Bearer sk.secret1234567890abcd' https://api.example/", &["secret1234567890abcd"]),
     ("curl -H \"Authorization: Bearer eyJhbGciOi.eyJzdWIiOi.c2lnbmF0dXJl\" https://x/", &["eyJzdWIiOi"]),
     ("curl -H 'X-Api-Key: a.b.c.secretvalue123' https://x/", &["secretvalue123"]),
+    // Short values under names the first list missed (review, 17 Dec).
+    ("DB_PASS=hunter2 ./migrate", &["hunter2"]),
+    ("tool --pass hunter2", &["hunter2"]),
+    ("PRIVATE_KEY=short make deploy", &["short"]),
+    ("tool --key k3y run", &["k3y"]),
+    ("KEY=k3y ./run", &["k3y"]),
+    ("ssh-add --passphrase hunter2", &["hunter2"]),
+    ("SESSION_ID=abc123 curl https://x/", &["abc123"]),
+    ("tool --private-key=k3y", &["k3y"]),
 ];
 
 #[test]
@@ -84,4 +93,24 @@ fn local_home_directory_prefixes_are_generalized_to_tilde() {
     assert_eq!(redact("open file:///Users/alice/report.html"), "open file://~/report.html");
     assert_eq!(redact("cat /Users/alice/文档/说明.md"), "cat ~/文档/说明.md");
     assert_eq!(redact(r"type C:\中文\文档.txt"), r"type C:\中文\文档.txt");
+}
+
+/// Review fix (17 Dec): paths after `@`, `>`, `<`, `|` and glued one-letter
+/// options kept the user name, and a quoted Windows name with a space kept
+/// its second half.
+#[test]
+fn home_directories_after_redirects_options_and_in_quoted_names_are_generalized() {
+    assert_eq!(redact("cc @/Users/alice/args.txt"), "cc @~/args.txt");
+    assert_eq!(redact("echo hi >/home/bob/out.log"), "echo hi >~/out.log");
+    assert_eq!(redact("sort </home/bob/in.txt"), "sort <~/in.txt");
+    assert_eq!(redact("cc -I/Users/alice/include -L/home/bob/lib x.c"), "cc -I~/include -L~/lib x.c");
+    assert_eq!(redact(r#"type "C:\Users\John Smith\app\a.toml""#), r#"type "~/app\a.toml""#);
+    assert_eq!(redact(r#"cat "/Users/Ann Lee/notes.md""#), r#"cat "~/notes.md""#);
+    for (text, name) in [("cc @/Users/alice/a", "alice"), ("x >/home/bob/y", "bob"), ("y |/home/bob/z", "bob"),
+        (r#"type "C:\Users\John Smith\a""#, "Smith"), (r#"cat "/Users/Ann Lee/n""#, "Lee")] {
+        assert!(!redact(text).contains(name), "{text:?} leaks {name}: {}", redact(text));
+    }
+    // Not a path start: a URL path and a word that merely contains a dash.
+    assert_eq!(redact("curl https://a-b.io/home/bob/x"), "curl https://a-b.io/home/bob/x");
+    assert_eq!(redact("see x-y/home/bob"), "see x-y/home/bob");
 }

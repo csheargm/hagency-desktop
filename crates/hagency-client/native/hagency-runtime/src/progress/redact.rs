@@ -5,9 +5,15 @@
 
 /// What a removed secret reads as.
 pub const REDACTED: &str = "[redacted]";
-/// Names that mark the value after them as secret.
-const SECRET_NAMES: [&str; 10] =
-    ["token", "secret", "passw", "pwd", "apikey", "api_key", "api-key", "auth", "credential", "cookie"];
+/// Names that mark the value after them as secret, anywhere in a name
+/// (`DB_PASS`, `PRIVATE_KEY`, `--ssh-key`, `SESSION_ID`).
+const SECRET_NAMES: [&str; 15] = [
+    "token", "secret", "pass", "passphrase", "pwd", "apikey", "api_key", "api-key", "_key", "-key", "auth",
+    "credential", "cookie", "private", "session",
+];
+/// Names that are secret only on their own (`--key x`, `KEY=x`), not inside
+/// other words (`keyboard`, `monkey`).
+const SECRET_WHOLE_NAMES: [&str; 2] = ["key", "pw"];
 /// Words that announce a credential right after them (`Bearer x`, `Basic x`).
 const AUTH_SCHEMES: [&str; 4] = ["bearer", "basic", "token", "digest"];
 /// Prefixes of well-known credentials (OpenAI, Anthropic, GitHub, GitLab, Slack, AWS, Google, JWT).
@@ -34,7 +40,7 @@ const SEPARATORS: [&str; 5] = ["|", "||", "&&", ";", "&"];
 
 fn secret_name(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
-    SECRET_NAMES.iter().any(|n| name.contains(n))
+    SECRET_NAMES.iter().any(|n| name.contains(n)) || SECRET_WHOLE_NAMES.contains(&name.as_str())
 }
 fn quotes(c: char) -> bool {
     matches!(c, '\'' | '"' | '`')
@@ -211,19 +217,39 @@ fn words(text: &str) -> Vec<String> {
     out
 }
 
-/// True when `before` ends at a path-start boundary (not inside a URL path).
+/// True when `before` ends at a path-start boundary (not inside a URL path):
+/// a separator or quote, a redirect or pipe (`>/home/x`, `|/Users/x`), an
+/// `@` (`@/Users/x/args.txt`), `file://`, or a one-letter option glued to the
+/// path (`-I/Users/x/include`, `-L/home/x/lib`).
 fn is_home_path_boundary(before: &str) -> bool {
-    match before.chars().next_back() {
+    let mut back = before.chars().rev();
+    match back.next() {
         None => true,
         Some(c)
             if c.is_whitespace()
-                || matches!(c, '\'' | '"' | '`' | '=' | ':' | ';' | ',' | '(' | '[' | '{') =>
+                || matches!(c, '\'' | '"' | '`' | '=' | ':' | ';' | ',' | '(' | '[' | '{' | '@' | '>' | '<' | '|') =>
         {
             true
         }
         Some('/') => before.ends_with("file://"),
+        Some(c) if c.is_ascii_alphabetic() => {
+            back.next() == Some('-') && back.next().is_none_or(|c| c.is_whitespace() || quotes(c))
+        }
         _ => false,
     }
+}
+/// The user name's length after a home prefix. Outside quotes it ends at
+/// whitespace or punctuation. Inside quotes a name may hold spaces
+/// (`"C:\Users\John Smith\app"`), so it runs to the next `/` or `\`, or to
+/// the closing quote.
+fn home_name_len(after: &str, open: Option<char>) -> usize {
+    let end = match open {
+        Some(quote) => after.find(|c: char| matches!(c, '/' | '\\') || c == quote),
+        None => after.find(|c: char| {
+            c.is_whitespace() || matches!(c, '/' | '\\' | '\'' | '"' | '`' | ':' | ';' | ',' | ')' | ']' | '}')
+        }),
+    };
+    end.unwrap_or(after.len())
 }
 
 /// Match a macOS (`/Users/`), Linux (`/home/`), or Windows (`C:\Users\` / `C:/Users/`)
@@ -254,18 +280,15 @@ fn home_prefix_len(rest: &str) -> Option<usize> {
 pub fn redact_home_paths(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut idx = 0;
+    // The quote this position is inside, if any.
+    let mut open: Option<char> = None;
     while idx < text.len() {
         let rest = &text[idx..];
         if is_home_path_boundary(&text[..idx])
             && let Some(prefix_len) = home_prefix_len(rest)
         {
             let after_prefix = &rest[prefix_len..];
-            let name_len = after_prefix
-                .find(|c: char| {
-                    c.is_whitespace()
-                        || matches!(c, '/' | '\\' | '\'' | '"' | '`' | ':' | ';' | ',' | ')' | ']' | '}')
-                })
-                .unwrap_or(after_prefix.len());
+            let name_len = home_name_len(after_prefix, open);
             let name = &after_prefix[..name_len];
             if !name.is_empty() && name != "." && name != ".." {
                 let consumed = prefix_len + name_len;
@@ -281,6 +304,13 @@ pub fn redact_home_paths(text: &str) -> String {
             }
         }
         let ch = rest.chars().next().expect("idx < text.len()");
+        if quotes(ch) {
+            open = match open {
+                Some(q) if q == ch => None,
+                None => Some(ch),
+                inner => inner,
+            };
+        }
         out.push(ch);
         idx += ch.len_utf8();
     }
@@ -295,6 +325,9 @@ pub fn redact(text: &str) -> String {
     let mut hide_next = false;
     let mut out = Vec::new();
     for tok in words(text) {
+        // A quoted path keeps its spaces only as one word: generalize it before
+        // the quoted span is split and scrubbed as its own command.
+        let tok = if tok.contains(quotes) { redact_home_paths(&tok) } else { tok };
         if std::mem::take(&mut hide_next) {
             hide_next = scheme(&tok);
             out.push(REDACTED.to_owned());
