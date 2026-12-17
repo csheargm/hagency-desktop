@@ -160,11 +160,22 @@ async fn observe_quota_with_identity(
     let proof = repeated_identity.map(|identity| identity.proof(deadline)).transpose()?;
     Ok((observed_quota(last, &repeated)?, proof))
 }
+#[cfg(test)]
 async fn observe(
     process: &mut Process,
     paths: &ProviderPaths,
     deadline: Instant,
 ) -> Result<VerifiedProviderAccount, ProviderError> {
+    observe_with_proof(process, paths, deadline, false)
+        .await
+        .map(|(proof, _)| proof)
+}
+async fn observe_with_proof(
+    process: &mut Process,
+    paths: &ProviderPaths,
+    deadline: Instant,
+    fresh_proof: bool,
+) -> Result<(VerifiedProviderAccount, Instant), ProviderError> {
     // Keep proof issuance stricter than telemetry: quota reports without a
     // public stable subject can be displayed but never enroll capacity.
     selected_reference(&paths.codex_home, paths.shared)?;
@@ -177,7 +188,8 @@ async fn observe(
     if first != middle || first != last || quota.0 != repeated.0 {
         return Err(failure(409, "provider_account_changed"));
     }
-    quota.proof(deadline)
+    let proof_until = resource_proof_deadline(Instant::now(), deadline, fresh_proof)?;
+    Ok((quota.proof(proof_until)?, proof_until))
 }
 
 /// Native host only: no JSON command can obtain or submit an identity proof.
@@ -193,6 +205,15 @@ pub(in crate::console) async fn verify_runtime(
     console: &Console,
     cookie: &str,
     runtime: hagency_agent_local::runtime::Kind,
+) -> Result<(VerifiedProviderAccount, Instant), ProviderError> {
+    verify_runtime_proof(console, cookie, runtime, false).await
+}
+
+pub(in crate::console) async fn verify_runtime_proof(
+    console: &Console,
+    cookie: &str,
+    runtime: hagency_agent_local::runtime::Kind,
+    fresh_proof: bool,
 ) -> Result<(VerifiedProviderAccount, Instant), ProviderError> {
     use hagency_agent_local::runtime::Kind;
     if !matches!(runtime, Kind::Codex | Kind::Claude | Kind::Antigravity) {
@@ -236,13 +257,24 @@ pub(in crate::console) async fn verify_runtime(
         _ => Err(unavailable()),
     };
     let paths = select()?;
-    let deadline = device
-        .valid_until()
-        .min(Instant::now() + Duration::from_secs(30));
+    let codex_fresh = fresh_proof && runtime == Kind::Codex;
+    let budget = if codex_fresh {
+        super::managed::RESOURCE_IDENTITY_TIMEOUT
+    } else {
+        Duration::from_secs(25)
+    };
+    let deadline = device.valid_until().min(
+        Instant::now()
+            + if codex_fresh {
+                super::managed::RESOURCE_IDENTITY_TIMEOUT
+            } else {
+                Duration::from_secs(30)
+            },
+    );
     // A short-lived child prevents cached identity from another profile/session
     // being adopted. Shared homes use the existing sealed backend-origin and
     // no-tools configuration. Dedicated homes reject ambient configuration.
-    let result = tokio::time::timeout(Duration::from_secs(25), async {
+    let result = tokio::time::timeout(budget, async {
         if runtime == Kind::Claude {
             let binding = super::claude_identity::observe(&paths, deadline).await?;
             let proof = VerifiedProviderAccount::from_claude_binding(binding).map_err(|_| unavailable())?;
@@ -250,7 +282,7 @@ pub(in crate::console) async fn verify_runtime(
             if current.home != paths.home || current.codex_home != paths.codex_home
                 || current.credential_ref != paths.credential_ref || current.shared != paths.shared
             { return Err(failure(409, "provider_account_changed")); }
-            return Ok(proof);
+            return Ok((proof, deadline));
         }
         if runtime == Kind::Antigravity {
             let (proof, _, _) = super::antigravity_identity::observe(&paths, deadline).await?;
@@ -262,10 +294,10 @@ pub(in crate::console) async fn verify_runtime(
             {
                 return Err(failure(409, "provider_account_changed"));
             }
-            return Ok(proof);
+            return Ok((proof, deadline));
         }
         let mut process = Process::spawn_inner(&paths, &executable().await?, true, tasks).await?;
-        let result = observe(&mut process, &paths, deadline).await;
+        let result = observe_with_proof(&mut process, &paths, deadline, codex_fresh).await;
         let _ = process.child.kill().await;
         result
     })
@@ -285,12 +317,13 @@ pub(in crate::console) async fn verify_runtime(
     {
         return Err(failure(401, "owner_authorization_required"));
     }
-    result
-        .map(|proof| (proof, deadline))
-        .map_err(|error| match error.code {
-            "provider_account_changed" | "provider_identity_unavailable" => error,
-            _ => unavailable(),
-        })
+    if Instant::now() >= deadline {
+        return Err(unavailable());
+    }
+    result.map_err(|error| match error.code {
+        "provider_account_changed" | "provider_identity_unavailable" => error,
+        _ => unavailable(),
+    })
 }
 
 /// Catalog metadata does not establish a quota identity or grant enrollment.
@@ -312,6 +345,7 @@ pub(super) async fn inspect_resource(
     process: &mut Process,
     paths: &ProviderPaths,
     deadline: Instant,
+    fresh_proof: bool,
 ) -> Result<(VerifiedProviderAccount, super::ProviderStatus), ProviderError> {
     selected_reference(&paths.codex_home, paths.shared)?;
     let value = process.rpc("account/read", json!({"refreshToken":false})).await?;
@@ -325,5 +359,23 @@ pub(super) async fn inspect_resource(
     if before != after || quota.0 != repeated.0 {
         return Err(failure(409, "provider_account_changed"));
     }
-    Ok((quota.proof(deadline)?, catalog))
+    let proof_until = resource_proof_deadline(Instant::now(), deadline, fresh_proof)?;
+    Ok((quota.proof(proof_until)?, catalog))
+}
+
+fn resource_proof_deadline(
+    observed_at: Instant,
+    deadline: Instant,
+    fresh_proof: bool,
+) -> Result<Instant, ProviderError> {
+    if observed_at >= deadline {
+        return Err(unavailable());
+    }
+    // Enrollment rechecks current owner authority after the probe. Starting
+    // observation freshness now does not renew the authority used to read it.
+    Ok(if fresh_proof {
+        observed_at + Duration::from_secs(30)
+    } else {
+        deadline
+    })
 }

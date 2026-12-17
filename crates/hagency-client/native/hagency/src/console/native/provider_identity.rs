@@ -48,6 +48,14 @@ impl NativeManagement {
         &self,
         runtime: ManagementRuntime,
     ) -> Result<VerifiedProviderAccount, NativeError> {
+        self.verified_provider_account_inner(runtime, false).await
+    }
+
+    async fn verified_provider_account_inner(
+        &self,
+        runtime: ManagementRuntime,
+        fresh_proof: bool,
+    ) -> Result<VerifiedProviderAccount, NativeError> {
         let _guard = self.owner.0.calls.lock().await;
         let (context, session) = self.authorized().await?;
         for permission in [Permission::ReadProviders, Permission::ConnectProviders] {
@@ -62,7 +70,7 @@ impl NativeManagement {
         let raw_cookie = cookie
             .strip_prefix("hagency_console=")
             .ok_or_else(|| failure(401, "owner_authorization_required"))?;
-        let result = crate::console::owner_provider::identity::verify_runtime(
+        let result = crate::console::owner_provider::identity::verify_runtime_proof(
             &self.owner.0.host.console,
             raw_cookie,
             match runtime {
@@ -71,6 +79,7 @@ impl NativeManagement {
                 ManagementRuntime::Codex => hagency_agent_local::runtime::Kind::Codex,
                 ManagementRuntime::Octos => hagency_agent_local::runtime::Kind::Octos,
             },
+            fresh_proof,
         )
         .await;
         let (fresh, live) = self.authorized().await?;
@@ -135,7 +144,7 @@ impl NativeManagement {
         // never observed as the owner's own account.
         registry.check_sign_in(profile,resource,revision).await.map_err(super::management::store_error)?;
         if !matches!(runtime, ManagementRuntime::Claude | ManagementRuntime::Antigravity) {
-            return self.verified_provider_account(runtime).await;
+            return self.verified_provider_account_inner(runtime, true).await;
         }
         // Claude and Antigravity resources have no separate sign-in folder:
         // they use the owner's connected local configuration.

@@ -153,6 +153,7 @@ impl NativeManagement {
             &self.owner.0.host.console.0.owner_provider,
             &executable,
             deadline,
+            true,
         )
         .await
         .map_err(|error| failure(error.status, error.code))?;
@@ -291,7 +292,7 @@ impl NativeManagement {
             let deadline = session
                 .valid_until()
                 .min(confirmed_until)
-                .min(Instant::now() + std::time::Duration::from_secs(30));
+                .min(Instant::now() + owner_provider::managed::RESOURCE_IDENTITY_TIMEOUT);
             let observed = self
                 .codex_observation(&context, &input.account.expected_revision, deadline)
                 .await;
