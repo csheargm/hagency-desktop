@@ -11,16 +11,42 @@ pub(super) fn proposal(tool: &str, arguments: Value, directory: &Path, risk: &st
         policy_revision: [1, 1, 1], expires: 1,
     }
 }
+/// A request of a turn working in `dir`, whose own directory is `dir` too.
 fn allowed(tool: &str, arguments: Value, dir: &Path) -> bool {
-    stays_in_workspace(&proposal(tool, arguments, dir, "high"))
+    stays_in_workspace(&proposal(tool, arguments, dir, "high"), Some(dir))
 }
 
+fn file_change(paths: &[Value]) -> Value {
+    let changes: Vec<Value> = paths.iter().map(|path| json!({"path":path,"kind":"update","diff":"+x"})).collect();
+    json!({"request":{"threadId":"t","turnId":"u","itemId":"i","startedAtMs":1},"item":{"type":"fileChange","status":"inProgress","changes":changes}})
+}
+
+/// Codex's `untrusted` policy may run an approved command again without its
+/// sandbox after a denial, in the same request shape: a command always asks.
+/// A file change is allowed only when every path it names stays inside.
 #[test]
-fn codex_work_in_its_sandbox_is_allowed_but_an_expansion_always_asks() {
+fn codex_commands_ask_and_file_changes_must_name_only_inside_paths() {
     let dir = tempfile::tempdir().unwrap();
-    assert!(allowed("codex.command", json!({"command":["bash","-lc","cargo test"]}), dir.path()));
-    assert!(allowed("codex.file_change", json!({}), dir.path()));
-    assert!(!stays_in_workspace(&proposal("codex.command", json!({}), dir.path(), "permission_expansion")));
+    let root = dir.path().canonicalize().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    assert!(!allowed("codex.command", json!({"command":"cargo test","cwd":root}), &root));
+    assert!(!stays_in_workspace(&proposal("codex.command", json!({"command":"cargo test"}), &root, "high"), None));
+    assert!(!stays_in_workspace(&proposal("codex.command", json!({}), &root, "permission_expansion"), Some(&root)));
+    let inside = file_change(&[json!(root.join("src/lib.rs")), json!("notes.md")]);
+    assert!(allowed("codex.file_change", inside.clone(), &root));
+    assert!(stays_in_workspace(&proposal("codex.file_change", inside, &root, "high"), None), "its directory is the turn's");
+    for change in [
+        file_change(&[json!(root.join("a.rs")), json!(elsewhere.path().join("b.rs"))]),
+        file_change(&[json!(root.join(".git/config"))]),
+        file_change(&[json!("../escape.rs")]),
+        file_change(&[]),
+        json!({"request":{},"item":null}),
+        json!({"request":{},"item":{"changes":[{"path":root.join("a.rs"),"kind":{"type":"update","move_path":elsewhere.path().join("a.rs")}}]}}),
+        json!({"request":{},"item":{"changes":[{"path":root.join("a.rs"),"kind":"update","movePath":"../a.rs"}]}}),
+        json!({"request":{"grantRoot":root},"item":{"changes":[{"path":root.join("a.rs"),"kind":"update"}]}}),
+    ] {
+        assert!(!allowed("codex.file_change", change.clone(), &root), "{change}");
+    }
 }
 #[test]
 fn claude_file_tools_must_stay_in_the_working_directory() {
@@ -87,14 +113,22 @@ fn ledger_skips_the_question_only_in_outside_mode_and_only_inside_the_workspace(
     };
     let inside = make("claude.Write", json!({"file_path":"a.txt"}));
     let outside = make("claude.Write", json!({"file_path":"/etc/hosts"}));
-    assert_eq!(ledger.tool_disposition(&inside, 11).unwrap(), ToolPolicy::AskOwner, "no mode saved: asks as before");
+    // What `approval_directory` makes of a file elsewhere: its own folder.
+    let elsewhere = temp.path().join("home");
+    std::fs::create_dir(&elsewhere).unwrap();
+    let mut own_folder = make("claude.Write", json!({"file_path":elsewhere.join(".zshrc")}));
+    own_folder.canonical_directory = elsewhere.to_string_lossy().into();
+    assert_eq!(ledger.tool_disposition_in(&inside, &work, 11).unwrap(), ToolPolicy::AskOwner, "no mode saved: asks as before");
     ledger.set_approval_mode(owner, "a", MODE_OUTSIDE).unwrap();
-    assert!(matches!(ledger.tool_disposition(&inside, 11).unwrap(), ToolPolicy::AllowWithRules { .. }));
-    ledger.authorize_tool(&inside, 11).unwrap();
-    assert_eq!(ledger.tool_disposition(&outside, 11).unwrap(), ToolPolicy::AskOwner);
-    assert!(ledger.authorize_tool(&outside, 11).is_err(), "an outside change needs the owner's one-use approval");
+    assert!(matches!(ledger.tool_disposition_in(&inside, &work, 11).unwrap(), ToolPolicy::AllowWithRules { .. }));
+    ledger.authorize_tool_in(&inside, &work, 11).unwrap();
+    assert_eq!(ledger.tool_disposition(&inside, 11).unwrap(), ToolPolicy::AskOwner, "without the turn's workspace the mode does not apply");
+    assert_eq!(ledger.tool_disposition_in(&outside, &work, 11).unwrap(), ToolPolicy::AskOwner);
+    assert!(ledger.authorize_tool_in(&outside, &work, 11).is_err(), "an outside change needs the owner's one-use approval");
+    assert_eq!(ledger.tool_disposition_in(&own_folder, &work, 11).unwrap(), ToolPolicy::AskOwner, "the request's own folder is not the workspace");
+    assert!(ledger.authorize_tool_in(&own_folder, &work, 11).is_err());
     ledger.set_approval_mode(owner, "a", MODE_ASK).unwrap();
-    assert_eq!(ledger.tool_disposition(&inside, 11).unwrap(), ToolPolicy::AskOwner);
+    assert_eq!(ledger.tool_disposition_in(&inside, &work, 11).unwrap(), ToolPolicy::AskOwner);
     assert!(ledger.set_approval_mode(owner, "a", "trusted").is_err());
 }
 

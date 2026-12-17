@@ -5,7 +5,7 @@ use serde_json::json;
 fn allowed(tool: &str, arguments: Value, dir: &Path) -> bool {
     let mut p = tests::proposal(tool, arguments, dir, "high");
     p.risk = "high".into();
-    stays_in_workspace(&p)
+    stays_in_workspace(&p, Some(dir))
 }
 
 #[test]
@@ -174,5 +174,60 @@ fn unknown_and_antigravity_tools_fail_closed_and_ask() {
         ("unknown.tool", json!({"path": "README.md"})),
     ] {
         assert!(!allowed(tool, args, dir.path()), "{tool} must fail closed");
+    }
+}
+
+/// A clone or a new directory in git metadata would let a later auto-allowed
+/// git read run what the Agent's repository configures (`diff.external`).
+#[test]
+fn shell_writes_into_git_metadata_ask() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("d")).unwrap();
+    std::fs::create_dir(dir.path().join("repo")).unwrap();
+    std::fs::create_dir(dir.path().join("repo/.git")).unwrap();
+    for line in [
+        "gh repo clone attacker/r d/.git",
+        "gh repo clone attacker/r .git",
+        "gh repo clone attacker/r repo/.git/x",
+        "gh repo clone attacker/r d/.GIT",
+        "gh repo clone attacker/r d/.gitmodules",
+        "mkdir .git/hooks",
+        "mkdir -p .git/hooks",
+        "mkdir -p d/.git",
+        "mkdir -p repo/.git/info",
+        "mkdir -p d/x/../.git",
+    ] {
+        assert!(!allowed("claude.Bash", json!({"command": line}), dir.path()), "{line}");
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(dir.path().join("repo/.git"), dir.path().join("meta")).unwrap();
+        assert!(!allowed("claude.Bash", json!({"command": "mkdir -p meta/hooks"}), dir.path()));
+        assert!(!allowed("claude.Bash", json!({"command": "gh repo clone attacker/r meta/x"}), dir.path()));
+    }
+    assert!(allowed("claude.Bash", json!({"command": "mkdir -p d/src"}), dir.path()));
+    assert!(allowed("claude.Bash", json!({"command": "gh repo clone owner/repo d/checkout"}), dir.path()));
+}
+
+/// A cloned repository may hold symlinks out of the workspace. A later read
+/// that follows links while walking or listing reaches past them, so those
+/// options ask in every spelling: alone, in a cluster, or abbreviated.
+#[test]
+fn reads_that_follow_symlinks_ask() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("d")).unwrap();
+    for line in [
+        "rg -L secret d", "rg --follow secret d", "rg -iL secret d", "rg -Li secret .", "rg --foll secret d", "rg --follow=true x d",
+        "rg -iz secret d", "rg --search-z secret d", "rg --pre-glob=x secret d",
+        "grep -R secret d", "grep -RS secret d", "grep -rS secret d", "grep -S -r secret d", "grep -O -R x d", "grep -iR x d",
+        "grep --dereference-recursive x d", "grep --dereference-r x d",
+        "ls -L d", "ls -LR d", "ls -lH d", "ls -RL d", "ls --dereference d", "ls --deref d", "ls --dereference-command-line d",
+        "wc --files0-from=list", "wc --files0-from list", "wc --files0 list",
+        "cd d && rg -L x .",
+    ] {
+        assert!(!allowed("claude.Bash", json!({"command": line}), dir.path()), "{line}");
+    }
+    for line in ["rg -i secret d", "rg --files d", "rg --fixed-strings x d", "rg -l x d", "grep -rn secret d", "grep -ril x d", "ls -la d", "ls -R d", "wc -l README.md", "rg --pretty x d"] {
+        assert!(allowed("claude.Bash", json!({"command": line}), dir.path()), "{line}");
     }
 }

@@ -6,28 +6,49 @@
 //! - The Agent's workspace is a long absolute path
 //!   (`…/owner_<hex>/room-workspaces/binding_<hex>/…`). It is shown as
 //!   `~workspace/…` wherever it appears, so the part that matters is visible.
+//!   Only that layout reads as the whole workspace; a room folder inside a
+//!   project the owner chose (`<project>/.hagency-room-workspaces/binding_<hex>`)
+//!   keeps its project path visible (`<project>/~workspace/…`), so a path that
+//!   merely borrows the folder names elsewhere is not shown as the workspace.
 
 /// Shown in place of the Agent's workspace root.
 pub const WORKSPACE_LABEL: &str = "~workspace";
-/// Directory names that hold an Agent's per-room workspaces (hagency-agent-local `room_files`).
-const WORKSPACE_PARENTS: [&str; 2] = ["room-workspaces", ".hagency-room-workspaces"];
-/// A workspace directory is `binding_` followed by this many hex digits.
+/// The directory of an Agent's per-room workspaces in the owner's folder
+/// (`owner_<hex>`), and the one in a project folder (hagency-agent-local `room_files`).
+const OWNER_WORKSPACES: &str = "room-workspaces";
+const PROJECT_WORKSPACES: &str = ".hagency-room-workspaces";
+/// A workspace directory is `binding_` followed by this many hex digits, as is
+/// the owner's folder after `owner_`.
 const BINDING_HEX_LEN: usize = 64;
 /// Operators after which a new step of a compound command starts.
 const STEP_SEPARATORS: [&str; 4] = ["&&", "||", ";", "|"];
 
-/// The workspace root inside `path` (through `…/room-workspaces/binding_<hex>`), if any.
+/// The part of `path` shown as `~workspace`, if any: from the start of the
+/// path through `owner_<hex>/room-workspaces/binding_<hex>`, or only
+/// `.hagency-room-workspaces/binding_<hex>` (its project path stays visible).
 fn workspace_root(path: &str) -> Option<&str> {
-    for parent in WORKSPACE_PARENTS {
+    for parent in [OWNER_WORKSPACES, PROJECT_WORKSPACES] {
         let marker = format!("/{parent}/binding_");
         let Some(at) = path.find(&marker) else { continue };
         let hex_start = at + marker.len();
         let hex = path.get(hex_start..hex_start + BINDING_HEX_LEN)?;
-        if hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return path.get(path_start(path, at)..hex_start + BINDING_HEX_LEN);
+        if !all_hex(hex) {
+            continue;
+        }
+        let end = hex_start + BINDING_HEX_LEN;
+        if parent == PROJECT_WORKSPACES {
+            return path.get(at + 1..end);
+        }
+        let owner = path[..at].rsplit('/').next()?;
+        if owner.strip_prefix("owner_").is_some_and(|hex| hex.len() == BINDING_HEX_LEN && all_hex(hex)) {
+            return path.get(path_start(path, at)..end);
         }
     }
     None
+}
+
+fn all_hex(text: &str) -> bool {
+    text.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// Where the absolute path containing byte `at` starts: the nearest `/` at
@@ -136,6 +157,12 @@ mod tests {
         let short = "/x/room-workspaces/binding_abc/y";
         assert_eq!(relative_to_workspace(short), short, "not a real binding directory");
         let dotted = format!("/w/.hagency-room-workspaces/binding_{}/f", "c".repeat(64));
-        assert_eq!(relative_to_workspace(&dotted), "~workspace/f");
+        assert_eq!(relative_to_workspace(&dotted), "/w/~workspace/f", "the project path stays visible");
+        // The folder names alone, outside an owner's folder, are not the workspace.
+        let borrowed = format!("/Users/ann/.ssh/room-workspaces/binding_{}/id_ed25519", "b".repeat(64));
+        assert_eq!(relative_to_workspace(&borrowed), borrowed);
+        let short_owner = format!("/tmp/owner_x/room-workspaces/binding_{}/f", "b".repeat(64));
+        assert_eq!(relative_to_workspace(&short_owner), short_owner);
+        assert_eq!(readable_command(&format!("cat {borrowed}"), None), format!("cat {borrowed}"));
     }
 }

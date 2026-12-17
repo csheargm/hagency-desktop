@@ -771,10 +771,13 @@ mod tests {
         pending["encryptedPending"] = json!(true);
         assert!(describe(&pending).0.contains("on its way"));
         pending["encryptedPending"] = json!(false);
-        // A long tool input is shown whole, never cut at a length.
+        // A long tool input is shown whole for review; the notification
+        // preview is cut at a length.
         let long = "x".repeat(400);
         pending["approval"]["request"] = json!({"method":"claude/can_use_tool","params":{"toolName":"Mcp","input":{"data":long}}});
-        assert!(describe(&pending).1.contains(&long));
+        assert!(describe_for_review(&pending).1.contains(&long));
+        let preview = describe(&pending).1;
+        assert!(!preview.contains(&long) && preview.ends_with('…') && preview.len() <= 160 + '…'.len_utf8(), "{preview}");
         // The Agent's workspace path reads as ~workspace/….
         let ws = format!("/u/owner_{}/room-workspaces/binding_{}", "a".repeat(64), "b".repeat(64));
         pending["approval"]["request"] = json!({"method":"item/commandExecution/requestApproval","params":{"command":"git push","cwd":format!("{ws}/repo")}});

@@ -28,8 +28,19 @@ const GIT_DENIED: [&str; 12] = [
     "--ext-diff", "--textconv", "--exec-path", "--git-dir", "--work-tree", "--config-env", "--output", "--upload-pack",
     "--receive-pack", "--open-files-in-pager", "--namespace", "--super-prefix",
 ];
-/// `rg` options that run another program on the files it reads.
-const RG_DENIED: [&str; 4] = ["--pre", "--pre-glob", "-z", "--search-zip"];
+/// Per program: short option letters and long options that ask. `rg` runs
+/// another program on the files it reads (`--pre`, `-z`); `rg`, `grep` and
+/// `ls` follow symlinks out of the checked paths while walking or listing
+/// (`-L`/`--follow`, `-R`/`-S`/`-O`/`--dereference-recursive`, `-L`/`-H`);
+/// `wc --files0-from` reads further, unchecked paths from a file. Short
+/// letters count inside a cluster (`-iL`), and a long option also by any
+/// prefix that GNU tools would expand to it (`--deref`).
+const DENIED_OPTIONS: [(&str, &[char], &[&str]); 4] = [
+    ("rg", &['L', 'z'], &["--follow", "--search-zip", "--pre", "--pre-glob"]),
+    ("grep", &['R', 'S', 'O'], &["--dereference-recursive"]),
+    ("ls", &['L', 'H'], &["--dereference", "--dereference-command-line", "--dereference-command-line-symlink-to-dir"]),
+    ("wc", &[], &["--files0-from"]),
+];
 /// `gh` reads: `(area, verb)`. None of these changes anything on GitHub.
 /// `gh run` is left out: Actions logs can carry secrets a job printed.
 const READ_ONLY_GH: [(&str, &str); 12] = [
@@ -56,11 +67,26 @@ pub(super) fn segment_allowed(words: &[&str]) -> bool {
         ["gh", "repo", "clone", repo, _path] => github_repo_name(repo),
         ["gh", "auth", "status", rest @ ..] => rest.is_empty(),
         ["gh", area, verb, rest @ ..] => READ_ONLY_GH.contains(&(*area, *verb)) && gh_targets_safe(rest),
-        ["rg", ..] if words.iter().any(|w| RG_DENIED.iter().any(|d| option_is(w, d))) => false,
+        [program, ..] if denied_option(program, &words[1..]) => false,
         ["mkdir", rest @ ..] => !rest.is_empty() && words[1..].iter().filter(|w| w.starts_with('-')).all(|w| *w == "-p"),
         [program, ..] => READ_ONLY_PROGRAMS.contains(program),
         [] => false,
     }
+}
+
+/// Whether `args` of `program` hold an option of [`DENIED_OPTIONS`].
+fn denied_option(program: &str, args: &[&str]) -> bool {
+    let Some((_, short, long)) = DENIED_OPTIONS.iter().find(|(name, ..)| *name == program) else {
+        return false;
+    };
+    args.iter().any(|w| match w.strip_prefix("--") {
+        Some("") => false,
+        Some(rest) => {
+            let name = rest.split('=').next().unwrap_or(rest);
+            long.iter().any(|d| d.strip_prefix("--").is_some_and(|d| d.starts_with(name)))
+        }
+        None => w.strip_prefix('-').is_some_and(|letters| letters.chars().any(|c| short.contains(&c))),
+    })
 }
 
 /// `word` is option `name`, bare or as `name=value`.

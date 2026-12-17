@@ -6,13 +6,21 @@
 //! policy layers already permit, never touches Deny, and never applies to a
 //! `permission_expansion` request (Codex asking to leave its Room-folder
 //! sandbox, reach the network or write elsewhere). The classifier is
-//! deliberately small: Codex's own commands and file changes (its sandbox
-//! keeps them in the Room folder), Claude's reads and file edits whose path
-//! stays in the working directory (never git metadata), and a short list of plain read-only shell
+//! deliberately small: Codex file changes whose every path stays in the turn's
+//! folder, Claude's reads and file edits whose path stays in the working
+//! directory (never git metadata), and a short list of plain read-only shell
 //! commands (and `gh` issue/PR reads; see `rules` for the git and `gh` limits), plus local-only steps of an issue fix
 //! (`cd`/`mkdir -p` inside, `gh repo clone` into it, a new branch, `git add`,
 //! `git commit`) chained with `&&`/`;`/`|`. Everything else, including git
-//! pushes and `gh` writes, asks.
+//! pushes, `gh` writes and every Codex command, asks.
+//!
+//! The workspace is the turn's working directory as the runtime started it,
+//! passed in by the caller. It is never derived from the request: a request's
+//! own directory is the folder of the file it names, wherever that file is.
+//!
+//! A Codex command asks because Codex's `untrusted` policy may run an approved
+//! command again outside its sandbox after the sandbox denied it, and that
+//! retry arrives in the same request shape as a sandboxed command.
 use crate::ToolProposal;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -27,21 +35,50 @@ pub(crate) fn ensure_schema(db: &rusqlite::Connection) -> rusqlite::Result<()> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS approval_modes (agent TEXT PRIMARY KEY, mode TEXT NOT NULL CHECK(mode IN ('ask','outside'))) STRICT")
 }
 
-/// True when `proposal` can only touch the Agent's own workspace.
-pub(crate) fn stays_in_workspace(proposal: &ToolProposal) -> bool {
+/// True when `proposal` can only touch the Agent's own `workspace` (the
+/// turn's working directory, canonical). Without a workspace only a Codex file
+/// change can qualify: its request carries no directory of its own (the
+/// parser refuses one), so its directory is the turn's.
+pub(crate) fn stays_in_workspace(proposal: &ToolProposal, workspace: Option<&Path>) -> bool {
     if proposal.risk == "permission_expansion" {
         return false;
     }
-    let cwd = Path::new(&proposal.canonical_directory);
     let args = &proposal.arguments;
-    match proposal.tool.as_str() {
-        "codex.command" | "codex.file_change" => true,
-        "claude.Read" | "claude.Glob" | "claude.Grep" => path_in(args.get("path").or(args.get("file_path")), cwd, true),
-        "claude.Write" | "claude.Edit" | "claude.MultiEdit" => writable_in(args.get("file_path"), cwd),
-        "claude.NotebookEdit" => writable_in(args.get("notebook_path"), cwd),
-        "claude.Bash" => args["command"].as_str().is_some_and(|line| read_only_shell(line, cwd)),
+    let tool = proposal.tool.as_str();
+    if tool == "codex.file_change" {
+        let root = workspace.unwrap_or(Path::new(&proposal.canonical_directory));
+        return codex_changes_in(args, root);
+    }
+    let Some(root) = workspace else { return false };
+    if !tool.starts_with("claude.") || !resolves_inside(&proposal.canonical_directory, root) {
+        return false;
+    }
+    match tool {
+        "claude.Read" | "claude.Glob" | "claude.Grep" => path_in(args.get("path").or(args.get("file_path")), root, true),
+        "claude.Write" | "claude.Edit" | "claude.MultiEdit" => writable_in(args.get("file_path"), root),
+        "claude.NotebookEdit" => writable_in(args.get("notebook_path"), root),
+        "claude.Bash" => args["command"].as_str().is_some_and(|line| read_only_shell(line, root)),
         _ => false,
     }
+}
+
+/// A Codex file change with a preview whose every path (and move target)
+/// stays in `root` and is not git metadata; a session-wide grant asks.
+fn codex_changes_in(args: &Value, root: &Path) -> bool {
+    if !args["request"]["grantRoot"].is_null() {
+        return false;
+    }
+    let Some(changes) = args["item"]["changes"].as_array().filter(|c| !c.is_empty()) else {
+        return false;
+    };
+    changes.iter().all(|change| {
+        let moved = ["move_path", "movePath"]
+            .into_iter()
+            .flat_map(|key| [&change[key], &change["kind"][key]])
+            .filter(|value| !value.is_null());
+        change["path"].is_string()
+            && std::iter::once(&change["path"]).chain(moved).all(|value| writable_in(Some(value), root))
+    })
 }
 
 /// A path argument that resolves inside `cwd`; an absent one means `cwd` itself
@@ -123,6 +160,8 @@ fn read_only_shell(line: &str, root: &Path) -> bool {
             _ => {
                 rules::segment_allowed(&words)
                     && rules::paths(&words).all(|w| inside_all(w, &dirs, root))
+                    && (!rules::mutates_tree(&words)
+                        || rules::paths(&words).all(|w| !names_git_metadata(w, &dirs)))
                     && (!rules::is_git_write(&words)
                         || dirs.iter().all(|d| git_repo_within(d, root)))
             }
@@ -180,6 +219,29 @@ fn git_repo_within(dir: &Path, root: &Path) -> bool {
 
 fn inside_all(path: &str, dirs: &[PathBuf], root: &Path) -> bool {
     dirs.iter().all(|dir| resolves_within(path, dir, root))
+}
+
+/// Whether `path`, from any of `dirs`, is or lies in git metadata, read
+/// as written or through the symlinks of its existing ancestors: a clone or a
+/// new directory there could give later auto-allowed git commands a
+/// configuration (`diff.external`, filters) the Agent chose.
+fn names_git_metadata(path: &str, dirs: &[PathBuf]) -> bool {
+    dirs.iter().any(|dir| {
+        let joined = shell::lexical_join(dir, path);
+        is_git_metadata(&joined) || real_path(&joined).is_none_or(|real| is_git_metadata(&real))
+    })
+}
+
+/// `path` with the symlinks of its deepest existing ancestor resolved.
+fn real_path(path: &Path) -> Option<PathBuf> {
+    let mut existing = path;
+    let mut tail = PathBuf::new();
+    while !existing.exists() {
+        let (Some(parent), Some(name)) = (existing.parent(), existing.file_name()) else { return None };
+        tail = Path::new(name).join(&tail);
+        existing = parent;
+    }
+    std::fs::canonicalize(existing).ok().map(|real| real.join(tail))
 }
 
 /// `git commit ... -F -` (the heredoc is its message).
