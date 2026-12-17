@@ -8974,6 +8974,7 @@ impl Widget for Message {
                 ids!(content.agent_question_card_2).as_slice(),
                 ids!(content.octos_action_card).as_slice(),
                 ids!(content.memory_proposal_card).as_slice(),
+                ids!(content.skill_proposal_card).as_slice(),
                 ids!(content.agent_reply).as_slice(),
                 ids!(content.agent_usage).as_slice(),
                 ids!(content.download_section).as_slice(),
@@ -9065,7 +9066,8 @@ impl Message {
             || self.view.widget(cx, ids!(content.agent_question_card_1)).area().clipped_rect(cx).contains(abs)
             || self.view.widget(cx, ids!(content.agent_question_card_2)).area().clipped_rect(cx).contains(abs)
             || self.view.widget(cx, ids!(content.octos_action_card)).area().clipped_rect(cx).contains(abs)
-            || self.view.widget(cx, ids!(content.memory_proposal_card)).area().clipped_rect(cx).contains(abs);
+            || self.view.widget(cx, ids!(content.memory_proposal_card)).area().clipped_rect(cx).contains(abs)
+            || self.view.widget(cx, ids!(content.skill_proposal_card)).area().clipped_rect(cx).contains(abs);
         #[cfg(not(feature = "agent_chat"))]
         let in_approval_card = false;
         in_approval_card
