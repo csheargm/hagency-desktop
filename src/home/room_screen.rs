@@ -7887,6 +7887,7 @@ fn draw_replied_to_message(
                     &replied_to_event.content,
                     &replied_to_event.sender,
                     &in_reply_to_username,
+                    false,
                 );
             }
             TimelineDetails::Error(_e) => {
@@ -7991,14 +7992,13 @@ fn populate_thread_root_summary(
                     .unwrap_or(embedded_event.sender.as_str()),
                 _ => embedded_event.sender.as_str(),
             };
-            let preview = text_preview_of_timeline_item(
-                &embedded_event.content,
-                &embedded_event.sender,
-                sender_username,
-            ).format_with(sender_username, true);
-            match utils::replace_linebreaks_separators(&preview, true) {
-                Cow::Borrowed(_) => Cow::Owned(preview),
-                Cow::Owned(replaced) => Cow::Owned(replaced),
+            match embedded_event.content.as_message() {
+                Some(msg) => crate::thread_reply_preview::preview_of_message(msg.msgtype(), &embedded_event.sender, sender_username).into(),
+                None => {
+                    let preview = text_preview_of_timeline_item(&embedded_event.content, &embedded_event.sender, sender_username)
+                        .format_with(sender_username, true);
+                    utils::replace_linebreaks_separators(&preview, true).into_owned().into()
+                }
             }
         }
         TimelineDetails::Pending | TimelineDetails::Unavailable => {
@@ -8046,14 +8046,25 @@ fn populate_thread_root_summary(
 
 /// Generates a rich HTML text preview of the given `timeline_item_content`
 /// and populates the given `widget_out` with that content.
+///
+/// With `one_line`, a text or notice message shows only its first readable
+/// line (the composer's "replying to" bar). Without it the whole message is
+/// rendered, so a quote in the timeline keeps its Show more / Show less.
 pub fn populate_preview_of_timeline_item(
     cx: &mut Cx,
     widget_out: &HtmlOrPlaintextRef,
     timeline_item_content: &TimelineItemContent,
     sender_user_id: &UserId,
     sender_username: &str,
+    one_line: bool,
 ) {
     if let Some(m) = timeline_item_content.as_message() {
+        if one_line {
+            if let Some(line) = crate::thread_reply_preview::reply_quote_line(m.msgtype(), sender_user_id) {
+                widget_out.show_plaintext(cx, line);
+                return;
+            }
+        }
         match m.msgtype() {
             MessageType::Text(TextMessageEventContent { body, formatted, .. })
             | MessageType::Notice(NoticeMessageEventContent { body, formatted, .. }) => {
