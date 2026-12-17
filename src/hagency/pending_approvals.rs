@@ -22,6 +22,7 @@
 //! "local"`. Their decisions go to the Agent's own decision route, where the
 //! daemon re-checks the owner, the exact request and its expiry. Nothing is
 //! posted to the room: only the owner's app shows them.
+use super::approval_text::{readable_command, relative_to_workspace};
 use super::permission_failure::{MANAGEMENT_NOT_CONFIGURED, MANAGEMENT_NOT_CONFIGURED_MESSAGE};
 use crate::shared::popup_list::{PopupKind, enqueue_popup_notification};
 use ::hagency::native_owner::ManagementCommand;
@@ -601,15 +602,16 @@ fn describe_request(row: &Value, review: bool) -> (String, String) {
     let mut lines = Vec::new();
     let title = match request["method"].as_str() {
         Some("item/commandExecution/requestApproval") => {
-            lines.push(command_words(&params["command"]));
-            if let Some(cwd) = params["cwd"].as_str() {
-                lines.push(format("In {path}", &[("path", cwd.to_owned())]));
+            let cwd = params["cwd"].as_str();
+            lines.push(readable_command(&command_words(&params["command"]), cwd));
+            if let Some(cwd) = cwd {
+                lines.push(format("In {path}", &[("path", relative_to_workspace(cwd))]));
             }
             format("{agent} wants to run a command", &[agent()])
         }
         Some("item/fileChange/requestApproval") => {
             if let Some(root) = params["grantRoot"].as_str() {
-                lines.push(root.to_owned());
+                lines.push(relative_to_workspace(root));
             }
             format("{agent} wants to change files", &[agent()])
         }
@@ -620,7 +622,7 @@ fn describe_request(row: &Value, review: bool) -> (String, String) {
                 // when the command alone is longer than the notification preview.
                 lines.push(std::format!("{:#}", params["input"]));
             } else {
-                lines.push(tool_target(method, tool, &params["input"]));
+                lines.push(tool_target(method, tool, &params["input"], params["cwd"].as_str(), review));
             }
             format("{agent} wants to use {tool}", &[agent(), ("tool", tool.to_owned())])
         }
@@ -630,7 +632,8 @@ fn describe_request(row: &Value, review: bool) -> (String, String) {
                 lines.push(tr("Network access").to_owned());
             }
             if p.get("fileSystem").is_some() {
-                lines.push(format("File system: {value}", &[("value", short_json(&p["fileSystem"]))]));
+                let value = if review { p["fileSystem"].to_string() } else { short_json(&p["fileSystem"]) };
+                lines.push(format("File system: {value}", &[("value", value)]));
             }
             format("{agent} asks for permissions", &[agent()])
         }
@@ -644,9 +647,9 @@ fn describe_request(row: &Value, review: bool) -> (String, String) {
                 format("{agent} asks for a permission", &[agent()])
             } else {
                 let tool = params["tool"].as_str().unwrap_or("tool");
-                lines.push(tool_target(LOCAL_METHOD, tool, input));
+                lines.push(tool_target(LOCAL_METHOD, tool, input, params["cwd"].as_str(), review));
                 if let Some(cwd) = params["cwd"].as_str().filter(|cwd| !cwd.is_empty()) {
-                    lines.push(format("In {path}", &[("path", cwd.to_owned())]));
+                    lines.push(format("In {path}", &[("path", relative_to_workspace(cwd))]));
                 }
                 format("{agent} wants to use {tool}", &[agent(), ("tool", tool.to_owned())])
             };
@@ -675,18 +678,26 @@ fn short_text(text: &str) -> String {
 }
 /// What a Claude or Octos tool call would act on. Claude Code's tools name
 /// their target in a few well-known input fields; anything else is shown as
-/// compact JSON.
-fn tool_target(method: &str, tool: &str, input: &Value) -> String {
+/// compact JSON (shortened for notification previews, full for interactive review).
+fn tool_target(method: &str, tool: &str, input: &Value, cwd: Option<&str>, review: bool) -> String {
     if method == "octos/can_use_tool" && tool == "shell" {
-        return input["command"].as_str()
+        let command = input["command"].as_str()
             .or_else(|| input["cmd"].as_str())
-            .or_else(|| input["body"].as_str()).unwrap_or("").to_owned();
+            .or_else(|| input["body"].as_str()).unwrap_or("");
+        return readable_command(command, cwd);
     }
-    ["command", "file_path", "notebook_path", "path", "pattern", "url", "query"]
+    if let Some(command) = input["command"].as_str().filter(|text| !text.trim().is_empty()) {
+        return readable_command(command, cwd);
+    }
+    ["file_path", "notebook_path", "path", "pattern", "url", "query"]
         .iter()
         .find_map(|key| input[*key].as_str().filter(|text| !text.trim().is_empty()))
-        .map(str::to_owned)
-        .unwrap_or_else(|| short_json(input))
+        .map(relative_to_workspace)
+        .unwrap_or_else(|| if review { input.to_string() } else { short_json(input) })
+}
+fn short_json(value: &Value) -> String {
+    let text = value.to_string();
+    if text.len() > 160 { format!("{}…", &text[..text.floor_char_boundary(160)]) } else { text }
 }
 fn command_words(command: &Value) -> String {
     match command {
@@ -694,10 +705,6 @@ fn command_words(command: &Value) -> String {
         Value::String(s) => s.clone(),
         other => other.to_string(),
     }
-}
-fn short_json(value: &Value) -> String {
-    let text = value.to_string();
-    if text.len() > 160 { format!("{}…", &text[..text.floor_char_boundary(160)]) } else { text }
 }
 fn decide_error(code: &str) -> &'static str {
     match code {
@@ -764,15 +771,25 @@ mod tests {
         pending["encryptedPending"] = json!(true);
         assert!(describe(&pending).0.contains("on its way"));
         pending["encryptedPending"] = json!(false);
+        // A long tool input is shown whole, never cut at a length.
+        let long = "x".repeat(400);
+        pending["approval"]["request"] = json!({"method":"claude/can_use_tool","params":{"toolName":"Mcp","input":{"data":long}}});
+        assert!(describe(&pending).1.contains(&long));
+        // The Agent's workspace path reads as ~workspace/….
+        let ws = format!("/u/owner_{}/room-workspaces/binding_{}", "a".repeat(64), "b".repeat(64));
+        pending["approval"]["request"] = json!({"method":"item/commandExecution/requestApproval","params":{"command":"git push","cwd":format!("{ws}/repo")}});
+        let summary = describe(&pending).1;
+        assert!(summary.contains("In ~workspace/repo") && !summary.contains("owner_"), "{summary}");
         pending["approval"]["request"] = json!({"method":"octos/can_use_tool",
             "params":{"toolName":"shell","input":{"cmd":"printf PTY_READY; read answer","tty":true}}});
-        assert!(describe(&pending).1.contains("printf PTY_READY; read answer"));
+        assert!(describe(&pending).1.contains("printf PTY_READY;\nread answer"));
         // Claude Code's tools: the command, file or pattern, not raw JSON.
         for (tool, input, shown) in [
             ("Bash", json!({"command":"ls -la","description":"List files"}), "ls -la"),
             ("Write", json!({"file_path":"/w/notes.md","content":"secret text"}), "/w/notes.md"),
             ("Glob", json!({"pattern":"**/*.rs"}), "**/*.rs"),
             ("Unknown", json!({"n":1}), "{\"n\":1}"),
+            ("Bash", json!({"command":"cargo test && git push && gh pr create --fill"}), "cargo test &&\ngit push &&\ngh pr create --fill"),
         ] {
             pending["approval"]["request"] = json!({"method":"claude/can_use_tool","params":{"toolName":tool,"input":input}});
             let (title, summary) = describe(&pending);

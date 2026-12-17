@@ -3431,14 +3431,7 @@ async fn run_turn<T: Transport>(
             return Ok(None);
         }
     };
-    let reply = if completed.status == codex::TurnStatus::Interrupted && completed.text.is_empty() {
-        "⏹️ 本次运行已停止。"
-    } else {
-        &completed.text
-    };
-    if reply.is_empty() || reply.len() > 65_536 {
-        return Err(RuntimeError::Profile);
-    }
+    let reply = room_turn_reply(&completed.status, &completed.text)?;
     // Like shared Agents, a chat reply is only the answer. Turn usage and the
     // Agent budget stay in the ledger and the owner's Agent limits page.
     local(ledger.persist_execution_reply(
@@ -3454,6 +3447,20 @@ async fn run_turn<T: Transport>(
         });
     }
     Ok(None)
+}
+
+fn room_turn_reply<'a>(status: &codex::TurnStatus, text: &'a str) -> Result<&'a str, RuntimeError> {
+    if text.len() > 65_536 {
+        return Err(RuntimeError::Profile);
+    }
+    if !text.trim().is_empty() {
+        return Ok(text);
+    }
+    Ok(match status {
+        codex::TurnStatus::Interrupted => "⏹️ 本次运行已停止。",
+        codex::TurnStatus::Completed => "本轮已结束，Agent 没有返回文字。",
+        codex::TurnStatus::Failed => return Err(RuntimeError::Provider),
+    })
 }
 
 /// Recover only this exact dispatch's immutable outgoing messages. A
@@ -3794,6 +3801,16 @@ mod tests {
     }
     use super::super::device_execution::{ExecutionStart, ReplyReceipt};
     use super::*;
+
+    #[test]
+    fn empty_room_reply_keeps_the_completed_turn_deliverable() {
+        use codex::TurnStatus::{Completed, Interrupted};
+        assert_eq!(room_turn_reply(&Completed, "  ").unwrap(), "本轮已结束，Agent 没有返回文字。");
+        assert_eq!(room_turn_reply(&Completed, " tool was denied ").unwrap(), " tool was denied ");
+        assert_eq!(room_turn_reply(&Interrupted, "").unwrap(), "⏹️ 本次运行已停止。");
+        assert!(room_turn_reply(&Completed, &"x".repeat(65_537)).is_err());
+    }
+
     use std::sync::Mutex as StdMutex;
     const OWNER: &str = "@alice:test";
     fn intended(agent: &str, binding: &str, device: &str) -> RuntimeIntent {
