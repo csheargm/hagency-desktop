@@ -53,7 +53,7 @@ pub(super) fn segment_allowed(words: &[&str]) -> bool {
         ["git", "commit", ..] => flags_in(&["-", "-q", "--quiet", "-m", "--message", "-F", "--file", "-s", "--signoff", "-a", "--all"]),
         ["git", sub, ..] => READ_ONLY_GIT.contains(sub),
         ["gh", ..] if !gh_options_safe(words) => false,
-        ["gh", "repo", "clone", repo, _path] => !repo.starts_with('-'),
+        ["gh", "repo", "clone", repo, _path] => github_repo_name(repo),
         ["gh", "auth", "status", rest @ ..] => rest.is_empty(),
         ["gh", area, verb, rest @ ..] => READ_ONLY_GH.contains(&(*area, *verb)) && gh_targets_safe(rest),
         ["rg", ..] if words.iter().any(|w| RG_DENIED.iter().any(|d| option_is(w, d))) => false,
@@ -106,6 +106,45 @@ fn github_repo_name(value: &str) -> bool {
     let mut parts = value.split('/');
     let ok = |p: Option<&str>| p.is_some_and(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) && p != "..");
     ok(parts.next()) && ok(parts.next()) && parts.next().is_none()
+}
+
+/// `gh repo clone` checks out an external repository whose tree (including
+/// symlinks) does not exist at pre-check time, so it may never be chained with
+/// any other segment in the same command line.
+pub(super) fn is_gh_clone(words: &[&str]) -> bool {
+    matches!(words, ["gh", "repo", "clone", ..])
+}
+
+/// Segments that create or rewrite filesystem entries or symlinks inside the
+/// workspace; once one runs in a command line, no later segment that reads or
+/// traverses paths may be auto-allowed before disk state can be re-checked.
+pub(super) fn mutates_tree(words: &[&str]) -> bool {
+    matches!(
+        words,
+        ["gh", "repo", "clone", ..]
+            | ["git", "checkout", ..]
+            | ["git", "switch", ..]
+            | ["mkdir", ..]
+    )
+}
+
+/// Git subcommands that mutate the repository's `.git` state or working tree;
+/// the owning `.git` directory must live inside the Agent's workspace.
+pub(super) fn is_git_write(words: &[&str]) -> bool {
+    matches!(words, ["git", "add" | "commit" | "checkout" | "switch", ..])
+}
+
+/// Whether `words` can read, walk or change directory on workspace paths.
+pub(super) fn reads_or_walks_paths(words: &[&str]) -> bool {
+    !matches!(
+        words,
+        ["echo", ..]
+            | ["pwd"]
+            | ["date"]
+            | ["git", "remote"]
+            | ["git", "remote", "-v"]
+            | ["git", "branch", ..]
+    )
 }
 
 /// The words that may name files: non-flag arguments and `--opt=value`

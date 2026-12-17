@@ -891,6 +891,15 @@ async fn call(req: &mut Request, depot: &Depot) -> Result<Value, OwnerError> {
                         .ok_or_else(|| error(400, "invalid_local_policy"))?
                         .into();
                 }
+                if let Some(mode) = input.approval_mode.as_deref()
+                    && !matches!(
+                        mode,
+                        hagency_agent_local::outside::MODE_ASK
+                            | hagency_agent_local::outside::MODE_OUTSIDE
+                    )
+                {
+                    return Err(error(400, "invalid_local_policy"));
+                }
                 expected_model_digest=Some(input.expected_profile_digest);
                 approval_mode = input.approval_mode;
                 model_change = Some(input.profile);
@@ -966,10 +975,15 @@ async fn call(req: &mut Request, depot: &Depot) -> Result<Value, OwnerError> {
                 }
                 if let Some(profile)=model_change {
                     let expected = expected_model_digest.ok_or_else(|| error(400, "invalid_arguments"))?;
-                    ledger.set_agent_model_profile_checked(&reply.owner,&agent,&expected,&profile).map_err(local_error)?;
-                    if let Some(mode) = &approval_mode {
-                        ledger.set_approval_mode(&reply.owner,&agent,mode).map_err(local_error)?;
-                    }
+                    ledger
+                        .set_agent_model_profile_with_approval_mode_checked(
+                            &reply.owner,
+                            &agent,
+                            &expected,
+                            &profile,
+                            approval_mode.as_deref(),
+                        )
+                        .map_err(local_error)?;
                 }
                 let policy = ledger.agent_policy(&reply.owner, &agent).map_err(local_error)?;
                 let (spent, held) = ledger.agent_account(&reply.owner, &agent, policy.policy.budget.period, now()).map_err(local_error)?;

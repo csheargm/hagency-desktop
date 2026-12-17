@@ -98,17 +98,64 @@ fn ledger_skips_the_question_only_in_outside_mode_and_only_inside_the_workspace(
     assert!(ledger.set_approval_mode(owner, "a", "trusted").is_err());
 }
 
+#[test]
+fn invalid_approval_mode_never_commits_model_profile() {
+    use crate::{Error, Ledger, ModelProfile};
+    let temp = tempfile::tempdir().unwrap();
+    let work = temp.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    let owner = "@owner:example.org";
+    let mut ledger = Ledger::open(temp.path().join("local.db"), owner).unwrap();
+    let initial_digest = crate::model_profile_digest(None).unwrap();
+    let profile = ModelProfile {
+        model: "claude-sonnet-4-5".into(),
+        credential_ref: "keychain:claude".into(),
+        workspace_root: work.to_string_lossy().into(),
+        reasoning_effort: "medium".into(),
+        web_search: false,
+    };
+    let err = ledger
+        .set_agent_model_profile_with_approval_mode_checked(
+            owner,
+            "a",
+            &initial_digest,
+            &profile,
+            Some("trusted"),
+        )
+        .unwrap_err();
+    assert!(matches!(err, Error::Invalid("approval mode")));
+    assert!(ledger.agent_model_profile(owner, "a").unwrap().is_none());
+    assert_eq!(crate::approval_mode(&ledger.db, "a").unwrap(), MODE_ASK);
+    // Because nothing was committed, retrying with the original digest succeeds.
+    ledger
+        .set_agent_model_profile_with_approval_mode_checked(
+            owner,
+            "a",
+            &initial_digest,
+            &profile,
+            Some(MODE_OUTSIDE),
+        )
+        .unwrap();
+    let saved = ledger.agent_model_profile(owner, "a").unwrap().unwrap();
+    assert_eq!(saved.model, profile.model);
+    assert_eq!(saved.credential_ref, profile.credential_ref);
+    assert_eq!(saved.workspace_root, profile.workspace_root);
+    assert_eq!(crate::approval_mode(&ledger.db, "a").unwrap(), MODE_OUTSIDE);
+}
+
 /// The issue-fix flow a local Claude ran: every local step is allowed, only
 /// the push and the pull request ask.
 #[test]
 fn issue_fix_flow_asks_only_for_push_and_pull_request() {
     let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(".git")).unwrap();
     std::fs::create_dir_all(dir.path().join("clone-issue6/repo")).unwrap();
     let commit = "git add README.md && git commit -q -F - <<'EOF'\ndocs: getting started (#6)\n\nUses $(x) and `y` literally.\nEOF\ngit log --oneline -1 && git diff HEAD~1 --stat";
     for line in [
         "gh auth status 2>&1; echo \"exit=$?\"",
         "gh issue view 6 -R csheargm/hagency-demo-sandbox 2>&1; echo \"exit=$?\"",
-        "mkdir -p ./clone-issue6 && gh repo clone csheargm/hagency-demo-sandbox ./clone-issue6/repo 2>&1; echo \"exit=$?\"",
+        "mkdir -p ./clone-issue6",
+        "gh repo clone csheargm/hagency-demo-sandbox ./clone-issue6/repo 2>&1",
         "cd ./clone-issue6/repo && git status -sb | head -3 && git log --oneline | head -3 && ls | head -20 && cat README.md",
         "git checkout -b docs/issue-6-getting-started 2>&1 && git remote -v",
         "git switch -c fix/x",

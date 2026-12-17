@@ -94,24 +94,88 @@ fn resolves_within(path: &str, base: &Path, root: &Path) -> bool {
 /// Every segment of `line` is a known command whose path words stay in `root`.
 /// A `cd` adds a working directory; later paths must stay inside from every
 /// directory the line may be in (a failed `cd` leaves the earlier one).
+/// Segments that create or rewrite directories/symlinks cannot be followed by
+/// path-reading or directory-changing segments in the same line, `gh repo clone`
+/// cannot be chained at all, and git writes require a `.git` owned inside `root`.
 fn read_only_shell(line: &str, root: &Path) -> bool {
     let Some(parsed) = shell::parse(line) else { return false };
     let mut dirs = vec![root.to_path_buf()];
+    let mut mutated_tree = false;
+    let segment_count = parsed.segments.len();
     parsed.segments.iter().enumerate().all(|(index, words)| {
         let words: Vec<&str> = words.iter().map(String::as_str).collect();
         if parsed.heredoc_at == Some(index) && !is_commit_from_stdin(&words) {
             return false;
         }
-        match words.as_slice() {
+        if rules::is_gh_clone(&words) && segment_count > 1 {
+            return false;
+        }
+        if mutated_tree && rules::reads_or_walks_paths(&words) {
+            return false;
+        }
+        let ok = match words.as_slice() {
             ["cd", target] => {
                 if target.starts_with('-') || !inside_all(target, &dirs, root) { return false; }
                 let next: Vec<PathBuf> = dirs.iter().map(|dir| shell::lexical_join(dir, target)).collect();
                 dirs.extend(next);
                 true
             }
-            _ => rules::segment_allowed(&words) && rules::paths(&words).all(|w| inside_all(w, &dirs, root)),
+            _ => {
+                rules::segment_allowed(&words)
+                    && rules::paths(&words).all(|w| inside_all(w, &dirs, root))
+                    && (!rules::is_git_write(&words)
+                        || dirs.iter().all(|d| git_repo_within(d, root)))
+            }
+        };
+        if ok && rules::mutates_tree(&words) {
+            mutated_tree = true;
         }
+        ok
     })
+}
+
+/// True when `dir` (or an ancestor inside `root`) owns a `.git` directory or
+/// `.git` worktree pointer whose target resolves inside `root`. Prevents
+/// auto-allowed git writes (`add`, `commit`, `checkout`, `switch`) from
+/// mutating a parent git repository outside the workspace.
+fn git_repo_within(dir: &Path, root: &Path) -> bool {
+    let Ok(canonical_root) = std::fs::canonicalize(root) else { return false };
+    let Ok(canonical_dir) = std::fs::canonicalize(dir) else { return false };
+    if !canonical_dir.starts_with(&canonical_root) {
+        return false;
+    }
+    let mut current = canonical_dir.as_path();
+    loop {
+        let dot_git = current.join(".git");
+        if dot_git.is_dir() {
+            return std::fs::canonicalize(&dot_git)
+                .is_ok_and(|real| real.starts_with(&canonical_root));
+        }
+        if dot_git.is_file() {
+            let Ok(text) = std::fs::read_to_string(&dot_git) else { return false };
+            let Some(target) = text
+                .lines()
+                .next()
+                .and_then(|line| line.trim().strip_prefix("gitdir:"))
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+            else {
+                return false;
+            };
+            let target_path = if Path::new(target).is_absolute() {
+                PathBuf::from(target)
+            } else {
+                current.join(target)
+            };
+            return std::fs::canonicalize(&target_path)
+                .is_ok_and(|real| real.starts_with(&canonical_root));
+        }
+        if current == canonical_root {
+            return false;
+        }
+        let Some(parent) = current.parent() else { return false };
+        current = parent;
+    }
 }
 
 fn inside_all(path: &str, dirs: &[PathBuf], root: &Path) -> bool {

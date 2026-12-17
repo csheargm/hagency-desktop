@@ -1038,6 +1038,25 @@ impl Ledger {
         expected_digest: &str,
         profile: &ModelProfile,
     ) -> Result<()> {
+        self.set_agent_model_profile_with_approval_mode_checked(
+            owner,
+            agent,
+            expected_digest,
+            profile,
+            None,
+        )
+    }
+    /// Atomically validate and commit the model profile and optional approval
+    /// mode in a single writer transaction so an invalid mode never leaves a
+    /// committed model profile behind.
+    pub fn set_agent_model_profile_with_approval_mode_checked(
+        &mut self,
+        owner: &str,
+        agent: &str,
+        expected_digest: &str,
+        profile: &ModelProfile,
+        approval_mode: Option<&str>,
+    ) -> Result<()> {
         self.owner(owner)?;
         key(agent)?;
         if expected_digest.len() != 64
@@ -1048,6 +1067,11 @@ impl Ledger {
             return Err(Error::Invalid("model digest"));
         }
         validate_model_profile(profile)?;
+        if let Some(mode) = approval_mode
+            && ![outside::MODE_ASK, outside::MODE_OUTSIDE].contains(&mode)
+        {
+            return Err(Error::Invalid("approval mode"));
+        }
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1056,6 +1080,12 @@ impl Ledger {
             return Err(Error::Conflict);
         }
         write_model_profile_on(&tx, agent, profile)?;
+        if let Some(mode) = approval_mode {
+            tx.execute(
+                "INSERT INTO approval_modes (agent,mode) VALUES (?,?) ON CONFLICT(agent) DO UPDATE SET mode=excluded.mode",
+                (agent, mode),
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }
