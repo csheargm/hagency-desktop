@@ -41,9 +41,10 @@ pub struct ProfileSidePanel {
 impl Widget for ProfileSidePanel {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
         self.view.handle_event(cx, event, scope);
-        if let Event::Signal = event
-            && self.info.as_mut().is_some_and(|info| profile_view_fill::refresh_info(cx, info))
-        { self.view.redraw(cx); }
+        // The caches redraw when data arrives; a bare Signal must not repaint.
+        if let Event::Signal = event && let Some(info) = self.info.as_mut() {
+            profile_view_fill::refresh_info(cx, info);
+        }
         let Event::Actions(actions) = event else { return };
         if actions.iter().any(|a| a.downcast_ref::<UserVerificationStatesUpdated>().is_some()) {
             self.view.redraw(cx);

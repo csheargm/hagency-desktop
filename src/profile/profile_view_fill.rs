@@ -122,15 +122,16 @@ pub fn fill_member_from_cache(cx: &mut Cx, info: &mut UserProfilePaneInfo) {
 }
 
 /// Re-reads `info` from the caches after a background update (a UI Signal).
-/// Returns whether anything was found, so the caller redraws.
-pub fn refresh_info(cx: &mut Cx, info: &mut UserProfilePaneInfo) -> bool {
+/// The caches invalidate their consumers when data arrives, so callers do not
+/// redraw for a Signal themselves: GPU completion signals carry no new data.
+pub fn refresh_info(cx: &mut Cx, info: &mut UserProfilePaneInfo) {
     user_profile_cache::process_user_profile_updates(cx);
     avatar_cache::process_avatar_updates(cx);
     let room_id = info.room_id.clone();
     let Some((new_profile, room_member)) = user_profile_cache::with_user_profile(
         cx, info.user_id.clone(), Some(&room_id), false,
         |profile, rooms| (profile.clone(), rooms.get(&room_id).and_then(|entry| entry.loaded()).cloned()),
-    ) else { return false };
+    ) else { return };
     let prev_avatar_state = info.avatar_state.clone();
     info.user_profile = new_profile;
     info.room_member = room_member;
@@ -143,5 +144,4 @@ pub fn refresh_info(cx: &mut Cx, info: &mut UserProfilePaneInfo) -> bool {
     if let (prev @ AvatarState::Loaded(_), current) = (prev_avatar_state, &mut info.avatar_state) {
         if !matches!(current, AvatarState::Loaded(_)) { *current = prev; }
     }
-    true
 }

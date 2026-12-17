@@ -502,11 +502,10 @@ impl Widget for UserProfileSlidingPane {
             && self.moderation.on_actions(info, actions)
         { self.redraw(cx); }
         // A UI Signal indicates that this user profile's info may have been updated by a background task.
-        if let Event::Signal = event {
-            let redraw_this_pane = self.info.as_mut().is_some_and(|info| profile_view_fill::refresh_info(cx, info));
-            if redraw_this_pane {
-                self.redraw(cx);
-            }
+        // The cache processors invalidate consumers when data changes.
+        // GPU completion signals must not keep this pane repainting.
+        if let Event::Signal = event && let Some(info) = self.info.as_mut() {
+            profile_view_fill::refresh_info(cx, info);
         }
 
         let Some(info) = self.info.as_ref() else { return };
