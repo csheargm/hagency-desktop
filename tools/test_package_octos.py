@@ -117,6 +117,45 @@ class PackagingTests(unittest.TestCase):
             self.assertEqual(evidence["revision"], lock["revision"])
             self.assertEqual((root / "dist/licenses/octos-LICENSE").read_text(), "Test license\n")
 
+    def test_default_android_sdk_matches_cargo_makepad_home_and_legacy_precedence(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            home = root / "home"
+            win_profile = root / "win-profile"
+            makepad = root / "makepad"
+            legacy = makepad / "tools/cargo_makepad/android_33_macos_aarch64"
+            stable = home / ".makepad/android_33_macos_aarch64"
+
+            # Fresh runner: prefers ~/.makepad/android_33_<host> where cargo-makepad installs.
+            self.assertEqual(
+                package.default_android_sdk({"HOME": str(home)}, makepad, "aarch64-apple-darwin"),
+                stable,
+            )
+
+            # Existing legacy checkout SDK without ~/.makepad falls back to legacy_dir.
+            legacy.mkdir(parents=True)
+            self.assertEqual(
+                package.default_android_sdk({"HOME": str(home)}, makepad, "aarch64-apple-darwin"),
+                legacy,
+            )
+
+            # Once ~/.makepad exists, it wins over legacy_dir.
+            stable.mkdir(parents=True)
+            self.assertEqual(
+                package.default_android_sdk({"HOME": str(home)}, makepad, "aarch64-apple-darwin"),
+                stable,
+            )
+
+            # Windows prefers USERPROFILE over HOME, matching cargo-makepad.
+            self.assertEqual(
+                package.default_android_sdk(
+                    {"USERPROFILE": str(win_profile), "HOME": str(home)},
+                    makepad,
+                    "x86_64-pc-windows-msvc",
+                ),
+                win_profile / ".makepad/android_33_windows_x64",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
