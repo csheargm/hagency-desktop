@@ -10,6 +10,8 @@ if !mod.rinx_theme.reloading() {
         wizard: {step: 0 runtime: "" model: nil reasoning: nil tokens: "1000000" label: "" coordinator: "" resource: nil admission: nil}}
 }
 let H = mod.hagency
+let {connecting=false,connect_hold=false,connect_seq=0}=H
+H.connecting=connecting H.connect_hold=connect_hold H.connect_seq=connect_seq
 let {owner={accountId:"" accountLabel:"" setupOpen:false poolId:"" poolLabel:"" requestAfter:nil poolsReady:false}}=H
 H.owner=owner
 let {connection_capacity={id:"" epoch:0 state:"idle" pool:nil}}=H
@@ -282,10 +284,16 @@ A.error_text = fn(code){
     if code == "invalid_management_payload" { return A.t("This server rejected the request format. If you are publishing a newer provider such as Antigravity, upgrade the server first.", "服务器拒收了这个请求格式。如果你在发布 Antigravity 等新支持的模型服务，请先升级服务器后再试。") }
     if code == "management_outcome_unknown" { return A.t("The reply was interrupted. Your original request is saved; retry it to recover the recorded result.", "响应中断，原请求已保存。请重试原请求以恢复已记录的结果。") }
     if code == "management_permission_required" || code == "management_scope_changed" || code == "management_access_required" { return A.t("Authorization changed. Reopen Hagency from your signed-in account.", "授权已变化，请使用已登录的账号重新打开 Hagency。") }
+    if code == "owner_daemon_unavailable" || code == "owner_daemon_management_required" { return A.t("The Hagency hosting service on this computer isn’t running. Click Hosting at the top right to start it, then try again.", "这台电脑上的 Hagency 托管服务未运行。请点击右上角「资源托管」启动服务后重试。") }
+    if code == "matrix_authorization_unavailable" { return A.t("Couldn’t verify your current Matrix session with the server. Check your network connection and try again.", "暂时无法向 Matrix 服务器验证当前登录会话。请检查网络连接后重试。") }
+    if code == "matrix_authorization_required" || code == "matrix_oauth_sign_in_required" || code == "matrix_sign_in_required" { return A.t("Your Matrix sign-in needs to be refreshed. Sign in again, then reconnect Hagency.", "当前 Matrix 登录状态已失效，请重新登录账号后再连接 Hagency。") }
+    if code == "unsupported_hagency_issuer" { return A.t("This Matrix server’s authentication service is not configured for Hagency.", "当前 Matrix 服务器的认证服务尚未适配 Hagency。") }
     return A.t("The operation could not finish. Your saved request is retained. Check the connection and retry.", "操作未完成，已保存的请求会保留。请检查连接后重试。")
 }
 A.notice_inline = fn(){return H.page=="resources" || H.page=="resource_detail" || H.page=="pool_create"}
 A.notice_text = fn(){
+    let {connecting=false,connect_hold=false}=H
+    if !H.needs_signin && (connecting || connect_hold) {return A.t("Connecting…", "正在连接…")}
     if H.needs_signin && H.notice == A.error_text("native_resume_missing") {return A.t("A fresh sign-in is needed for Hagency.", "Hagency 需要重新登录。")}
     return H.notice
 }
@@ -3370,6 +3378,7 @@ A.scroll_route = fn(){
     let route = H.page + if H.page == "wizard" {"/" + H.wizard.step} else if H.page == "project_wizard" {"/" + H.project_draft.step} else if H.page == "project_setup" {"/" + H.confirm} else if H.page == "pool_apply" && H.pool_draft!=nil {"/"+H.pool_draft.review} else if H.page == "agent_wizard" {"/" + H.agent_review} else if H.page == "agent_action" {"/" + H.agent_confirmation} else if H.page == "personal_agent" {"/"+H.personal_mode} else if H.page=="connection_reoffer" && H.reoffer_draft!=nil {"/"+H.reoffer_draft.review} else if H.page=="connection_history" {"/"+H.history_page} else if H.page=="stopped_task" {"/"+H.stopped_resource+"/"+H.stopped_dispatch+"/"+H.stopped_offset+"/"+H.stopped_mode} else if H.page=="stopped_tasks" {"/"+H.stopped_resource+"/"+H.stopped_workspace+"/"+H.stopped_after} else if H.page=="workspace" {"/"+H.workspace_resource+"/"+H.workspace_id+"/"+H.workspace_mode} else if H.page=="workspaces" {"/"+H.workspace_resource+"/"+H.workspace_after} else if H.page=="execution_policy" {"/"+H.policy_resource+"/"+H.policy_engagement} else if H.page=="execution_policies" {"/"+H.policy_resource+"/"+H.policy_after} else if H.page=="tool_request" {"/"+H.tool_resource+"/"+H.tool_request_id} else if H.page=="tool_approvals" || H.page=="tool_grants" {"/"+H.tool_resource+"/"+H.tool_engagement+"/"+H.tool_after+"/"+H.tool_kind} else if H.page=="approval_bindings" {"/"+H.binding_resource+"/"+H.binding_after+"/"+H.binding_filters.agent+"/"+H.binding_filters.project} else {""}
     return route + "/" + A.route_identity()
 }
+A.connect_pending = fn(){let {connecting=false,connect_hold=false}=H return !H.needs_signin && (connecting || connect_hold)}
 A.redraw = fn(){
     H.redraw_seq=H.redraw_seq+1
     let {sig_head="",sig_nav="",vis_bar=true,vis_alert=true}=H
@@ -3381,7 +3390,7 @@ A.redraw = fn(){
     ui.navigation.set_visible(show_nav)
     A.nav_track()
     let lang=mod.rinx_i18n.language()
-    let head_sig=if !show_head {"off"} else {""+H.ready+"|"+H.entry_role+"|"+H.entry_choosing+"|"+H.busy+"|"+A.nav_free()+"|"+A.must_reopen()+"|"+mod.widgets.RINX_TEXT_SCALE+"|"+mod.widgets.RINX_DARK+"|"+lang}
+    let head_sig=if !show_head {"off"} else {""+H.ready+"|"+H.entry_role+"|"+H.entry_choosing+"|"+H.busy+"|"+A.connect_pending()+"|"+A.nav_free()+"|"+A.must_reopen()+"|"+mod.widgets.RINX_TEXT_SCALE+"|"+mod.widgets.RINX_DARK+"|"+lang}
     if head_sig != sig_head {H.sig_head=head_sig ui.heading.render()}
     let adm_more=if H.adm==nil {false} else {H.adm.pendingMore}
     let nav_sig=if !show_nav {"off"} else {""+A.entry_parent()+"|"+H.entry_role+"|"+H.busy+"|"+A.nav_free()+"|"+A.must_reopen()+"|"+A.tab_badge("resources")+"|"+A.tab_badge("inbox")+"|"+adm_more+"|"+mod.widgets.RINX_TEXT_SCALE+"|"+mod.widgets.RINX_DARK+"|"+lang}
@@ -3389,7 +3398,8 @@ A.redraw = fn(){
     if bar_vis || vis_bar {H.vis_bar=bar_vis ui.page_bar.render()}
     let has_alert=A.alert_kind()!="" || A.pool_footer_state().show || A.settings_feedback()!=nil
     if has_alert || vis_alert {H.vis_alert=has_alert ui.alert_layer.render()}
-    ui.notice.set_text(H.notice) ui.notice.set_visible(H.notice != "" && !H.busy && !A.notice_inline() && !A.sub_page())
+    let notice_text=A.notice_text()
+    ui.notice.set_text(notice_text) ui.notice.set_visible(notice_text != "" && (!H.busy || A.connect_pending()) && !A.settings_retained() && !A.notice_inline() && !A.sub_page())
     let key=A.scroll_route()
     // A list's tip belongs to the page that opened it.
     if key != H.rendered_route {ui.content.remember_scroll(H.rendered_route) ui.content.reset_scroll() H.rendered_route=key H.list_tip=""}
@@ -3426,11 +3436,11 @@ A.request = fn(service, args, done){
     H.busy = true H.reading=A.read_service(service) H.notice = A.t("Updating…", "正在更新…") A.redraw()
     host.request(service, args, fn(r){
         if epoch!=H.read_epoch {return}
-        H.busy = false H.reading=false
+        H.busy = false H.reading=false H.connecting=false
         H.ux.errorCode=if r.is_ok{""}else{r.error}
         if !r.is_ok && H.page=="overview" {H.ux.dashboardError=true}
         if !r.is_ok && H.page=="inbox" {H.ux.inboxError=true H.ux.inboxReady=false}
-        if !r.is_ok && (r.error == "native_resume_missing" || r.error == "native_resume_revoked") {H.needs_signin=true}
+        if !r.is_ok && (r.error == "native_resume_missing" || r.error == "native_resume_revoked") {H.needs_signin=true H.connect_hold=false}
         if r.is_ok { H.notice = "" done(r.data) } else { H.notice = if service=="hagency.connections.history" || H.page=="connection_reoffer" {A.readmission_error(r.error)} else if service == "hagency.agents.settlement.get" {A.settlement_reason(r.error)} else if H.page == "agent_budget" || H.page == "agent_topup" {A.budget_reason(r.error)} else if H.page == "agent_control" {A.control_reason(r.error)} else if H.page == "device_execution" {A.execution_reason(r.error)} else if H.page == "onboarding" {A.onboarding_reason(r.error)} else if H.page == "project_setup" {A.setup_reason(r.error)} else if H.page == "allocations" || H.page == "allocation_action" {A.allocation_reason(r.error)} else if H.page=="stopped_task" || H.page=="stopped_tasks" {A.stopped_error(r.error)} else if H.page=="workspace" || H.page=="workspaces" {A.workspace_error(r.error)} else if H.page=="execution_policy" || H.page=="execution_policies" || H.page=="tool_request" || H.page=="tool_approvals" || H.page=="tool_grants" || H.page=="tool_grant_review" || H.page=="tool_grant_result" {A.tool_error(r.error)} else if H.page=="approval_bindings" || H.page=="approval_binding_review" || H.page=="approval_binding_result" {A.binding_error(r.error)} else if H.page=="resource_alerts" || H.page=="resource_alert" {A.alert_error(r.error)} else if H.page == "resource_detail" && service=="hagency.grants.review" {A.pool_grant_error(r.error)} else if H.page == "resource_detail" {A.resource_error(r.error)} else if H.page == "personal_agents" || H.page == "personal_agent" {A.personal_reason(r.error)} else if H.page == "agents" || H.page == "agent_action" || H.page == "agent_wizard" || H.page == "agent_status" || H.page == "agent_work" || H.page == "agent_work_list" || H.page == "agent_removals" || H.page == "agent_removal" {A.agent_reason(r.error)} else {A.error_text(r.error)} }
         A.redraw()
     })
@@ -4383,7 +4393,12 @@ A.refresh_page = fn(){
     } else if H.page == "action" && H.ux.connectionId != "" { A.open_connection(H.ux.connectionId) }
 }
 A.connect = fn(){
+    if H.busy || A.connect_pending() { return }
+    H.connecting = true H.connect_hold = true H.connect_seq = H.connect_seq + 1
+    let cseq = H.connect_seq
+    start_timeout(0.3, || { if H.connect_seq == cseq && H.connect_hold { H.connect_hold = false A.redraw() } })
     A.request("hagency.session", {}, fn(data){
+        H.connecting = false H.connect_hold = false
         if data.protocol != "hagency-management-v1" { H.notice = A.t("This server needs a compatible Hagency update.", "此服务器需要更新到兼容的 Hagency 版本。") return }
         H.session = data H.ready = true H.needs_signin=false
         if !H.restored {
@@ -11709,7 +11724,7 @@ A.render_page = fn(){
             mod.widgets.HagencyTitle{text: A.t("Welcome to Hagency", "欢迎使用 Hagency")}
             mod.widgets.HagencyCopy{text: A.t("Connect this device's agent resources to your Matrix server. Use your current account for every step.", "将此设备的 Agent 资源连接到 Matrix 服务器，全程使用当前账号。")}
             mod.widgets.HagencyHint{text: A.t("Resource owners publish pools and approve Agent requests. Your server administrator reviews resource admission.", "资源 owner 发布资源池并审批 Agent 申请，服务器管理员审核资源的加入申请。")}
-            if !H.needs_signin {View{width:Fill height:Fit retry := mod.widgets.RinxKeyPrimaryButton{text: A.t("Connect with my account", "使用当前账号连接") on_click: || A.connect()}}}
+            if !H.needs_signin {View{width:Fill height:Fit retry := mod.widgets.RinxKeyPrimaryButton{enabled: !H.busy && !A.connect_pending() text: if A.connect_pending() { A.t("Connecting…", "正在连接…") } else { A.t("Connect with my account", "使用当前账号连接") } on_click: || A.connect()}}}
         }
     } else {
         if H.ux.origin!="" && H.page!=H.ux.origin {mod.widgets.HagencyActions{
@@ -19367,8 +19382,8 @@ shell := View{width:Fill height:Fill flow:Down spacing:6
             mod.widgets.HagencySectionTitle{visible:!H.ready || H.entry_role=="" || H.entry_choosing width:Fill flow:Right max_lines:1 text_overflow:TextOverflow.Ellipsis text:"Hagency"}
             entry_switch := mod.widgets.HagencyButton{width:Fill visible:H.ready && H.entry_role!="" && !H.entry_choosing enabled:!H.busy text:A.entry_label(H.entry_role)+" ▾" icon_walk:Walk{width:16 height:16} draw_icon.svg:mod.rinx_icons.person on_click:||A.entry_switch()}
             // Reserve the activity slot even while idle; loading must not push the whole page down.
-            activity_slot := View{width:20 height:20 activity := mod.widgets.PacedLoadingSpinner{width:20 height:20 visible:H.busy}}
-            refresh := mod.widgets.HagencyIconButton{enabled:A.nav_free() && !A.must_reopen() draw_icon.svg:mod.rinx_icons.refresh on_click:||{A.read_cancel() A.refresh()}}
+            activity_slot := View{width:20 height:20 activity := mod.widgets.PacedLoadingSpinner{width:20 height:20 visible:H.busy || A.connect_pending()}}
+            refresh := mod.widgets.HagencyIconButton{enabled:A.nav_free() && !A.connect_pending() && !A.must_reopen() draw_icon.svg:mod.rinx_icons.refresh on_click:||{A.read_cancel() A.refresh()}}
         }}
     }}
     navigation := View{width:Fill height:Fit flow:Right spacing:4 on_render:||{
@@ -19535,7 +19550,7 @@ shell := View{width:Fill height:Fill flow:Down spacing:6
             mod.widgets.HagencyDivider{margin:Inset{left:-20 right:-20} draw_bg.color:if H.bar_past {mod.widgets.RINX_BORDER} else {#0000}}
         }}
     }}
-    notice := mod.widgets.HagencyHint{visible: H.notice != "" && !H.busy && !A.settings_retained() && !A.notice_inline() && !A.sub_page() text: A.notice_text()}
+    notice := mod.widgets.HagencyHint{visible: A.notice_text() != "" && (!H.busy || A.connect_pending()) && !A.settings_retained() && !A.notice_inline() && !A.sub_page() text: A.notice_text()}
     content := mod.widgets.RinxPageScroll{margin:Inset{right:-20} scroll_mark:120 on_scroll_mark:|past|{H.bar_past=past ui.page_bar.render()} body +: {
         padding:Inset{right:20}
         scroll_bars:mod.widgets.ScrollBars{show_scroll_x:false show_scroll_y:true
